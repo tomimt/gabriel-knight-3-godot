@@ -1,0 +1,10 @@
+^D:\GODOT\PROJECTS\GABRIEL-KNIGHT-3\NATIVE\BUILD\CMAKEFILES\21C4AAB823B52B3C42123CBA389D9CB3\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SD:/godot/projects/gabriel-knight-3/native -BD:/godot/projects/gabriel-knight-3/native/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file D:/godot/projects/gabriel-knight-3/native/build/gk3_lzo_bridge.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

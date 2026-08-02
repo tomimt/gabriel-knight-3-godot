@@ -1,0 +1,3 @@
+D:/godot/projects/gabriel-knight-3/native/build/CMakeFiles/gk3_lzo_extract.dir
+D:/godot/projects/gabriel-knight-3/native/build/CMakeFiles/ALL_BUILD.dir
+D:/godot/projects/gabriel-knight-3/native/build/CMakeFiles/ZERO_CHECK.dir

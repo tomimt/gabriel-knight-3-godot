@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="17.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="D:\godot\projects\gabriel-knight-3\native\build\CMakeFiles\21c4aab823b52b3c42123cba389d9cb3\generate.stamp.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{2ECC527A-E446-3B03-BBB9-BE39EEC2A113}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>

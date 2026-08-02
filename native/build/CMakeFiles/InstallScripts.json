@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"D:/godot/projects/gabriel-knight-3/native/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}
