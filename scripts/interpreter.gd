@@ -19,6 +19,7 @@ var sif_cameras = []
 var camera_debug_label = null
 var scene_preview_center = Vector3.ZERO
 var scene_preview_size = Vector3.ONE
+var scene_preview_bounds_center = Vector3.ZERO
 
 func _ready():
 	print("Interpreter ready")
@@ -153,7 +154,7 @@ func _process(delta: float) -> void:
 		return
 
 	var movement = Vector3.ZERO
-	var control_basis = camera.global_transform.basis
+	var control_basis = Basis(Vector3.UP, camera_yaw) * Basis(Vector3.RIGHT, camera_pitch)
 	var forward = -control_basis.z
 	var right = control_basis.x
 	if Input.is_physical_key_pressed(KEY_W):
@@ -303,6 +304,7 @@ func _show_first_bsp(result_data: Dictionary, report: Label) -> void:
 	var preview_scale = 6.0 / max(largest_extent, 0.001)
 	instance.position = -bounds_center * preview_scale
 	instance.scale = Vector3.ONE * preview_scale
+	scene_preview_bounds_center = bounds_center
 	scene_preview_center = Vector3.ZERO
 	scene_preview_size = bounds_size * preview_scale
 	for material_index in range(surface_materials.size()):
@@ -482,34 +484,34 @@ func _apply_sif_camera_view(camera: Camera3D, preview_camera: Dictionary) -> voi
 	var preview_position = _get_safe_preview_camera_position(preview_camera)
 	camera.position = preview_position
 	var look_target = scene_preview_center
-	camera_yaw = 0.0
-	camera_pitch = -0.35
-	_apply_camera_rotation()
-	camera.look_at(look_target, Vector3.UP)
-	if preview_camera.has("angle") and str(preview_camera["angle"]) != "":
-		var angle_parts = str(preview_camera["angle"]).split(",")
+	var preview_angle = str(preview_camera.get("angle", "")).strip_edges()
+	if preview_angle != "" and preview_angle.find(",") >= 0:
+		var angle_parts = preview_angle.split(",")
 		if angle_parts.size() >= 2:
 			var yaw = deg_to_rad(float(angle_parts[0].strip_edges()))
 			var pitch = deg_to_rad(float(angle_parts[1].strip_edges()))
 			var direction = Vector3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
-			var preview_scale = _get_bsp_preview_scale()
-			var preview_extent = scene_preview_size
-			var look_distance = max(preview_extent.x, max(preview_extent.y, preview_extent.z)) * 0.8
-			camera.look_at(camera.position + direction * look_distance, Vector3.UP)
+			camera_yaw = yaw
+			camera_pitch = pitch
+			_apply_camera_rotation()
+			camera.look_at(camera.position + direction * 32.0, Vector3.UP)
 			return
+	camera_yaw = 0.0
+	camera_pitch = -0.35
+	_apply_camera_rotation()
 	camera.look_at(look_target, Vector3.UP)
 
-func _get_safe_preview_camera_position(preview_camera: Dictionary) -> Vector3:
+func _transform_to_preview_space(position: Vector3) -> Vector3:
 	var preview_scale = _get_bsp_preview_scale()
-	var preview_extent = scene_preview_size
-	var scene_radius = max(preview_extent.x, max(preview_extent.y, preview_extent.z)) * 0.95
-	var preview_position = scene_preview_center + Vector3(0.0, scene_radius * 0.35, scene_radius * 1.15)
+	return (position - scene_preview_bounds_center) * preview_scale
+
+func _get_safe_preview_camera_position(preview_camera: Dictionary) -> Vector3:
 	var raw_position = preview_camera.get("pos", Vector3.ZERO)
 	if raw_position != Vector3.ZERO:
-		var transformed = scene_preview_center + raw_position * preview_scale * 0.12
-		if transformed.distance_to(scene_preview_center) > scene_radius * 0.15:
-			preview_position = transformed
-	return preview_position
+		return _transform_to_preview_space(raw_position)
+	var preview_extent = scene_preview_size
+	var scene_radius = max(preview_extent.x, max(preview_extent.y, preview_extent.z)) * 0.95
+	return scene_preview_center + Vector3(0.0, scene_radius * 0.35, scene_radius * 1.15)
 
 func _get_bsp_preview_scale() -> float:
 	var preview_node = get_node_or_null("BSPPreview") as Node3D
@@ -527,8 +529,8 @@ func _resolve_sif_position(positions: Dictionary, record: Dictionary, fallback_p
 	if position_name == "" and record.has("position_name"):
 		position_name = record["position_name"]
 	if position_name != "" and positions.has(position_name):
-		return positions[position_name]
-	return fallback_position
+		return _transform_to_preview_space(positions[position_name])
+	return _transform_to_preview_space(fallback_position)
 
 func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	if model.get("hidden", false):

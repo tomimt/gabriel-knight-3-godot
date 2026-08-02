@@ -620,7 +620,9 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	for uv_index in range(uv_count):
 		if cursor + 8 > data.size():
 			return result
-		uvs.append(Vector2(data.decode_float(cursor), data.decode_float(cursor + 4)))
+		var uv = Vector2(data.decode_float(cursor), data.decode_float(cursor + 4))
+		uv.x = 1.0 - uv.x
+		uvs.append(uv)
 		cursor += 8
 
 	var source_indices = PackedInt32Array()
