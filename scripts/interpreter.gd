@@ -2,24 +2,41 @@ extends Node3D
 
 var asset_loader
 var texture_replacer
-const MAX_INITIAL_SCENE_TEXTURES = 32
+const MAX_INITIAL_SCENE_TEXTURES = 256
 const MAX_SCENE_LIGHTS = 64
 const SCENE_LIGHT_INSET_FACTOR = 0.25
+const LIGHT_COLOR_SAMPLE_GRID = 8
+const ENABLE_SCENE_LIGHT_SHADOWS = false
+const ENABLE_GENERATED_NORMAL_MAPS = true
+const GENERATED_NORMAL_STRENGTH = 2.0
+const OUTDOOR_SUN_ENERGY = 1.6
+const OUTDOOR_AMBIENT_ENERGY = 0.7
+const INDOOR_AMBIENT_ENERGY = 0.28
 const START_LOCATION = "CD1"
 const START_TIMEBLOCK = "102P"
-const CAMERA_WALK_SPEED = 4.0
-const CAMERA_SPRINT_SPEED = 12.0
+const CAMERA_WALK_SPEED = 2.0
+const CAMERA_SPRINT_SPEED = 6.0
 const CAMERA_MOUSE_SENSITIVITY = 0.0025
 const CAMERA_PITCH_LIMIT = 1.5
 var camera_yaw = 0.0
 var camera_pitch = 0.0
 var camera_captured = false
+var ignore_next_mouse_motion = false
 var sif_camera_index = 0
 var sif_cameras = []
 var camera_debug_label = null
 var scene_preview_center = Vector3.ZERO
 var scene_preview_size = Vector3.ONE
 var scene_preview_bounds_center = Vector3.ZERO
+var scene_selector = null
+var available_scenes = []
+var current_scene_key = ""
+var current_result_data = {}
+var current_report_label = null
+var current_scene_is_interior = false
+var cached_mul_textures = []
+var cached_mul_asset_name = ""
+var cached_surface_light_colors = {}
 
 func _ready():
 	print("Interpreter ready")
@@ -34,6 +51,18 @@ func _ready():
 	camera_debug_label.add_theme_font_size_override("font_size", 16)
 	camera_debug_label.modulate = Color(0.95, 0.95, 0.7)
 	add_child(camera_debug_label)
+	var ui_container = Control.new()
+	ui_container.name = "SceneSelectorUI"
+	ui_container.layout_mode = 1
+	ui_container.anchor_right = 1.0
+	ui_container.anchor_bottom = 0.0
+	add_child(ui_container)
+	scene_selector = OptionButton.new()
+	scene_selector.name = "SceneSelector"
+	scene_selector.position = Vector2(24, 96)
+	scene_selector.custom_minimum_size = Vector2(220, 32)
+	scene_selector.add_theme_font_size_override("font_size", 16)
+	ui_container.add_child(scene_selector)
 	set_process_input(true)
 	set_process(true)
 	_configure_scene_sun()
@@ -59,7 +88,7 @@ func _ready():
 
 	print("Config sections: %s" % config.get_sections())
 	var data_dir = ""
-	var result_data: Dictionary
+	var result_data: Dictionary = {}
 	if not config.has_section("paths"):
 		push_error("Config section [paths] missing in %s" % path_cfg)
 		# Fallback path when config is not available
@@ -74,12 +103,13 @@ func _ready():
 		print("Loading game data from normalized: %s" % data_dir)
 		result_data = await load_game_folder_incremental(data_dir)
 		_print_data_summary(result_data)
+	if result_data.get("ok", false):
+		current_result_data = result_data
+		_reset_scene_runtime_caches()
+		current_report_label = report
 		_show_archive_report(result_data, report)
-		_show_first_bsp(result_data, report)
-		_show_first_playable_scene(result_data, report)
-		_show_scene_skybox(result_data, report)
-		_show_scene_audio(result_data, report)
-		return
+		_build_scene_selector(result_data)
+		_show_selected_scene(result_data, report)
 
 	data_dir = config.get_value("paths", "DataDir", "")
 	print("Config read DataDir raw: [%s]" % str(data_dir))
@@ -100,11 +130,17 @@ func _ready():
 	print("Loading game data from normalized: %s" % data_dir)
 	result_data = await load_game_folder_incremental(data_dir)
 	_print_data_summary(result_data)
+	current_result_data = result_data
+	_reset_scene_runtime_caches()
+	current_report_label = report
 	_show_archive_report(result_data, report)
-	_show_first_bsp(result_data, report)
-	_show_first_playable_scene(result_data, report)
-	_show_scene_skybox(result_data, report)
-	_show_scene_audio(result_data, report)
+	_build_scene_selector(result_data)
+	_show_selected_scene(result_data, report)
+
+func _reset_scene_runtime_caches() -> void:
+	cached_mul_textures = []
+	cached_mul_asset_name = ""
+	cached_surface_light_colors.clear()
 
 
 func load_game_folder(path: String) -> Dictionary:
@@ -119,24 +155,30 @@ func replace_texture(model_path: String, texture_path: String) -> void:
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
 		var keycode = event.keycode
-		if keycode == KEY_ESCAPE:
+		var physical_keycode = event.physical_keycode
+		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
 			camera_captured = false
 			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
-		elif keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL]:
+			return
+		if keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL]:
 			_capture_camera_mouse()
 		elif keycode == KEY_ENTER:
 			_capture_camera_mouse()
-		elif keycode == KEY_TAB:
-			_cycle_sif_camera()
-		elif event.physical_keycode == KEY_TAB:
+		elif keycode == KEY_TAB or physical_keycode == KEY_TAB:
 			_cycle_sif_camera()
 		return
 	if event is InputEventMouseButton and event.pressed:
+		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
+		if ui_control != null and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
+			return
 		_capture_camera_mouse()
 		return
 	if event is InputEventMouseMotion:
 		if not camera_captured:
-			_capture_camera_mouse()
+			return
+		if ignore_next_mouse_motion:
+			ignore_next_mouse_motion = false
+			return
 		camera_yaw -= event.relative.x * CAMERA_MOUSE_SENSITIVITY
 		camera_pitch = clamp(camera_pitch - event.relative.y * CAMERA_MOUSE_SENSITIVITY, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
 		_apply_camera_rotation()
@@ -154,7 +196,7 @@ func _process(delta: float) -> void:
 		return
 
 	var movement = Vector3.ZERO
-	var control_basis = Basis(Vector3.UP, camera_yaw) * Basis(Vector3.RIGHT, camera_pitch)
+	var control_basis = Basis(Vector3.UP, camera_yaw)
 	var forward = -control_basis.z
 	var right = control_basis.x
 	if Input.is_physical_key_pressed(KEY_W):
@@ -179,7 +221,13 @@ func _process(delta: float) -> void:
 func _capture_camera_mouse() -> void:
 	if camera_captured:
 		return
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if camera:
+		camera_yaw = camera.rotation.y
+		camera_pitch = clamp(camera.rotation.x, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+		_apply_camera_rotation()
 	camera_captured = true
+	ignore_next_mouse_motion = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	print("Camera controls captured: WASD + mouse")
 
@@ -188,16 +236,19 @@ func _configure_scene_sun() -> void:
 	if not sun:
 		return
 	sun.name = "SceneSun"
-	sun.position = Vector3(20.0, 30.0, 20.0)
-	sun.look_at(Vector3.ZERO, Vector3.UP)
+	sun.position = Vector3(18.0, 24.0, 18.0)
+	sun.rotation_degrees = Vector3(-35.0, 45.0, 0.0)
 	sun.light_color = Color(1.0, 0.96, 0.9)
-	sun.light_energy = 2.15
+	sun.light_energy = OUTDOOR_SUN_ENERGY
 	sun.shadow_enabled = true
-	sun.directional_shadow_max_distance = 80.0
-	sun.directional_shadow_fade_start = 0.8
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.light_angular_distance = 0.35
-	var world_environment = get_node_or_null("WorldEnvironment") as WorldEnvironment
+	sun.directional_shadow_max_distance = 120.0
+	sun.directional_shadow_fade_start = 0.6
+	sun.shadow_normal_bias = 0.05
+	sun.shadow_bias = 0.02
+	sun.shadow_blur = 1.5
+	sun.light_angular_distance = 0.25
+	var world_environment = _get_scene_environment()
 	if not world_environment:
 		world_environment = WorldEnvironment.new()
 		world_environment.name = "SceneEnvironment"
@@ -207,8 +258,50 @@ func _configure_scene_sun() -> void:
 	environment.background_color = Color(0.08, 0.1, 0.14)
 	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
 	environment.ambient_light_color = Color(0.52, 0.58, 0.68)
-	environment.ambient_light_energy = 0.7
+	environment.ambient_light_energy = OUTDOOR_AMBIENT_ENERGY
 	world_environment.environment = environment
+
+func _get_scene_environment() -> WorldEnvironment:
+	var world_environment = get_node_or_null("SceneEnvironment") as WorldEnvironment
+	if world_environment:
+		return world_environment
+	return get_node_or_null("WorldEnvironment") as WorldEnvironment
+
+func _scene_has_skybox(scene_info: Dictionary) -> bool:
+	var skybox = scene_info.get("skybox", {})
+	for key in skybox.keys():
+		var value = str(skybox.get(key, "")).strip_edges()
+		if value != "":
+			return true
+	return false
+
+func _apply_scene_lighting_profile(scene_info: Dictionary) -> void:
+	var sun = get_node_or_null("DirectionalLight3D") as DirectionalLight3D
+	if not sun:
+		return
+	var world_environment = _get_scene_environment()
+	if not world_environment:
+		world_environment = WorldEnvironment.new()
+		world_environment.name = "SceneEnvironment"
+		add_child(world_environment)
+	if world_environment.environment == null:
+		world_environment.environment = Environment.new()
+	var environment = world_environment.environment
+	environment.background_mode = Environment.BG_COLOR
+	environment.background_color = Color(0.08, 0.1, 0.14)
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	current_scene_is_interior = not _scene_has_skybox(scene_info)
+	if current_scene_is_interior:
+		sun.visible = false
+		sun.light_energy = 0.0
+		environment.ambient_light_color = Color(0.38, 0.4, 0.45)
+		environment.ambient_light_energy = INDOOR_AMBIENT_ENERGY
+	else:
+		sun.visible = true
+		sun.light_energy = OUTDOOR_SUN_ENERGY
+		environment.ambient_light_color = Color(0.52, 0.58, 0.68)
+		environment.ambient_light_energy = OUTDOOR_AMBIENT_ENERGY
+	print("Lighting profile: %s" % ("interior" if current_scene_is_interior else "exterior"))
 
 func _apply_camera_rotation() -> void:
 	var camera = get_node_or_null("Camera3D") as Camera3D
@@ -236,13 +329,153 @@ func _show_archive_report(result_data: Dictionary, report: Label) -> void:
 
 	report.text = "\n".join(lines)
 
-func _show_first_bsp(result_data: Dictionary, report: Label) -> void:
+func _canonical_scene_key(scene_name: String) -> String:
+	var normalized = scene_name.strip_edges()
+	if normalized.length() <= 2:
+		return normalized
+	var suffix = normalized.substr(normalized.length() - 2, 2)
+	if suffix.begins_with("_") and (suffix[1] >= "A" and suffix[1] <= "Z" or suffix[1] >= "a" and suffix[1] <= "z" or suffix[1] >= "0" and suffix[1] <= "9"):
+		return normalized.substr(0, normalized.length() - 2)
+	return normalized
+
+func _build_scene_selector(result_data: Dictionary) -> void:
+	if scene_selector == null:
+		return
+	var scene_names = []
+	var scene_keys = []
+	for archive_name in result_data.get("brn", {}).keys():
+		for entry in result_data["brn"][archive_name].get("entries", []):
+			if entry.get("referenced_barn", "") != "":
+				continue
+			if not entry.get("valid_bounds", false):
+				continue
+			var entry_name = entry.get("name", "")
+			if entry_name.to_upper().ends_with(".SCN"):
+				if asset_loader.find_asset(result_data, entry_name).is_empty():
+					continue
+				var scene_key = _canonical_scene_key(entry_name.get_basename())
+				if not scene_keys.has(scene_key):
+					scene_keys.append(scene_key)
+					scene_names.append(scene_key)
+	if scene_names.is_empty():
+		scene_names = [START_LOCATION]
+		scene_keys = [START_LOCATION]
+	scene_selector.clear()
+	available_scenes = scene_keys
+	for scene_name in scene_names:
+		scene_selector.add_item(scene_name)
+	if current_scene_key == "" and available_scenes.size() > 0:
+		current_scene_key = available_scenes[0]
+	var current_index = available_scenes.find(current_scene_key)
+	if current_index >= 0:
+		scene_selector.select(current_index)
+	else:
+		scene_selector.select(0)
+	if not scene_selector.is_connected("item_selected", self._on_scene_selected):
+		scene_selector.item_selected.connect(_on_scene_selected)
+
+func _resolve_scene_asset_name(result_data: Dictionary, scene_key: String) -> String:
+	var candidates = [scene_key + ".SCN", scene_key + "_A.SCN", scene_key + "_B.SCN"]
+	for candidate in candidates:
+		if not asset_loader.find_asset(result_data, candidate).is_empty():
+			return candidate
+	var discovered = asset_loader.list_asset_names(result_data, scene_key, [".SCN"], 16)
+	for candidate in discovered:
+		if candidate.to_upper().ends_with(".SCN") and not asset_loader.find_asset(result_data, candidate).is_empty():
+			return candidate
+	return ""
+
+func _on_scene_selected(index: int) -> void:
+	if index < 0 or index >= available_scenes.size():
+		return
+	current_scene_key = available_scenes[index]
+	if current_result_data.is_empty() or current_report_label == null:
+		return
+	_show_selected_scene(current_result_data, current_report_label)
+
+func _free_node_now(node: Node) -> void:
+	if node == null or not is_instance_valid(node):
+		return
+	if node.get_parent() != null:
+		node.get_parent().remove_child(node)
+	node.free()
+
+func _clear_scene_preview_nodes() -> void:
+	var stale_nodes: Array[Node] = []
+	for child in get_children():
+		if child.name == "BSPPreview" or child.name == "SceneAssetLabel":
+			stale_nodes.append(child)
+			continue
+		if child is Node3D and child.name.begins_with("BSP"):
+			stale_nodes.append(child)
+			continue
+		if child.name.begins_with("BSPAmbientLight"):
+			stale_nodes.append(child)
+			continue
+		if child.name == "SkyboxRoot" or child.name == "SceneAudio" or child.name == "SceneMusic":
+			stale_nodes.append(child)
+			continue
+		if child.name == "Player" or child.name == "SIFProxyRoot":
+			stale_nodes.append(child)
+
+	for node in stale_nodes:
+		if node is AudioStreamPlayer:
+			(node as AudioStreamPlayer).stop()
+		_free_node_now(node)
+
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if camera:
+		var old_skybox = camera.get_node_or_null("Skybox")
+		if old_skybox:
+			_free_node_now(old_skybox)
+
+func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
+	_clear_scene_preview_nodes()
+	current_scene_is_interior = false
+	var selected_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
+	var scene_entry = asset_loader.find_asset(result_data, selected_scene_asset)
+	if not scene_entry.is_empty():
+		print("Selected scene asset: %s" % selected_scene_asset)
+		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, selected_scene_asset))
+		_apply_scene_lighting_profile(scene_info)
+		var chosen_bsp = scene_info.get("bsp", "")
+		if chosen_bsp != "":
+			_show_first_bsp(result_data, report, chosen_bsp)
+			show_scene_preview_for_asset(result_data, report, selected_scene_asset)
+			_show_scene_skybox(result_data, report, selected_scene_asset)
+			_show_scene_audio(result_data, report)
+			return
+	_apply_scene_lighting_profile({})
+	_show_first_bsp(result_data, report, current_scene_key)
+	_show_first_playable_scene(result_data, report)
+	_show_scene_skybox(result_data, report, _resolve_scene_asset_name(result_data, current_scene_key))
+	_show_scene_audio(result_data, report)
+
+func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene_asset_name: String) -> void:
+	var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
+	if scene_entry.is_empty():
+		return
+	var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name))
+	var bsp_name = scene_info.get("bsp", "")
+	var bsp_entry = asset_loader.find_asset(result_data, bsp_name) if bsp_name != "" else {}
+	if bsp_entry.is_empty():
+		return
+	print("Previewing scene asset %s -> BSP %s" % [scene_asset_name, bsp_name])
+	var scene_label = Label.new()
+	scene_label.name = "SceneAssetLabel"
+	scene_label.text = scene_asset_name
+	scene_label.position = Vector2(24, 140)
+	scene_label.add_theme_font_size_override("font_size", 14)
+	scene_label.modulate = Color(0.9, 0.9, 0.9)
+	add_child(scene_label)
+
+func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String = "") -> void:
 	print("Scene geometry: searching BSP resources")
 	var placeholder = get_node_or_null("Sphere")
 	if placeholder:
 		placeholder.visible = false
 
-	var scene_bsp_name = _resolve_scene_bsp_name(result_data)
+	var scene_bsp_name = scene_name if scene_name != "" else _resolve_scene_bsp_name(result_data)
 	var entry = asset_loader.find_asset(result_data, scene_bsp_name) if scene_bsp_name != "" else {}
 	if entry.is_empty():
 		entry = asset_loader.find_first_asset_with_extension(result_data, ".BSP")
@@ -267,32 +500,47 @@ func _show_first_bsp(result_data: Dictionary, report: Label) -> void:
 	var textured_surface_count = 0
 	var attempted_texture_names = {}
 	var texture_cache = {}
-	var mesh_surface_indices = {}
+	var normal_texture_cache = {}
+	var unresolved_texture_names = {}
+	var mesh_surface_groups = {}
 	for source_surface_index in geometry["surface_indices"].keys():
-		var mesh_surface_index = min(int(source_surface_index), 255)
-		if not mesh_surface_indices.has(mesh_surface_index):
-			mesh_surface_indices[mesh_surface_index] = PackedInt32Array()
-		var combined_indices = mesh_surface_indices[mesh_surface_index]
+		var texture_name = ""
+		if source_surface_index >= 0 and source_surface_index < geometry["surface_names"].size():
+			texture_name = geometry["surface_names"][source_surface_index]
+		var group_key = texture_name if texture_name != "" else "__surface_%d" % int(source_surface_index)
+		if not mesh_surface_groups.has(group_key):
+			mesh_surface_groups[group_key] = {
+				"texture_name": texture_name,
+				"indices": PackedInt32Array(),
+			}
+		var group = mesh_surface_groups[group_key]
+		var combined_indices: PackedInt32Array = group["indices"]
 		for index in geometry["surface_indices"][source_surface_index]:
 			combined_indices.append(index)
-		mesh_surface_indices[mesh_surface_index] = combined_indices
-	for surface_index in mesh_surface_indices.keys():
+		group["indices"] = combined_indices
+		mesh_surface_groups[group_key] = group
+
+	for group_key in mesh_surface_groups.keys():
+		var group = mesh_surface_groups[group_key]
 		var surface_arrays = []
 		surface_arrays.resize(Mesh.ARRAY_MAX)
 		surface_arrays[Mesh.ARRAY_VERTEX] = geometry["vertices"]
 		surface_arrays[Mesh.ARRAY_TEX_UV] = geometry["uvs"]
-		surface_arrays[Mesh.ARRAY_INDEX] = mesh_surface_indices[surface_index]
+		if geometry.has("normals") and geometry["normals"].size() == geometry["vertices"].size():
+			surface_arrays[Mesh.ARRAY_NORMAL] = geometry["normals"]
+		surface_arrays[Mesh.ARRAY_INDEX] = group["indices"]
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
-		var texture_name = ""
-		if surface_index >= 0 and surface_index < geometry["surface_names"].size():
-			texture_name = geometry["surface_names"][surface_index]
-		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache)
+		var texture_name = group.get("texture_name", "")
+		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
+			unresolved_texture_names[texture_name] = true
+		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
 		if material.albedo_texture != null:
 			textured_surface_count += 1
 		surface_materials.append(material)
 	var instance = MeshInstance3D.new()
 	instance.name = "BSPPreview"
 	instance.mesh = mesh
+	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 	var bounds_min = geometry["vertices"][0]
 	var bounds_max = bounds_min
 	for vertex in geometry["vertices"]:
@@ -310,7 +558,7 @@ func _show_first_bsp(result_data: Dictionary, report: Label) -> void:
 	for material_index in range(surface_materials.size()):
 		instance.set_surface_override_material(material_index, surface_materials[material_index])
 	add_child(instance)
-	_create_scene_lights(geometry, preview_scale, instance.position, bounds_center)
+	_create_scene_lights(result_data, geometry, preview_scale, instance.position, bounds_center)
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if camera:
 		camera.position = Vector3(0, 0, 10)
@@ -319,10 +567,15 @@ func _show_first_bsp(result_data: Dictionary, report: Label) -> void:
 		camera.far = 1000.0
 	print("Scene geometry bounds: min=%s max=%s extent=%s" % [bounds_min, bounds_max, bounds_size])
 	print("Scene textures applied: %d/%d surfaces" % [textured_surface_count, surface_materials.size()])
+	if unresolved_texture_names.size() > 0:
+		var unresolved_samples = unresolved_texture_names.keys().slice(0, 12)
+		print("Scene unresolved textures: %d (samples: %s)" % [unresolved_texture_names.size(), ", ".join(unresolved_samples)])
 	print("Scene ambient lights: %d/%d" % [min(geometry["lights"].size(), MAX_SCENE_LIGHTS), geometry["lights"].size()])
 	print("Scene geometry opened: %s (%d vertices, %d triangles)" % [entry.get("name", ""), geometry["vertices"].size(), geometry["indices"].size() / 3])
 	report.text += "\nScene geometry opened: %s (%d vertices, %d triangles)" % [entry.get("name", ""), geometry["vertices"].size(), geometry["indices"].size() / 3]
 	report.text += "\nScene textures applied: %d/%d surfaces" % [textured_surface_count, surface_materials.size()]
+	if unresolved_texture_names.size() > 0:
+		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
 
 func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
 	var general_sif = asset_loader.find_asset(result_data, START_LOCATION + ".SIF")
@@ -380,25 +633,78 @@ func _resolve_scene_bsp_name(result_data: Dictionary) -> String:
 			return bsp_name
 	return ""
 
-func _create_surface_material(result_data: Dictionary, texture_name: String, attempted_texture_names: Dictionary, texture_cache: Dictionary) -> StandardMaterial3D:
+func _create_surface_material(result_data: Dictionary, texture_name: String, attempted_texture_names: Dictionary, texture_cache: Dictionary, normal_texture_cache: Dictionary) -> StandardMaterial3D:
 	var material = StandardMaterial3D.new()
 	material.albedo_color = Color(0.45, 0.62, 0.74)
 	material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
-	material.alpha_scissor_threshold = 0.5
-	if texture_cache.has(texture_name):
-		material.albedo_texture = texture_cache[texture_name]
+	material.alpha_scissor_threshold = 0.1
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+	material.normal_enabled = true
+	material.roughness = 0.9
+	material.metallic = 0.0
+	material.normal_scale = 2.0
+	var resolved_texture_name = _resolve_texture_asset_name(result_data, texture_name)
+	if texture_cache.has(resolved_texture_name):
+		material.albedo_texture = texture_cache[resolved_texture_name]
+		if normal_texture_cache.has(resolved_texture_name):
+			material.normal_texture = normal_texture_cache[resolved_texture_name]
 		return material
-	if texture_name == "" or attempted_texture_names.size() >= MAX_INITIAL_SCENE_TEXTURES:
+	if resolved_texture_name == "" or attempted_texture_names.size() >= MAX_INITIAL_SCENE_TEXTURES:
 		return material
-	attempted_texture_names[texture_name] = true
-	var texture_data = asset_loader.read_asset(result_data, texture_name)
+	attempted_texture_names[resolved_texture_name] = true
+	var texture_data = asset_loader.read_asset(result_data, resolved_texture_name)
 	var texture_image = asset_loader.decode_gk3_texture(texture_data)
 	if texture_image != null:
 		var texture = ImageTexture.create_from_image(texture_image)
-		texture_cache[texture_name] = texture
+		texture_cache[resolved_texture_name] = texture
 		material.albedo_texture = texture
+		if ENABLE_GENERATED_NORMAL_MAPS:
+			var normal_image = _generate_normal_map_from_albedo(texture_image)
+			if normal_image != null:
+				var normal_texture = ImageTexture.create_from_image(normal_image)
+				normal_texture_cache[resolved_texture_name] = normal_texture
+				material.normal_texture = normal_texture
 	return material
+
+func _generate_normal_map_from_albedo(source_image: Image) -> Image:
+	if source_image == null:
+		return null
+
+	var image = source_image.duplicate()
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+
+	var width = image.get_width()
+	var height = image.get_height()
+	if width < 2 or height < 2:
+		return null
+
+	var normal_image = Image.create(width, height, false, Image.FORMAT_RGBA8)
+	for y in range(height):
+		for x in range(width):
+			var center = image.get_pixel(x, y)
+			if center.a <= 0.001:
+				normal_image.set_pixel(x, y, Color(0.5, 0.5, 1.0, 0.0))
+				continue
+
+			var h_center = center.get_luminance()
+			var h_l = image.get_pixel(max(x - 1, 0), y).get_luminance()
+			var h_r = image.get_pixel(min(x + 1, width - 1), y).get_luminance()
+			var h_u = image.get_pixel(x, max(y - 1, 0)).get_luminance()
+			var h_d = image.get_pixel(x, min(y + 1, height - 1)).get_luminance()
+			var h_ul = image.get_pixel(max(x - 1, 0), max(y - 1, 0)).get_luminance()
+			var h_ur = image.get_pixel(min(x + 1, width - 1), max(y - 1, 0)).get_luminance()
+			var h_dl = image.get_pixel(max(x - 1, 0), min(y + 1, height - 1)).get_luminance()
+			var h_dr = image.get_pixel(min(x + 1, width - 1), min(y + 1, height - 1)).get_luminance()
+
+			var dx = ((h_r - h_l) + 0.5 * ((h_ur + h_dr) - (h_ul + h_dl))) * GENERATED_NORMAL_STRENGTH
+			var dy = ((h_d - h_u) + 0.5 * ((h_dl + h_dr) - (h_ul + h_ur))) * GENERATED_NORMAL_STRENGTH
+			var detail = abs(h_center - 0.5) * 0.35
+			var normal = Vector3(-dx, -dy, 1.0 - detail).normalized()
+			normal_image.set_pixel(x, y, Color(normal.x * 0.5 + 0.5, normal.y * 0.5 + 0.5, normal.z * 0.5 + 0.5, center.a))
+
+	return normal_image
 
 func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	var scene_instance = get_node_or_null("BSPPreview")
@@ -419,10 +725,10 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		if actor.get("hidden", false):
 			continue
 		var fallback_position = Vector3(actor_index * 80.0, 30.0, 0.0)
-		var position = _resolve_sif_position(positions, actor, fallback_position)
+		var entity_position = _resolve_sif_position(positions, actor, fallback_position)
 		var label = actor.get("noun", actor.get("model", actor.get("label", "Actor")))
 		var style = _build_proxy_style(actor, true)
-		_create_entity_proxy(entity_root, "Actor_%d" % actor_index, label, position, style)
+		_create_entity_proxy(entity_root, "Actor_%d" % actor_index, label, entity_position, style)
 		actor_index += 1
 
 	var model_index = 0
@@ -431,12 +737,12 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		if not _should_show_model_proxy(model, model_type):
 			continue
 		var fallback_position = Vector3(model_index * 80.0, 15.0, 80.0)
-		var position = _resolve_sif_position(positions, model, fallback_position)
+		var entity_position = _resolve_sif_position(positions, model, fallback_position)
 		var label = model.get("noun", model.get("model", model.get("label", "Prop")))
 		if label == "":
 			label = model.get("name", "Prop")
 		var style = _build_proxy_style(model, false)
-		_create_entity_proxy(entity_root, "Prop_%d" % model_index, label, position, style)
+		_create_entity_proxy(entity_root, "Prop_%d" % model_index, label, entity_position, style)
 		model_index += 1
 
 func _apply_sif_camera_preview(general_info: Dictionary, timeblock_info: Dictionary) -> void:
@@ -501,9 +807,9 @@ func _apply_sif_camera_view(camera: Camera3D, preview_camera: Dictionary) -> voi
 	_apply_camera_rotation()
 	camera.look_at(look_target, Vector3.UP)
 
-func _transform_to_preview_space(position: Vector3) -> Vector3:
+func _transform_to_preview_space(world_position: Vector3) -> Vector3:
 	var preview_scale = _get_bsp_preview_scale()
-	return (position - scene_preview_bounds_center) * preview_scale
+	return (world_position - scene_preview_bounds_center) * preview_scale
 
 func _get_safe_preview_camera_position(preview_camera: Dictionary) -> Vector3:
 	var raw_position = preview_camera.get("pos", Vector3.ZERO)
@@ -561,10 +867,10 @@ func _build_proxy_style(record: Dictionary, actor: bool) -> Dictionary:
 		style["size"] = Vector3(20.0, 20.0, 20.0)
 	return style
 
-func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, position: Vector3, style: Dictionary) -> void:
+func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, proxy_position: Vector3, style: Dictionary) -> void:
 	var proxy_root = Node3D.new()
 	proxy_root.name = proxy_name
-	proxy_root.position = position
+	proxy_root.position = proxy_position
 	parent.add_child(proxy_root)
 
 	var material = StandardMaterial3D.new()
@@ -608,30 +914,117 @@ func _build_proxy_mesh(shape: String, size: Vector3) -> Mesh:
 	box.size = size
 	return box
 
-func _create_scene_lights(geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3) -> void:
+func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3) -> void:
+	var mul_textures = _get_cached_mul_textures(result_data)
+	var range_multiplier = 1.05 if current_scene_is_interior else 0.65
+	var energy_scale = 3.0 if current_scene_is_interior else 2.0
+	var energy_bias = 1.0 if current_scene_is_interior else 0.6
+	var min_energy = 0.65 if current_scene_is_interior else 0.3
+	var max_energy = 4.5 if current_scene_is_interior else 3.0
 	for light_data in geometry.get("lights", []).slice(0, MAX_SCENE_LIGHTS):
 		var light = OmniLight3D.new()
-		light.name = "BSPAmbientLight_%d" % light_data.get("surface", 0)
+		var surface_index = int(light_data.get("surface", 0))
+		light.name = "BSPAmbientLight_%d" % surface_index
 		var source_position = light_data["position"]
 		var inset_distance = light_data["radius"] * SCENE_LIGHT_INSET_FACTOR
 		var inset_position = source_position.move_toward(bounds_center, inset_distance)
 		light.position = inset_position * preview_scale + preview_position
-		light.omni_range = max(light_data["radius"] * preview_scale, 0.25)
-		light.light_color = Color(1.0, 0.82, 0.62)
-		light.light_energy = 1.5
-		light.shadow_enabled = false
+		light.omni_range = max(light_data["radius"] * preview_scale * range_multiplier, 0.45)
+		var color = _surface_light_color(mul_textures, surface_index)
+		light.light_color = color
+		light.light_energy = clamp(color.get_luminance() * energy_scale + energy_bias, min_energy, max_energy)
+		light.shadow_enabled = ENABLE_SCENE_LIGHT_SHADOWS
+		light.shadow_normal_bias = 0.0
+		light.shadow_bias = 0.0
+		light.shadow_blur = 0.0
+		light.light_specular = 0.0
 		add_child(light)
 
-func _show_scene_skybox(result_data: Dictionary, report: Label) -> void:
-	var scene_entry = asset_loader.find_asset(result_data, "CD1_A.SCN")
+func _get_cached_mul_textures(result_data: Dictionary) -> Array:
+	if cached_mul_textures.size() > 0:
+		return cached_mul_textures
+
+	var mul_asset_name = ""
+	for archive_name in result_data.get("brn", {}).keys():
+		for entry in result_data["brn"][archive_name].get("entries", []):
+			var entry_name = entry.get("name", "")
+			if entry_name.to_upper().ends_with(".MUL"):
+				mul_asset_name = entry_name
+				break
+		if mul_asset_name != "":
+			break
+
+	if mul_asset_name == "":
+		return []
+
+	cached_mul_asset_name = mul_asset_name
+	var mul_entry = asset_loader.find_asset(result_data, mul_asset_name)
+	if mul_entry.is_empty():
+		return []
+
+	var mul_data = asset_loader.read_asset(result_data, mul_asset_name)
+	var mul_info = asset_loader.decode_gk3_mul(mul_data)
+	if not mul_info.get("ok", false):
+		return []
+
+	cached_mul_textures = mul_info.get("textures", [])
+	return cached_mul_textures
+
+func _surface_light_color(mul_textures: Array, surface_index: int) -> Color:
+	var default_color = Color(1.0, 0.82, 0.62)
+	if mul_textures.is_empty() or surface_index < 0 or surface_index >= mul_textures.size():
+		return default_color
+	if cached_surface_light_colors.has(surface_index):
+		return cached_surface_light_colors[surface_index]
+
+	var texture = mul_textures[surface_index]
+	if texture == null:
+		cached_surface_light_colors[surface_index] = default_color
+		return default_color
+
+	var width = texture.get_width()
+	var height = texture.get_height()
+	if width <= 0 or height <= 0:
+		cached_surface_light_colors[surface_index] = default_color
+		return default_color
+
+	var step_x = max(1, int(ceil(float(width) / float(LIGHT_COLOR_SAMPLE_GRID))))
+	var step_y = max(1, int(ceil(float(height) / float(LIGHT_COLOR_SAMPLE_GRID))))
+	var accum_r = 0.0
+	var accum_g = 0.0
+	var accum_b = 0.0
+	var sample_count = 0
+	for y in range(0, height, step_y):
+		for x in range(0, width, step_x):
+			var sample = texture.get_pixel(x, y)
+			accum_r += sample.r
+			accum_g += sample.g
+			accum_b += sample.b
+			sample_count += 1
+
+	if sample_count <= 0:
+		cached_surface_light_colors[surface_index] = default_color
+		return default_color
+
+	var color = Color(accum_r / sample_count, accum_g / sample_count, accum_b / sample_count, 1.0)
+	cached_surface_light_colors[surface_index] = color
+	return color
+
+func _show_scene_skybox(result_data: Dictionary, report: Label, scene_asset_name: String = "") -> void:
+	var resolved_scene_asset = scene_asset_name
+	if resolved_scene_asset == "":
+		resolved_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
+	if resolved_scene_asset == "":
+		resolved_scene_asset = START_LOCATION + "_A.SCN"
+	var scene_entry = asset_loader.find_asset(result_data, resolved_scene_asset)
 	if scene_entry.is_empty():
-		report.text += "\nSkybox: CD1_A.SCN missing"
+		report.text += "\nSkybox: %s missing" % resolved_scene_asset
 		return
-	var scene_data = asset_loader.read_asset(result_data, "CD1_A.SCN")
+	var scene_data = asset_loader.read_asset(result_data, resolved_scene_asset)
 	var scene_info = asset_loader.decode_gk3_scene_asset(scene_data)
 	var skybox_names = scene_info.get("skybox", {})
 	if skybox_names.is_empty():
-		report.text += "\nSkybox: no faces defined in CD1_A.SCN"
+		report.text += "\nSkybox: no faces defined in %s" % resolved_scene_asset
 		return
 	var loaded_faces = _create_camera_skybox(result_data, skybox_names)
 	print("Skybox loaded: %d/%d faces" % [loaded_faces, skybox_names.size()])
@@ -643,7 +1036,7 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary) ->
 		return 0
 	var old_skybox = camera.get_node_or_null("Skybox")
 	if old_skybox:
-		old_skybox.queue_free()
+		_free_node_now(old_skybox)
 	var skybox = Node3D.new()
 	skybox.name = "Skybox"
 	camera.add_child(skybox)
@@ -663,7 +1056,10 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary) ->
 	for face_name in faces:
 		if not corrected_names.has(face_name):
 			continue
-		var image = _load_gk3_texture_image(result_data, corrected_names[face_name])
+		var face_texture_name = str(corrected_names.get(face_name, "")).strip_edges()
+		if face_texture_name == "":
+			continue
+		var image = _load_gk3_texture_image(result_data, face_texture_name)
 		if image == null:
 			continue
 		if face_name == "up" or face_name == "down":
@@ -684,13 +1080,37 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary) ->
 		loaded_faces += 1
 	return loaded_faces
 
+func _resolve_texture_asset_name(result_data: Dictionary, texture_name: String) -> String:
+	var candidate = texture_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if candidate == "":
+		return ""
+	if not asset_loader.find_asset(result_data, candidate).is_empty():
+		return candidate
+	if not candidate.contains("."):
+		for extension in [".BMP", ".bmp", ".ACT", ".act", ".TGA", ".tga", ".DDS", ".dds", ".PNG", ".png"]:
+			var with_extension = candidate + extension
+			if not asset_loader.find_asset(result_data, with_extension).is_empty():
+				return with_extension
+	return ""
+
 func _load_gk3_texture_image(result_data: Dictionary, texture_name: String) -> Image:
-	var texture_data = asset_loader.read_asset(result_data, texture_name)
+	var resolved_name = _resolve_texture_asset_name(result_data, texture_name)
+	if resolved_name == "":
+		print("Skybox texture missing: %s" % texture_name)
+		return null
+	var texture_data = asset_loader.read_asset(result_data, resolved_name)
 	return asset_loader.decode_gk3_texture(texture_data)
 
 func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
+	var old_music = get_node_or_null("SceneMusic") as AudioStreamPlayer
+	if old_music:
+		old_music.stop()
+		_free_node_now(old_music)
+
 	var soundtrack_names = []
 	for sif_name in [START_LOCATION + ".SIF", START_LOCATION + START_TIMEBLOCK + ".SIF"]:
+		if asset_loader.find_asset(result_data, sif_name).is_empty():
+			continue
 		var sif_data = asset_loader.read_asset(result_data, sif_name)
 		var sif = asset_loader.decode_gk3_sif(sif_data)
 		for soundtrack_name in sif.get("ambient", []):
@@ -699,6 +1119,8 @@ func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
 	print("Scene audio soundtrack references: %d" % soundtrack_names.size())
 	var sound_names = []
 	for soundtrack_name in soundtrack_names:
+		if asset_loader.find_asset(result_data, soundtrack_name).is_empty():
+			continue
 		var soundtrack_data = asset_loader.read_asset(result_data, soundtrack_name)
 		var soundtrack = asset_loader.decode_gk3_soundtrack(soundtrack_data)
 		for sound_name in soundtrack.get("sounds", []):

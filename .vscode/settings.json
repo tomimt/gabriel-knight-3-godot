@@ -1,0 +1,11 @@
+{
+  "files.exclude": {
+    "**/.godot": true
+  },
+  "search.exclude": {
+    "**/.godot": true
+  },
+  "files.watcherExclude": {
+    "**/.godot/**": true
+  }
+}

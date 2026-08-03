@@ -1,0 +1,98 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "scan-godot-encoding-issues",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoProfile",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				"$ext = @('*.gd','*.tscn','*.tres','*.cfg','*.import','*.godot','*.md','*.txt','*.uid'); $hits = Get-ChildItem -Recurse -File -Include $ext | ForEach-Object { $bytes = [System.IO.File]::ReadAllBytes($_.FullName); if ($bytes -contains 0) { \"HAS-NUL`t$($_.FullName)\" } elseif ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) { \"UTF16-BOM`t$($_.FullName)\" } }; if (-not $hits) { 'No NUL/UTF16 issues in scanned text files.' } else { $hits }"
+			],
+			"problemMatcher": []
+		},
+		{
+			"label": "scan-godot-encoding-issues-2",
+			"type": "shell",
+			"command": "$ext = @(\"*.gd\",\"*.tscn\",\"*.tres\",\"*.cfg\",\"*.import\",\"*.godot\",\"*.md\",\"*.txt\",\"*.uid\"); $hits = Get-ChildItem -Recurse -File -Include $ext | ForEach-Object { $bytes = [System.IO.File]::ReadAllBytes($_.FullName); if ($bytes -contains 0) { \"HAS-NUL`t$($_.FullName)\" } elseif ($bytes.Length -ge 2 -and (($bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or ($bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF))) { \"UTF16-BOM`t$($_.FullName)\" } }; if (-not $hits) { \"No NUL/UTF16 issues in scanned text files.\" } else { $hits }",
+			"problemMatcher": []
+		},
+		{
+			"label": "run-encoding-scan-py",
+			"type": "shell",
+			"command": "python tools/scan_encoding_issues.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "audit-godot-text-encodings",
+			"type": "shell",
+			"command": "python tools/audit_text_encodings.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "audit-dotgodot-text",
+			"type": "shell",
+			"command": "python tools/audit_dotgodot_text.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "full-binary-nul-scan",
+			"type": "shell",
+			"command": "python tools/full_binary_nul_scan.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "git-status",
+			"type": "shell",
+			"command": "git status --short",
+			"problemMatcher": []
+		},
+		{
+			"label": "git-log",
+			"type": "shell",
+			"command": "git log --oneline --decorate -n 20",
+			"problemMatcher": []
+		},
+		{
+			"label": "scan-hidden-chars",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"-c",
+				"from pathlib import Path\nroot=Path(r'd:/godot/projects/gabriel-knight-3')\nfiles=[root/'scripts/asset_loader.gd',root/'scripts/interpreter.gd',root/'scripts/inspect_gk3_data.gd']\nfor p in files:\n    data=p.read_bytes()\n    bad=[]\n    for i,b in enumerate(data):\n        if b in (9,10,13,32):\n            continue\n        if 32 <= b <= 126:\n            continue\n        bad.append((i,b))\n    tabs=data.count(b'\\t')\n    spaces=sum(1 for line in data.splitlines() if line.startswith(b' '))\n    print(p.name, 'tabs=', tabs, 'space-indented-lines=', spaces, 'nonprintable=', len(bad))\n    if bad:\n        print('  first=', bad[:10])"
+			],
+			"problemMatcher": []
+		},
+		{
+			"label": "scan-gdscript-whitespace",
+			"type": "shell",
+			"command": "python tools/scan_gdscript_whitespace.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "scan-gdscript-whitespace-2",
+			"type": "shell",
+			"command": "python tools/scan_gdscript_whitespace.py",
+			"problemMatcher": []
+		},
+		{
+			"label": "check-file-encodings",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"-c",
+				"from pathlib import Path\nfiles = [Path(r'd:/godot/projects/gabriel-knight-3/scripts/asset_loader.gd'), Path(r'd:/godot/projects/gabriel-knight-3/scripts/interpreter.gd'), Path(r'd:/godot/projects/gabriel-knight-3/scripts/inspect_gk3_data.gd'), Path(r'd:/godot/projects/gabriel-knight-3/.vscode/settings.json')]\nfor p in files:\n    b = p.read_bytes()\n    bom = 'none'\n    if b.startswith(b'\\xef\\xbb\\xbf'):\n        bom = 'utf-8-sig'\n    elif b.startswith(b'\\xff\\xfe'):\n        bom = 'utf-16-le'\n    elif b.startswith(b'\\xfe\\xff'):\n        bom = 'utf-16-be'\n    try:\n        b.decode('utf-8')\n        dec = 'utf-8-decodable'\n    except UnicodeDecodeError as e:\n        dec = f'utf-8-decode-fail:{e}'\n    print(f'{p.name}\\tbom={bom}\\t{dec}\\tcontains-nul={b\"\\x00\" in b}')"
+			],
+			"problemMatcher": []
+		},
+		{
+			"label": "check-file-encodings",
+			"type": "shell",
+			"command": "python tools/check_file_encodings.py",
+			"problemMatcher": []
+		}
+	]
+}

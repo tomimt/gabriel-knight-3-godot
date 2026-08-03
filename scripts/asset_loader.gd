@@ -293,6 +293,10 @@ func list_asset_names(game_data: Dictionary, prefix: String, extensions: Array, 
 		if not archives.has(archive_name):
 			continue
 		for entry in archives[archive_name].get("entries", []):
+			if entry.get("referenced_barn", "") != "":
+				continue
+			if not entry.get("valid_bounds", false):
+				continue
 			var entry_name = entry.get("name", "")
 			var matches_extension = false
 			for extension in extensions:
@@ -309,7 +313,7 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 	if data.is_empty():
 		return result
 	var section = ""
-	for raw_line in data.get_string_from_utf8().split("\n"):
+	for raw_line in _byte_array_to_safe_ascii(data).split("\n"):
 		var line = raw_line.strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
@@ -333,11 +337,9 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 	if data.is_empty():
 		return result
 
-	var text = data.get_string_from_utf8()
+	var text = _byte_array_to_safe_ascii(data)
 	var lines = text.split("\n")
 	var section = ""
-	var current_record = {}
-	var current_section_name = ""
 
 	for raw_line in lines:
 		var line = raw_line.strip_edges()
@@ -345,14 +347,11 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			continue
 		if line.begins_with("[") and line.ends_with("]"):
 			section = line.substr(1, line.length() - 2).strip_edges().to_lower()
-			current_section_name = section
 			continue
 
 		var separator = line.find("=")
 		if separator < 0:
 			continue
-		var key = line.substr(0, separator).strip_edges().to_lower()
-		var value = _strip_gk3_sif_quotes(line.substr(separator + 1).strip_edges())
 
 		if section == "actors":
 			var record = _parse_gk3_sif_record(line)
@@ -459,7 +458,7 @@ func decode_gk3_soundtrack(data: PackedByteArray) -> Dictionary:
 	if data.is_empty():
 		return result
 	var section = ""
-	for raw_line in data.get_string_from_utf8().split("\n"):
+	for raw_line in _byte_array_to_safe_ascii(data).split("\n"):
 		var line = raw_line.strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
@@ -518,14 +517,17 @@ func decode_wav_stream(data: PackedByteArray) -> AudioStreamWAV:
 	return stream
 
 func read_asset(game_data: Dictionary, asset_name: String, max_bytes: int = 0) -> PackedByteArray:
-	var entry = find_asset(game_data, asset_name)
+	var requested_name = str(asset_name).strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if requested_name == "":
+		return PackedByteArray()
+	var entry = find_asset(game_data, requested_name)
 	if entry.is_empty():
-		push_error("GK3 asset not found: %s" % asset_name)
+		push_error("GK3 asset not found: %s" % requested_name)
 		return PackedByteArray()
 	if entry.get("compression", 0) == 2:
-		return _read_lzo_asset(entry, asset_name)
+		return _read_lzo_asset(entry, requested_name)
 	if entry.get("compression", 0) != 0:
-		push_error("Compressed GK3 asset requires a decompressor: %s (type %d)" % [asset_name, entry.get("compression", 0)])
+		push_error("Compressed GK3 asset requires a decompressor: %s (type %d)" % [requested_name, entry.get("compression", 0)])
 		return PackedByteArray()
 	var read_limit = entry.get("data_size", 0)
 	if max_bytes > 0:
@@ -561,7 +563,7 @@ func _read_lzo_asset(entry: Dictionary, asset_name: String) -> PackedByteArray:
 	return data
 
 func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "vertices": PackedVector3Array(), "uvs": PackedVector2Array(), "indices": PackedInt32Array(), "surface_indices": {}, "surface_names": [], "lights": [], "polygon_count": 0}
+	var result = {"ok": false, "vertices": PackedVector3Array(), "uvs": PackedVector2Array(), "normals": PackedVector3Array(), "indices": PackedInt32Array(), "surface_indices": {}, "surface_names": [], "lights": [], "polygon_count": 0}
 	if data.size() < 56 or data.slice(0, 4).get_string_from_ascii() != "NECS":
 		return result
 
@@ -595,7 +597,11 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 		cursor += 4
 		if cursor + 32 > data.size():
 			return result
-		surface_names.append(data.slice(cursor, cursor + 32).get_string_from_ascii())
+		var raw_surface_name = data.slice(cursor, cursor + 32)
+		var null_index = raw_surface_name.find(0)
+		if null_index >= 0:
+			raw_surface_name = raw_surface_name.slice(0, null_index)
+		surface_names.append(raw_surface_name.get_string_from_ascii().strip_edges())
 		cursor += 32 + 8 + 8 + 4 + 4
 	cursor += node_count * 16
 	var polygon_records = []
@@ -651,28 +657,67 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 
 	var triangle_indices = PackedInt32Array()
 	var surface_indices = {}
+	var normals = PackedVector3Array()
+	normals.resize(vertices.size())
+	for normal_index in range(normals.size()):
+		normals[normal_index] = Vector3.ZERO
+	var scene_center = Vector3.ZERO
+	if vertices.size() > 0:
+		for vertex in vertices:
+			scene_center += vertex
+		scene_center /= vertices.size()
 	for polygon in polygon_records:
 		var start = polygon.offset
 		var count = polygon.count
 		if start < 0 or count < 3 or start + count > source_indices.size():
 			continue
 		for fan_index in range(1, count - 1):
-			triangle_indices.append(source_indices[start])
-			triangle_indices.append(source_indices[start + fan_index + 1])
-			triangle_indices.append(source_indices[start + fan_index])
+			var i0 = source_indices[start]
+			var i1 = source_indices[start + fan_index + 1]
+			var i2 = source_indices[start + fan_index]
+			var v0 = vertices[i0]
+			var v1 = vertices[i1]
+			var v2 = vertices[i2]
+			var face_normal = (v1 - v0).cross(v2 - v0)
+			var face_center = (v0 + v1 + v2) / 3.0
+			var face_area = face_normal.length()
+			if face_area > 0.000001:
+				face_normal = face_normal / face_area
+				if face_normal.dot(face_center - scene_center) < 0.0:
+					face_normal = -face_normal
+					var temp = i1
+					i1 = i2
+					i2 = temp
+				var temp_v = v1
+				v1 = v2
+				v2 = temp_v
+				face_normal = -face_normal
+			triangle_indices.append(i0)
+			triangle_indices.append(i1)
+			triangle_indices.append(i2)
 			if not surface_indices.has(polygon.surface):
 				surface_indices[polygon.surface] = PackedInt32Array()
 			var surface_triangles = surface_indices[polygon.surface]
-			surface_triangles.append(source_indices[start])
-			surface_triangles.append(source_indices[start + fan_index + 1])
-			surface_triangles.append(source_indices[start + fan_index])
+			surface_triangles.append(i0)
+			surface_triangles.append(i1)
+			surface_triangles.append(i2)
 			surface_indices[polygon.surface] = surface_triangles
+			var weight = face_area * 0.5
+			for normal_vertex_index in [i0, i1, i2]:
+				normals[normal_vertex_index] += face_normal * weight
+
+	for normal_index in range(normals.size()):
+		if normals[normal_index].length_squared() > 0.000001:
+			normals[normal_index] = normals[normal_index].normalized()
+		else:
+			normals[normal_index] = Vector3.UP
 
 	result["ok"] = true
 	result["root_node"] = root_node
 	result["other_index_count"] = other_index_count
 	result["vertices"] = vertices
 	result["uvs"] = uvs
+	result["normals"] = normals
 	result["indices"] = triangle_indices
 	result["surface_indices"] = surface_indices
 	result["surface_names"] = surface_names
@@ -703,7 +748,7 @@ func inspect_brn_header(brn_path: String) -> void:
 	if hdr.size() >= 4:
 		print("Magic bytes: %d %d %d %d" % [hdr[0], hdr[1], hdr[2], hdr[3]])
 		var magic_bytes = hdr.slice(0, 4)
-		var magic_string = magic_bytes.get_string_from_utf8()
+		var magic_string = magic_bytes.get_string_from_ascii()
 		print("Magic string: %s" % magic_string)
 	return
 
@@ -717,12 +762,87 @@ func _read_u16_le(data: PackedByteArray, offset: int) -> int:
 		return -1
 	return data[offset] | (data[offset + 1] << 8)
 
+func decode_gk3_mul(data: PackedByteArray) -> Dictionary:
+	var result = {"ok": false, "textures": []}
+	if data.size() < 8:
+		return result
+	var header = data.slice(0, 4).get_string_from_ascii()
+	if header != "TLUM":
+		return result
+	var bitmap_count = _read_u32_le(data, 4)
+	if bitmap_count <= 0:
+		return result
+	var cursor = 8
+	var textures = []
+	for index in range(bitmap_count):
+		if cursor >= data.size():
+			break
+		var magic = _read_u16_le(data, cursor)
+		if magic == 0x3136:
+			var width = _read_u16_le(data, cursor + 4)
+			var height = _read_u16_le(data, cursor + 6)
+			var row_padding = 2 if (width & 1) != 0 else 0
+			var expected_size = 8 + height * (width * 2 + row_padding)
+			if expected_size > data.size() - cursor:
+				break
+			var image = Image.create(width, height, false, Image.FORMAT_RGBA8)
+			var pixel_cursor = cursor + 8
+			for y in range(height):
+				for x in range(width):
+					var pixel = _read_u16_le(data, pixel_cursor)
+					pixel_cursor += 2
+					var red = ((pixel >> 11) & 0x1f) / 31.0
+					var green = ((pixel >> 5) & 0x3f) / 63.0
+					var blue = (pixel & 0x1f) / 31.0
+					image.set_pixel(x, y, Color(red, green, blue, 1.0))
+				if (width & 1) != 0:
+					pixel_cursor += 2
+			cursor += expected_size
+			textures.append(image)
+		elif magic == 0x4D42:
+			var dib_header_size = _read_u32_le(data, cursor + 14)
+			if dib_header_size <= 0:
+				break
+			var width = _read_u32_le(data, cursor + 18)
+			var height = _read_u32_le(data, cursor + 22)
+			if width <= 0 or height <= 0:
+				break
+			var bits_per_pixel = _read_u16_le(data, cursor + 28)
+			var row_size = (((bits_per_pixel * width) + 31) >> 5) * 4
+			var bytes_per_pixel = bits_per_pixel >> 3
+			var pixel_data_offset = _read_u32_le(data, cursor + 10)
+			var image = Image.create(width, height, false, Image.FORMAT_RGBA8)
+			var pixel_cursor = cursor + pixel_data_offset
+			for y in range(height):
+				for x in range(width):
+					var offset = pixel_cursor + (height - 1 - y) * row_size + x * bytes_per_pixel
+					if offset + 2 >= data.size():
+						break
+					var red = data[offset + 2] / 255.0
+					var green = data[offset + 1] / 255.0
+					var blue = data[offset] / 255.0
+					image.set_pixel(x, y, Color(red, green, blue, 1.0))
+			cursor += max(1, pixel_data_offset + row_size * height)
+			textures.append(image)
+		else:
+			break
+	result["ok"] = true
+	result["textures"] = textures
+	return result
+
 func decode_gk3_texture(data: PackedByteArray) -> Image:
 	if data.size() < 8:
 		return null
 
 	# GK3's compact texture format starts with the identifiers 0x3136 and 0x4D6E.
 	if _read_u16_le(data, 0) != 0x3136 or _read_u16_le(data, 2) != 0x4D6E:
+		var fallback = Image.new()
+		if fallback.load_bmp_from_buffer(data) == OK:
+			return _fix_transparent_edge_rgb(_apply_gk3_chroma_key(fallback))
+		if fallback.load_tga_from_buffer(data) == OK:
+			return _fix_transparent_edge_rgb(_apply_gk3_chroma_key(fallback))
+		if fallback.load_png_from_buffer(data) == OK:
+			return _fix_transparent_edge_rgb(_apply_gk3_chroma_key(fallback))
 		return null
 
 	var height = _read_u16_le(data, 4)
@@ -748,6 +868,69 @@ func decode_gk3_texture(data: PackedByteArray) -> Image:
 			var alpha = 0.0 if red > 0.78 and green < 0.4 and blue > 0.78 else 1.0
 			image.set_pixel(x, y, Color(red, green, blue, alpha))
 		cursor += row_padding
+	return _fix_transparent_edge_rgb(image)
+
+func _apply_gk3_chroma_key(image: Image) -> Image:
+	if image == null:
+		return null
+
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+
+	var width = image.get_width()
+	var height = image.get_height()
+	for y in range(height):
+		for x in range(width):
+			var c = image.get_pixel(x, y)
+			if c.r > 0.78 and c.g < 0.4 and c.b > 0.78:
+				image.set_pixel(x, y, Color(0.0, 0.0, 0.0, 0.0))
+	return image
+
+func _fix_transparent_edge_rgb(image: Image) -> Image:
+	if image == null:
+		return null
+
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+
+	var width = image.get_width()
+	var height = image.get_height()
+	if width <= 0 or height <= 0:
+		return image
+
+	# Use a source copy so neighbor sampling is stable within the pass.
+	var source = image.duplicate()
+	var offsets = [
+		Vector2i(-1, -1), Vector2i(0, -1), Vector2i(1, -1),
+		Vector2i(-1, 0),                    Vector2i(1, 0),
+		Vector2i(-1, 1),  Vector2i(0, 1),  Vector2i(1, 1),
+	]
+
+	for y in range(height):
+		for x in range(width):
+			var c = source.get_pixel(x, y)
+			if c.a > 0.0:
+				continue
+
+			var accum_r = 0.0
+			var accum_g = 0.0
+			var accum_b = 0.0
+			var count = 0
+			for offset in offsets:
+				var nx = x + offset.x
+				var ny = y + offset.y
+				if nx < 0 or ny < 0 or nx >= width or ny >= height:
+					continue
+				var n = source.get_pixel(nx, ny)
+				if n.a > 0.0:
+					accum_r += n.r
+					accum_g += n.g
+					accum_b += n.b
+					count += 1
+
+			if count > 0:
+				image.set_pixel(x, y, Color(accum_r / count, accum_g / count, accum_b / count, 0.0))
+
 	return image
 
 func _read_fixed_ascii(f: FileAccess, length: int) -> String:
