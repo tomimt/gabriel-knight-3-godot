@@ -124,6 +124,10 @@ func _ready():
 		return
 	var lzo_helper = config.get_value("paths", "LzoHelper", "res://native/bin/gk3_lzo_extract.exe")
 	asset_loader.set_lzo_helper_path(ProjectSettings.globalize_path(str(lzo_helper)))
+	var ffmpeg_helper = str(config.get_value("paths", "FFmpeg", "ffmpeg"))
+	if ffmpeg_helper.begins_with("res://"):
+		ffmpeg_helper = ProjectSettings.globalize_path(ffmpeg_helper)
+	asset_loader.set_ffmpeg_path(ffmpeg_helper)
 	data_dir = data_dir.strip_edges()
 	data_dir = str(data_dir).replace("\\", "/")
 	if data_dir.ends_with("/"):
@@ -1142,7 +1146,7 @@ func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
 		report.text += "\nAudio: no WAV soundtrack found"
 		return
 	var audio_data = asset_loader.read_asset(result_data, chosen_sound)
-	var stream = asset_loader.decode_wav_stream(audio_data)
+	var stream = asset_loader.decode_audio_stream(audio_data, chosen_sound)
 	if stream == null:
 		print("Scene audio: unsupported WAV encoding %s; searching fallback" % chosen_sound)
 		var fallback_audio = _find_decodable_wav(result_data)
@@ -1172,7 +1176,7 @@ func _find_decodable_wav(result_data: Dictionary) -> Dictionary:
 				continue
 			attempts += 1
 			var data = asset_loader.read_asset(result_data, entry.get("name", ""))
-			var stream = asset_loader.decode_wav_stream(data)
+			var stream = asset_loader.decode_audio_stream(data, entry.get("name", ""))
 			if stream != null:
 				return {"name": entry.get("name", ""), "stream": stream}
 	return {}

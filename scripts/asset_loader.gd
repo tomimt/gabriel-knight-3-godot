@@ -2,12 +2,22 @@ extends Node
 
 # Simple GK3 data loader + basic BRN index and file list support.
 var lzo_helper_path = ""
+var ffmpeg_path = ""
+const FFMPEG_FALLBACK_PATHS = [
+	"D:/stuff/LLPlayer-v0.3.0-x64/Whisper/Faster-Whisper-XXL/ffmpeg.exe",
+	"C:/ffmpeg/bin/ffmpeg.exe",
+	"C:/Program Files/ffmpeg/bin/ffmpeg.exe",
+	"C:/Program Files (x86)/ffmpeg/bin/ffmpeg.exe",
+]
 
 func _ready():
 	print("AssetLoader ready")
 
 func set_lzo_helper_path(path: String) -> void:
 	lzo_helper_path = path
+
+func set_ffmpeg_path(path: String) -> void:
+	ffmpeg_path = path
 
 func _byte_array_to_safe_ascii(data: PackedByteArray) -> String:
 	var s = ""
@@ -515,6 +525,81 @@ func decode_wav_stream(data: PackedByteArray) -> AudioStreamWAV:
 	stream.mix_rate = sample_rate
 	stream.stereo = channels > 1
 	return stream
+
+func decode_audio_stream(data: PackedByteArray, asset_name: String = "") -> AudioStreamWAV:
+	var stream = decode_wav_stream(data)
+	if stream != null:
+		return stream
+	var resolved_ffmpeg = _resolve_ffmpeg_path()
+	if resolved_ffmpeg == "":
+		return null
+	var transcoded = _transcode_audio_with_ffmpeg(data, resolved_ffmpeg, asset_name)
+	if transcoded.is_empty():
+		return null
+	return decode_wav_stream(transcoded)
+
+func _resolve_ffmpeg_path() -> String:
+	var configured = ffmpeg_path.strip_edges()
+	if configured != "":
+		if configured.contains(":/") or configured.contains("\\") or configured.begins_with("/"):
+			if FileAccess.file_exists(configured):
+				return configured
+		else:
+			var probe_output = []
+			if OS.execute(configured, PackedStringArray(["-version"]), probe_output, true) == 0:
+				return configured
+	for candidate in FFMPEG_FALLBACK_PATHS:
+		if FileAccess.file_exists(candidate):
+			return candidate
+	return ""
+
+func _transcode_audio_with_ffmpeg(data: PackedByteArray, ffmpeg_exe: String, asset_name: String) -> PackedByteArray:
+	if data.is_empty():
+		return PackedByteArray()
+	var output_dir = ProjectSettings.globalize_path("user://gk3_audio")
+	if not DirAccess.dir_exists_absolute(output_dir):
+		if DirAccess.make_dir_recursive_absolute(output_dir) != OK:
+			return PackedByteArray()
+
+	var stem = _safe_file_name(asset_name if asset_name != "" else "scene_audio")
+	if stem == "":
+		stem = "scene_audio"
+	var input_path = output_dir.path_join(stem + ".src.wav")
+	var output_path = output_dir.path_join(stem + ".pcm.wav")
+
+	var input_file = FileAccess.open(input_path, FileAccess.WRITE)
+	if not input_file:
+		return PackedByteArray()
+	input_file.store_buffer(data)
+	input_file.close()
+
+	var arguments = PackedStringArray([
+		"-y",
+		"-i", input_path,
+		"-acodec", "pcm_s16le",
+		"-ar", "22050",
+		"-ac", "2",
+		output_path,
+	])
+	var ffmpeg_output = []
+	var exit_code = OS.execute(ffmpeg_exe, arguments, ffmpeg_output, true)
+	if exit_code != 0 or not FileAccess.file_exists(output_path):
+		if not ffmpeg_output.is_empty():
+			push_warning("FFmpeg audio transcode failed for %s: %s" % [asset_name, "\n".join(ffmpeg_output)])
+		DirAccess.remove_absolute(input_path)
+		DirAccess.remove_absolute(output_path)
+		return PackedByteArray()
+
+	var output_file = FileAccess.open(output_path, FileAccess.READ)
+	if not output_file:
+		DirAccess.remove_absolute(input_path)
+		DirAccess.remove_absolute(output_path)
+		return PackedByteArray()
+	var transcoded = output_file.get_buffer(output_file.get_length())
+	output_file.close()
+	DirAccess.remove_absolute(input_path)
+	DirAccess.remove_absolute(output_path)
+	return transcoded
 
 func read_asset(game_data: Dictionary, asset_name: String, max_bytes: int = 0) -> PackedByteArray:
 	var requested_name = str(asset_name).strip_edges().trim_prefix("\"").trim_suffix("\"")

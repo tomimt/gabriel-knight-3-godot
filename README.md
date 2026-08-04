@@ -24,6 +24,7 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - Opening captions are supported during cinematics (`.srt` recommended), with a best-effort parser for simple `.yak`-style caption lines.
 - If a configured caption path points to a `.yak` asset name (for example `DAY3-3.yak`) and no loose file exists, startup attempts BRN asset extraction through `asset_loader.gd`.
 - If a configured source clip is only available as `.bik`, startup can auto-convert it to `.ogv` through the native bridge (`paths.BinkBridge`) and FFmpeg (`paths.FFmpeg`).
+- Scene audio now falls back to FFmpeg for unsupported GK3 WAV codecs (for example `2MENFOLLOW.WAV`), transcoding to PCM before creating a Godot `AudioStreamWAV`.
 - `asset_loader.gd` reads the documented GK3 Barn TOC structure and indexes the original archives.
 - `find_asset()`, `read_asset()`, and `extract_asset()` provide name-based access using deterministic archive priority.
 - Uncompressed resources can currently be read or extracted directly.
