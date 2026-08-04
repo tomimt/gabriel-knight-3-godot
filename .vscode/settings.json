@@ -7,5 +7,11 @@
   },
   "files.watcherExclude": {
     "**/.godot/**": true
+  },
+  "cmake.useCMakePresets": "always",
+  "cmake.defaultConfigurePreset": "default",
+  "cmake.defaultBuildPreset": "default-build",
+  "cmake.configureSettings": {
+    "GENGINE_ROOT": "D:/stuff/gengine-master"
   }
 }

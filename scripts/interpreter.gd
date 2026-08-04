@@ -12,12 +12,14 @@ const GENERATED_NORMAL_STRENGTH = 2.0
 const OUTDOOR_SUN_ENERGY = 1.6
 const OUTDOOR_AMBIENT_ENERGY = 0.7
 const INDOOR_AMBIENT_ENERGY = 0.28
-const START_LOCATION = "CD1"
-const START_TIMEBLOCK = "102P"
+const DEFAULT_START_LOCATION = "R25"
+const DEFAULT_START_TIMEBLOCK = "110A"
 const CAMERA_WALK_SPEED = 2.0
 const CAMERA_SPRINT_SPEED = 6.0
 const CAMERA_MOUSE_SENSITIVITY = 0.0025
 const CAMERA_PITCH_LIMIT = 1.5
+@export var start_location := DEFAULT_START_LOCATION
+@export var start_timeblock := DEFAULT_START_TIMEBLOCK
 var camera_yaw = 0.0
 var camera_pitch = 0.0
 var camera_captured = false
@@ -358,8 +360,8 @@ func _build_scene_selector(result_data: Dictionary) -> void:
 					scene_keys.append(scene_key)
 					scene_names.append(scene_key)
 	if scene_names.is_empty():
-		scene_names = [START_LOCATION]
-		scene_keys = [START_LOCATION]
+		scene_names = [start_location]
+		scene_keys = [start_location]
 	scene_selector.clear()
 	available_scenes = scene_keys
 	for scene_name in scene_names:
@@ -578,14 +580,14 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
 
 func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
-	var general_sif = asset_loader.find_asset(result_data, START_LOCATION + ".SIF")
-	var timeblock_sif = asset_loader.find_asset(result_data, START_LOCATION + START_TIMEBLOCK + ".SIF")
-	var scene_asset_name = START_LOCATION + "_A.SCN"
+	var general_sif = asset_loader.find_asset(result_data, start_location + ".SIF")
+	var timeblock_sif = asset_loader.find_asset(result_data, start_location + start_timeblock + ".SIF")
+	var scene_asset_name = start_location + "_A.SCN"
 	var scene_asset = asset_loader.find_asset(result_data, scene_asset_name)
 	var general_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var timeblock_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var scene_bsp_name = ""
-	var lines = ["Playable scene state: %s / %s" % [START_LOCATION, START_TIMEBLOCK]]
+	var lines = ["Playable scene state: %s / %s" % [start_location, start_timeblock]]
 	lines.append("General SIF: %s" % ("ready" if not general_sif.is_empty() else "missing"))
 	lines.append("Timeblock SIF: %s" % ("ready" if not timeblock_sif.is_empty() else "missing"))
 	lines.append("Scene asset: %s" % ("ready" if not scene_asset.is_empty() else "missing"))
@@ -594,19 +596,19 @@ func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
 		scene_bsp_name = scene_info.get("bsp", "")
 		lines.append("Resolved geometry: %s" % scene_bsp_name)
 	if not general_sif.is_empty():
-		general_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, START_LOCATION + ".SIF"))
+		general_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, start_location + ".SIF"))
 		lines.append("Scene actors/models: %d/%d" % [general_info.get("actors", []).size(), general_info.get("models", []).size()])
 		print("General scene actors/models: %d/%d" % [general_info.get("actors", []).size(), general_info.get("models", []).size()])
 	if not timeblock_sif.is_empty():
-		timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, START_LOCATION + START_TIMEBLOCK + ".SIF"))
+		timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, start_location + start_timeblock + ".SIF"))
 		lines.append("Timeblock actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
 		print("Timeblock scene actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
 	if general_sif.is_empty() or timeblock_sif.is_empty() or scene_asset.is_empty():
-		var candidates = asset_loader.list_asset_names(result_data, START_LOCATION, [".SIF", ".SCN"], 16)
+		var candidates = asset_loader.list_asset_names(result_data, start_location, [".SIF", ".SCN"], 16)
 		print("Playable scene candidates: %s" % ", ".join(candidates))
 		lines.append("Candidates: %s" % ", ".join(candidates))
 	if not general_sif.is_empty() and not timeblock_sif.is_empty():
-		print("Playable scene state ready: %s / %s" % [START_LOCATION, START_TIMEBLOCK])
+		print("Playable scene state ready: %s / %s" % [start_location, start_timeblock])
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
 		_instantiate_sif_entities(general_info, timeblock_info)
 		_apply_sif_camera_preview(general_info, timeblock_info)
@@ -618,11 +620,11 @@ func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
 			print("SIF preview camera selected: %s" % parsed_cameras[0].get("name", "<unnamed>"))
 		report.text += "\n" + "\n".join(lines)
 	else:
-		print("Playable scene state incomplete: %s / %s" % [START_LOCATION, START_TIMEBLOCK])
+		print("Playable scene state incomplete: %s / %s" % [start_location, start_timeblock])
 		report.text += "\n" + "\n".join(lines)
 
 func _resolve_scene_bsp_name(result_data: Dictionary) -> String:
-	var candidates = [START_LOCATION + "_A.SCN", START_LOCATION + ".SCN", START_LOCATION + "_B.SCN"]
+	var candidates = [start_location + "_A.SCN", start_location + ".SCN", start_location + "_B.SCN"]
 	for scene_asset_name in candidates:
 		var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
 		if scene_entry.is_empty():
@@ -1015,7 +1017,7 @@ func _show_scene_skybox(result_data: Dictionary, report: Label, scene_asset_name
 	if resolved_scene_asset == "":
 		resolved_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
 	if resolved_scene_asset == "":
-		resolved_scene_asset = START_LOCATION + "_A.SCN"
+		resolved_scene_asset = start_location + "_A.SCN"
 	var scene_entry = asset_loader.find_asset(result_data, resolved_scene_asset)
 	if scene_entry.is_empty():
 		report.text += "\nSkybox: %s missing" % resolved_scene_asset
@@ -1108,7 +1110,7 @@ func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
 		_free_node_now(old_music)
 
 	var soundtrack_names = []
-	for sif_name in [START_LOCATION + ".SIF", START_LOCATION + START_TIMEBLOCK + ".SIF"]:
+	for sif_name in [start_location + ".SIF", start_location + start_timeblock + ".SIF"]:
 		if asset_loader.find_asset(result_data, sif_name).is_empty():
 			continue
 		var sif_data = asset_loader.read_asset(result_data, sif_name)

@@ -4,8 +4,12 @@ This project is a starting point to load and render the classic **Gabriel Knight
 
 ## Workflow
 1. Set `DataDir` in `config/gabriel_knight_3_paths.cfg` to point to GOG installation `Data` folder.
-2. Run `scenes/main.tscn`.
-3. In `scripts/interpreter.gd`, call `load_game_folder(path)` then `replace_texture(model_path, texture_path)`.
+2. Configure opening clips in `config/opening_cinematics.cfg`.
+3. Set initial playable state in `config/game_startup.cfg` (`StartLocation` and `StartTimeblock`).
+4. (Optional) Pre-convert `.bik` cinematic(s) to `.ogv` and place them in `assets/videos/opening/`.
+5. Or let startup auto-convert configured `.bik` clips using `native/bin/gk3_bink_to_ogv.exe` + FFmpeg.
+6. Run `scenes/main.tscn`.
+7. In `scripts/interpreter.gd`, call `load_game_folder(path)` then `replace_texture(model_path, texture_path)`.
 
 ## Structure
 - `scenes/` : main UI/game scenes
@@ -14,6 +18,12 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - `config/` : path and replacement config
 
 ## Notes
+- Startup now runs a manifest-driven opening cinematic sequence from `config/opening_cinematics.cfg` before loading the interpreter scene.
+- The default startup order mirrors G-Engine: `Sierra.avi` first, then `intro.bik` on first run only.
+- The interpreter start state is now configurable through `config/game_startup.cfg` and defaults to `R25` / `110A` to mirror G-Engine's day-1 start.
+- Opening captions are supported during cinematics (`.srt` recommended), with a best-effort parser for simple `.yak`-style caption lines.
+- If a configured caption path points to a `.yak` asset name (for example `DAY3-3.yak`) and no loose file exists, startup attempts BRN asset extraction through `asset_loader.gd`.
+- If a configured source clip is only available as `.bik`, startup can auto-convert it to `.ogv` through the native bridge (`paths.BinkBridge`) and FFmpeg (`paths.FFmpeg`).
 - `asset_loader.gd` reads the documented GK3 Barn TOC structure and indexes the original archives.
 - `find_asset()`, `read_asset()`, and `extract_asset()` provide name-based access using deterministic archive priority.
 - Uncompressed resources can currently be read or extracted directly.
