@@ -23,6 +23,10 @@ const KNOWN_OPENING_NAMES = [
 	"day1_intro",
 ]
 
+var clip_id_filter := ""
+var force_include_first_run := false
+var update_launch_run_state := true
+
 var _video_player: VideoStreamPlayer
 var _backdrop: ColorRect
 var _status_label: Label
@@ -124,7 +128,8 @@ func _run_sequence() -> void:
 		_status_label.text = _diagnose_missing_opening_cinematics()
 		print(_status_label.text)
 		await get_tree().create_timer(0.6).timeout
-		_store_launch_run_count(_launch_run_count + 1)
+		if update_launch_run_state:
+			_store_launch_run_count(_launch_run_count + 1)
 		_finish_sequence()
 		return
 
@@ -135,12 +140,15 @@ func _run_sequence() -> void:
 		if not played:
 			continue
 
-	_store_launch_run_count(_launch_run_count + 1)
+	if update_launch_run_state:
+		_store_launch_run_count(_launch_run_count + 1)
 	_finish_sequence()
 
 func _build_launch_clips() -> Array:
 	var config_paths = _read_path_config()
 	var manifest_clips = _load_manifest_clips(config_paths)
+	if clip_id_filter != "":
+		manifest_clips = _filter_clips_by_id(manifest_clips, clip_id_filter)
 	if not manifest_clips.is_empty():
 		return manifest_clips
 
@@ -148,6 +156,8 @@ func _build_launch_clips() -> Array:
 	var discovered = _discover_opening_clips()
 	var fallback_clips = []
 	for clip_path in discovered:
+		if clip_id_filter != "" and not _clip_path_matches_filter(clip_path, clip_id_filter):
+			continue
 		fallback_clips.append({
 			"id": clip_path.get_file().get_basename(),
 			"source_name": clip_path.get_file(),
@@ -233,7 +243,7 @@ func _load_manifest_clips(config_paths: Dictionary) -> Array:
 		var skippable = bool(manifest.get_value(section_name, "skippable", true))
 		var required = bool(manifest.get_value(section_name, "required", false))
 		var first_run_only = bool(manifest.get_value(section_name, "first_run_only", false))
-		if first_run_only and _launch_run_count > 1:
+		if first_run_only and _launch_run_count > 1 and not force_include_first_run:
 			continue
 
 		var resolved_video_path = _resolve_clip_video_path(config_paths, source_name, preferred_output)
@@ -264,6 +274,26 @@ func _load_manifest_clips(config_paths: Dictionary) -> Array:
 		return int(a.get("order", 999)) < int(b.get("order", 999))
 	)
 	return clips
+
+func _filter_clips_by_id(clips: Array, filter_id: String) -> Array:
+	var wanted = filter_id.strip_edges().to_lower()
+	if wanted == "":
+		return clips
+	var filtered = []
+	for clip in clips:
+		var clip_id = str(clip.get("id", "")).strip_edges().to_lower()
+		var source_name = str(clip.get("source_name", "")).strip_edges().to_lower()
+		var video_file = str(clip.get("video_path", "")).get_file().get_basename().to_lower()
+		if clip_id == wanted or source_name.get_basename() == wanted or video_file == wanted:
+			filtered.append(clip)
+	return filtered
+
+func _clip_path_matches_filter(path: String, filter_id: String) -> bool:
+	var wanted = filter_id.strip_edges().to_lower()
+	if wanted == "":
+		return true
+	var file_stem = path.get_file().get_basename().to_lower()
+	return file_stem == wanted
 
 func _resolve_clip_video_path(config_paths: Dictionary, source_name: String, preferred_output: String) -> String:
 	var data_dir = str(config_paths.get("data_dir", ""))
@@ -388,7 +418,7 @@ func _needs_yuv420_reencode(video_path: String, ffmpeg_path: String) -> bool:
 	if ffmpeg_path == "":
 		return false
 	var probe_output = []
-	var exit_code = OS.execute(ffmpeg_path, PackedStringArray(["-hide_banner", "-i", video_path]), probe_output, true)
+	var _exit_code = OS.execute(ffmpeg_path, PackedStringArray(["-hide_banner", "-i", video_path]), probe_output, true)
 	# ffmpeg returns non-zero when probing without output; we only inspect text.
 	var probe_text = "\n".join(probe_output).to_lower()
 	if probe_text.contains("yuv444p"):

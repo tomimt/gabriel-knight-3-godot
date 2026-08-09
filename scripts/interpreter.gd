@@ -370,15 +370,29 @@ func _build_scene_selector(result_data: Dictionary) -> void:
 	available_scenes = scene_keys
 	for scene_name in scene_names:
 		scene_selector.add_item(scene_name)
-	if current_scene_key == "" and available_scenes.size() > 0:
+	var preferred_scene_key = _find_scene_key_for_start_location(available_scenes)
+	if preferred_scene_key != "":
+		current_scene_key = preferred_scene_key
+	elif current_scene_key == "" and available_scenes.size() > 0:
 		current_scene_key = available_scenes[0]
 	var current_index = available_scenes.find(current_scene_key)
 	if current_index >= 0:
 		scene_selector.select(current_index)
 	else:
-		scene_selector.select(0)
+		if available_scenes.size() > 0:
+			current_scene_key = available_scenes[0]
+			scene_selector.select(0)
 	if not scene_selector.is_connected("item_selected", self._on_scene_selected):
 		scene_selector.item_selected.connect(_on_scene_selected)
+
+func _find_scene_key_for_start_location(scene_keys: Array) -> String:
+	var wanted = start_location.strip_edges().to_upper()
+	if wanted == "":
+		return ""
+	for scene_key in scene_keys:
+		if str(scene_key).strip_edges().to_upper() == wanted:
+			return scene_key
+	return ""
 
 func _resolve_scene_asset_name(result_data: Dictionary, scene_key: String) -> String:
 	var candidates = [scene_key + ".SCN", scene_key + "_A.SCN", scene_key + "_B.SCN"]
@@ -438,6 +452,7 @@ func _clear_scene_preview_nodes() -> void:
 func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
 	_clear_scene_preview_nodes()
 	current_scene_is_interior = false
+	var active_location_key = _resolve_state_location_for_scene(result_data, current_scene_key)
 	var selected_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
 	var scene_entry = asset_loader.find_asset(result_data, selected_scene_asset)
 	if not scene_entry.is_empty():
@@ -448,14 +463,15 @@ func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
 		if chosen_bsp != "":
 			_show_first_bsp(result_data, report, chosen_bsp)
 			show_scene_preview_for_asset(result_data, report, selected_scene_asset)
+			_show_scene_playable_state(result_data, report, current_scene_key)
 			_show_scene_skybox(result_data, report, selected_scene_asset)
-			_show_scene_audio(result_data, report)
+			_show_scene_audio(result_data, report, active_location_key)
 			return
 	_apply_scene_lighting_profile({})
 	_show_first_bsp(result_data, report, current_scene_key)
-	_show_first_playable_scene(result_data, report)
+	_show_scene_playable_state(result_data, report, current_scene_key)
 	_show_scene_skybox(result_data, report, _resolve_scene_asset_name(result_data, current_scene_key))
-	_show_scene_audio(result_data, report)
+	_show_scene_audio(result_data, report, active_location_key)
 
 func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene_asset_name: String) -> void:
 	var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
@@ -583,15 +599,16 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	if unresolved_texture_names.size() > 0:
 		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
 
-func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
-	var general_sif = asset_loader.find_asset(result_data, start_location + ".SIF")
-	var timeblock_sif = asset_loader.find_asset(result_data, start_location + start_timeblock + ".SIF")
-	var scene_asset_name = start_location + "_A.SCN"
+func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_key: String) -> void:
+	var location_key = _resolve_state_location_for_scene(result_data, scene_key)
+	var general_sif = asset_loader.find_asset(result_data, location_key + ".SIF")
+	var timeblock_sif = asset_loader.find_asset(result_data, location_key + start_timeblock + ".SIF")
+	var scene_asset_name = location_key + "_A.SCN"
 	var scene_asset = asset_loader.find_asset(result_data, scene_asset_name)
 	var general_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var timeblock_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var scene_bsp_name = ""
-	var lines = ["Playable scene state: %s / %s" % [start_location, start_timeblock]]
+	var lines = ["Playable scene state: %s / %s" % [location_key, start_timeblock]]
 	lines.append("General SIF: %s" % ("ready" if not general_sif.is_empty() else "missing"))
 	lines.append("Timeblock SIF: %s" % ("ready" if not timeblock_sif.is_empty() else "missing"))
 	lines.append("Scene asset: %s" % ("ready" if not scene_asset.is_empty() else "missing"))
@@ -600,19 +617,19 @@ func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
 		scene_bsp_name = scene_info.get("bsp", "")
 		lines.append("Resolved geometry: %s" % scene_bsp_name)
 	if not general_sif.is_empty():
-		general_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, start_location + ".SIF"))
+		general_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, location_key + ".SIF"))
 		lines.append("Scene actors/models: %d/%d" % [general_info.get("actors", []).size(), general_info.get("models", []).size()])
 		print("General scene actors/models: %d/%d" % [general_info.get("actors", []).size(), general_info.get("models", []).size()])
 	if not timeblock_sif.is_empty():
-		timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, start_location + start_timeblock + ".SIF"))
+		timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, location_key + start_timeblock + ".SIF"))
 		lines.append("Timeblock actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
 		print("Timeblock scene actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
 	if general_sif.is_empty() or timeblock_sif.is_empty() or scene_asset.is_empty():
-		var candidates = asset_loader.list_asset_names(result_data, start_location, [".SIF", ".SCN"], 16)
+		var candidates = asset_loader.list_asset_names(result_data, location_key, [".SIF", ".SCN"], 16)
 		print("Playable scene candidates: %s" % ", ".join(candidates))
 		lines.append("Candidates: %s" % ", ".join(candidates))
-	if not general_sif.is_empty() and not timeblock_sif.is_empty():
-		print("Playable scene state ready: %s / %s" % [start_location, start_timeblock])
+	if not general_sif.is_empty() or not timeblock_sif.is_empty():
+		print("Playable scene state ready: %s / %s" % [location_key, start_timeblock])
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
 		_instantiate_sif_entities(general_info, timeblock_info)
 		_apply_sif_camera_preview(general_info, timeblock_info)
@@ -624,8 +641,20 @@ func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
 			print("SIF preview camera selected: %s" % parsed_cameras[0].get("name", "<unnamed>"))
 		report.text += "\n" + "\n".join(lines)
 	else:
-		print("Playable scene state incomplete: %s / %s" % [start_location, start_timeblock])
+		print("Playable scene state incomplete: %s / %s" % [location_key, start_timeblock])
 		report.text += "\n" + "\n".join(lines)
+
+func _show_first_playable_scene(result_data: Dictionary, report: Label) -> void:
+	_show_scene_playable_state(result_data, report, start_location)
+
+func _resolve_state_location_for_scene(result_data: Dictionary, scene_key: String) -> String:
+	var normalized_key = scene_key.strip_edges().to_upper()
+	if normalized_key != "":
+		var has_general = not asset_loader.find_asset(result_data, normalized_key + ".SIF").is_empty()
+		var has_timeblock = not asset_loader.find_asset(result_data, normalized_key + start_timeblock + ".SIF").is_empty()
+		if has_general or has_timeblock:
+			return normalized_key
+	return start_location.strip_edges().to_upper()
 
 func _resolve_scene_bsp_name(result_data: Dictionary) -> String:
 	var candidates = [start_location + "_A.SCN", start_location + ".SCN", start_location + "_B.SCN"]
@@ -734,7 +763,8 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		var entity_position = _resolve_sif_position(positions, actor, fallback_position)
 		var label = actor.get("noun", actor.get("model", actor.get("label", "Actor")))
 		var style = _build_proxy_style(actor, true)
-		_create_entity_proxy(entity_root, "Actor_%d" % actor_index, label, entity_position, style)
+		var proxy_name = "Player" if actor.get("ego", false) else "Actor_%d" % actor_index
+		_create_entity_proxy(entity_root, proxy_name, label, entity_position, style)
 		actor_index += 1
 
 	var model_index = 0
@@ -847,8 +877,6 @@ func _resolve_sif_position(positions: Dictionary, record: Dictionary, fallback_p
 func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	if model.get("hidden", false):
 		return false
-	if model_type in ["scene", "hittest"]:
-		return false
 	return true
 
 func _build_proxy_style(record: Dictionary, actor: bool) -> Dictionary:
@@ -865,6 +893,14 @@ func _build_proxy_style(record: Dictionary, actor: bool) -> Dictionary:
 	if model_type == "gasprop":
 		style["color"] = Color(0.70, 0.42, 0.95)
 		style["size"] = Vector3(20.0, 32.0, 20.0)
+	elif model_type == "scene":
+		style["color"] = Color(0.30, 0.75, 0.95)
+		style["size"] = Vector3(28.0, 20.0, 14.0)
+		style["shape"] = "interactable"
+	elif model_type == "hittest":
+		style["color"] = Color(0.95, 0.42, 0.32)
+		style["size"] = Vector3(24.0, 24.0, 12.0)
+		style["shape"] = "interactable"
 	elif model_type == "prop":
 		style["color"] = Color(0.95, 0.65, 0.25)
 		style["size"] = Vector3(24.0, 24.0, 24.0)
@@ -910,15 +946,38 @@ func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, pro
 	name_label.modulate = material.albedo_color
 	proxy_root.add_child(name_label)
 
+	if str(style.get("shape", "")) == "interactable":
+		var interact_body = StaticBody3D.new()
+		interact_body.name = "Interactable"
+		interact_body.input_ray_pickable = true
+		proxy_root.add_child(interact_body)
+
+		var collider = CollisionShape3D.new()
+		var shape = BoxShape3D.new()
+		shape.size = style.get("size", Vector3(24.0, 24.0, 24.0))
+		collider.shape = shape
+		interact_body.add_child(collider)
+
+		interact_body.input_event.connect(_on_interactable_input_event.bind(label))
+
 func _build_proxy_mesh(shape: String, size: Vector3) -> Mesh:
 	if shape == "actor":
 		var capsule = CapsuleMesh.new()
 		capsule.radius = max(size.x * 0.5, 8.0)
 		capsule.height = max(size.y, 16.0)
 		return capsule
+	if shape == "interactable":
+		var prism = BoxMesh.new()
+		prism.size = size
+		return prism
 	var box = BoxMesh.new()
 	box.size = size
 	return box
+
+func _on_interactable_input_event(_camera: Camera3D, event: InputEvent, _position: Vector3, _normal: Vector3, _shape_idx: int, noun_label: String) -> void:
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		print("Interactable clicked: %s" % noun_label)
+		_update_camera_debug("Interact: %s" % noun_label)
 
 func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
@@ -1107,14 +1166,18 @@ func _load_gk3_texture_image(result_data: Dictionary, texture_name: String) -> I
 	var texture_data = asset_loader.read_asset(result_data, resolved_name)
 	return asset_loader.decode_gk3_texture(texture_data)
 
-func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
+func _show_scene_audio(result_data: Dictionary, report: Label, location_key: String = "") -> void:
 	var old_music = get_node_or_null("SceneMusic") as AudioStreamPlayer
 	if old_music:
 		old_music.stop()
 		_free_node_now(old_music)
 
+	var resolved_location = location_key.strip_edges().to_upper()
+	if resolved_location == "":
+		resolved_location = start_location.strip_edges().to_upper()
+
 	var soundtrack_names = []
-	for sif_name in [start_location + ".SIF", start_location + start_timeblock + ".SIF"]:
+	for sif_name in [resolved_location + ".SIF", resolved_location + start_timeblock + ".SIF"]:
 		if asset_loader.find_asset(result_data, sif_name).is_empty():
 			continue
 		var sif_data = asset_loader.read_asset(result_data, sif_name)
@@ -1125,19 +1188,20 @@ func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
 	print("Scene audio soundtrack references: %d" % soundtrack_names.size())
 	var sound_names = []
 	for soundtrack_name in soundtrack_names:
-		if asset_loader.find_asset(result_data, soundtrack_name).is_empty():
+		var resolved_soundtrack = _resolve_soundtrack_asset_name(result_data, str(soundtrack_name))
+		if resolved_soundtrack == "":
 			continue
-		var soundtrack_data = asset_loader.read_asset(result_data, soundtrack_name)
+		var soundtrack_data = asset_loader.read_asset(result_data, resolved_soundtrack)
 		var soundtrack = asset_loader.decode_gk3_soundtrack(soundtrack_data)
 		for sound_name in soundtrack.get("sounds", []):
-			if not sound_names.has(sound_name):
-				sound_names.append(sound_name)
+			var resolved_audio = _resolve_soundtrack_audio_asset_name(result_data, str(sound_name))
+			if resolved_audio != "" and not sound_names.has(resolved_audio):
+				sound_names.append(resolved_audio)
 	print("Scene audio WAV references: %d" % sound_names.size())
 	var chosen_sound = ""
 	for sound_name in sound_names:
-		if not asset_loader.find_asset(result_data, sound_name).is_empty():
-			chosen_sound = sound_name
-			break
+		chosen_sound = sound_name
+		break
 	if chosen_sound == "":
 		var fallback = asset_loader.find_first_asset_with_extension(result_data, ".WAV")
 		chosen_sound = fallback.get("name", "")
@@ -1163,6 +1227,32 @@ func _show_scene_audio(result_data: Dictionary, report: Label) -> void:
 	player.play()
 	print("Scene audio playing: %s" % chosen_sound)
 	report.text += "\nAudio playing: %s" % chosen_sound
+
+func _resolve_soundtrack_asset_name(result_data: Dictionary, soundtrack_name: String) -> String:
+	var candidate = soundtrack_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if candidate == "":
+		return ""
+	if not asset_loader.find_asset(result_data, candidate).is_empty():
+		return candidate
+	if not candidate.contains("."):
+		for extension in [".STK", ".stk"]:
+			var with_extension = candidate + extension
+			if not asset_loader.find_asset(result_data, with_extension).is_empty():
+				return with_extension
+	return ""
+
+func _resolve_soundtrack_audio_asset_name(result_data: Dictionary, cue_name: String) -> String:
+	var candidate = cue_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if candidate == "":
+		return ""
+	if not asset_loader.find_asset(result_data, candidate).is_empty():
+		return candidate
+	if not candidate.contains("."):
+		for extension in [".WAV", ".wav", ".VOX", ".vox"]:
+			var with_extension = candidate + extension
+			if not asset_loader.find_asset(result_data, with_extension).is_empty():
+				return with_extension
+	return ""
 
 func _find_decodable_wav(result_data: Dictionary) -> Dictionary:
 	var attempts = 0
