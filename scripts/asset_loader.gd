@@ -244,14 +244,14 @@ func find_asset(game_data: Dictionary, asset_name: String) -> Dictionary:
 	for archive_name in _archive_priority():
 		if not archives.has(archive_name):
 			continue
-		for entry in archives[archive_name].get("entries", []):
-			if entry.get("referenced_barn", "") != "":
-				continue
-			if entry.get("name", "").to_lower() == wanted and entry.get("valid_bounds", false):
-				var result = entry.duplicate()
-				result["archive_name"] = archive_name
-				result["archive_path"] = archives[archive_name].get("path", "")
-				return result
+		var archive = archives[archive_name]
+		var asset_index = archive.get("asset_index", {})
+		if asset_index.has(wanted):
+			var indexed_entry = asset_index[wanted]
+			var result = indexed_entry.duplicate()
+			result["archive_name"] = archive_name
+			result["archive_path"] = archive.get("path", "")
+			return result
 	if not wanted.contains("."):
 		for extension in [".bmp", ".act", ".anm", ".gas", ".mul", ".bsp"]:
 			var with_extension = find_asset(game_data, asset_name + extension)
@@ -343,7 +343,7 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 	return result
 
 func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": []}
+	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "default_room_camera": ""}
 	if data.is_empty():
 		return result
 
@@ -399,19 +399,29 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 				continue
 			var position_label = record.get("label", record.get("name", ""))
 			if position_label != "" and record.has("pos"):
-				result["positions"][position_label] = _parse_gk3_sif_vector3_text(record["pos"])
+				result["positions"][position_label] = {"pos": _parse_gk3_sif_vector3_text(record["pos"]), "heading": record.get("heading", ""), "camera": record.get("camera", record.get("cameraname", ""))}
 		elif section == "cameras":
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
 				continue
 			var camera_name = record.get("label", record.get("name", ""))
 			if camera_name != "" and record.has("pos"):
-				result["cameras"].append({"name": camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", "")})
+				result["cameras"].append({"name": camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", ""), "fov": record.get("fov", "")})
+		elif section == "room_cameras":
+			var record = _parse_gk3_sif_record(line)
+			if record.is_empty():
+				continue
+			var room_camera_name = record.get("label", record.get("name", ""))
+			if room_camera_name != "" and record.has("pos"):
+				var room_camera = {"name": room_camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", ""), "fov": record.get("fov", ""), "default": _parse_gk3_sif_bool(record.get("default", "false"))}
+				result["room_cameras"].append(room_camera)
+				if room_camera["default"]:
+					result["default_room_camera"] = room_camera_name
 		elif section == "ambient":
 			var ambient_name = line.split("=", false, 1)[0].strip_edges()
 			if ambient_name != "":
 				result["ambient"].append(ambient_name)
-		elif section == "inspect_cameras" or section == "room_cameras":
+		elif section == "inspect_cameras":
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
 				continue
@@ -430,16 +440,51 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 
 func _parse_gk3_sif_record(line: String) -> Dictionary:
 	var record = {}
+	var trimmed_line = line.strip_edges()
+	if trimmed_line != "":
+		var first_space = trimmed_line.find(" ")
+		var first_comma = trimmed_line.find(",")
+		var first_separator = -1
+		if first_space >= 0 and first_comma >= 0:
+			first_separator = min(first_space, first_comma)
+		elif first_space >= 0:
+			first_separator = first_space
+		elif first_comma >= 0:
+			first_separator = first_comma
+		if first_separator > 0:
+			var leading_token = trimmed_line.substr(0, first_separator).strip_edges().trim_suffix(":")
+			if leading_token != "" and leading_token.find("=") < 0 and not leading_token.begins_with("["):
+				record["label"] = leading_token
+				record["name"] = leading_token
+				trimmed_line = trimmed_line.substr(first_separator + 1).strip_edges().trim_prefix(",").strip_edges()
 	var regex = RegEx.new()
-	regex.compile("([A-Za-z0-9_.\\-]+)\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s]+)")
-	var matches = regex.search_all(line)
+	regex.compile("([A-Za-z0-9_.\\-]+)\\s*=\\s*(\\{[^}]*\\}|\\([^)]*\\)|\"[^\"]*\"|'[^']*'|[^,\\s]+)")
+	var matches = regex.search_all(trimmed_line)
+	var remaining = trimmed_line
 	for match in matches:
 		var token_key = match.get_string(1).strip_edges().to_lower()
 		var token_value = _strip_gk3_sif_quotes(match.get_string(2).strip_edges())
 		record[token_key] = token_value
+		var start = match.get_start()
+		var finish = match.get_end()
+		if start >= 0 and finish > start and finish <= remaining.length():
+			var mask = ""
+			for _i in range(finish - start):
+				mask += " "
+			remaining = remaining.substr(0, start) + mask + remaining.substr(finish)
+
+	# Capture bare flags like "default" that appear without "= value".
+	var flag_regex = RegEx.new()
+	flag_regex.compile("(^|[\\s,])([A-Za-z0-9_.\\-]+)(?=($|[\\s,]))")
+	for flag_match in flag_regex.search_all(remaining):
+		var flag_name = flag_match.get_string(2).strip_edges().to_lower()
+		if flag_name == "":
+			continue
+		if not record.has(flag_name):
+			record[flag_name] = "true"
 
 	if record.is_empty():
-		var bare = line.strip_edges()
+		var bare = trimmed_line
 		if bare != "":
 			record["label"] = bare.trim_suffix(":")
 			record["name"] = bare.trim_suffix(":")
@@ -457,7 +502,9 @@ func _parse_gk3_sif_bool(value: String) -> bool:
 	return cleaned in ["1", "true", "yes", "on"]
 
 func _parse_gk3_sif_vector3_text(value: String) -> Vector3:
-	var cleaned = _strip_gk3_sif_quotes(value).strip_edges().trim_prefix("(").trim_suffix(")")
+	var cleaned = _strip_gk3_sif_quotes(value).strip_edges()
+	cleaned = cleaned.replace("{", "").replace("}", "")
+	cleaned = cleaned.replace("(", "").replace(")", "")
 	var parts = cleaned.split(",")
 	if parts.size() < 3:
 		return Vector3.ZERO
@@ -712,7 +759,6 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 		if cursor + 8 > data.size():
 			return result
 		var uv = Vector2(data.decode_float(cursor), data.decode_float(cursor + 4))
-		uv.x = 1.0 - uv.x
 		uvs.append(uv)
 		cursor += 8
 
@@ -1033,7 +1079,7 @@ func _read_length_prefixed_ascii(f: FileAccess) -> String:
 	return bytes.get_string_from_ascii()
 
 func parse_brn_index(brn_path: String) -> Dictionary:
-	var info = {"path": brn_path, "ok": false, "magic": "", "entries": []}
+	var info = {"path": brn_path, "ok": false, "magic": "", "entries": [], "asset_index": {}}
 
 	var f = FileAccess.open(brn_path, FileAccess.READ)
 	if not f:
@@ -1113,14 +1159,19 @@ func parse_brn_index(brn_path: String) -> Dictionary:
 
 				var absolute_offset = info.get("data_offset", 0) + asset_offset
 				var valid_bounds = absolute_offset >= 0 and absolute_offset < file_size and asset_size <= file_size - absolute_offset
-				info.entries.append({
+				var entry = {
 					"name": asset_name,
 					"data_offset": absolute_offset,
 					"data_size": asset_size,
 					"compression": compression if compression != 3 else 0,
 					"referenced_barn": referenced_barn,
 					"valid_bounds": valid_bounds,
-				})
+				}
+				info.entries.append(entry)
+				if referenced_barn == "" and valid_bounds:
+					var normalized_name = asset_name.to_lower()
+					if not info.asset_index.has(normalized_name):
+						info.asset_index[normalized_name] = entry
 
 		info.ok = true
 	f.close()

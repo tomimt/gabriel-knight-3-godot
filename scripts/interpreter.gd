@@ -4,11 +4,11 @@ var asset_loader
 var texture_replacer
 const MAX_INITIAL_SCENE_TEXTURES = 256
 const MAX_SCENE_LIGHTS = 64
-const SCENE_LIGHT_INSET_FACTOR = 0.25
+const SCENE_LIGHT_INSET_FACTOR = 0.55
 const LIGHT_COLOR_SAMPLE_GRID = 8
 const ENABLE_SCENE_LIGHT_SHADOWS = false
 const ENABLE_GENERATED_NORMAL_MAPS = true
-const GENERATED_NORMAL_STRENGTH = 2.0
+const GENERATED_NORMAL_STRENGTH = 1.0
 const OUTDOOR_SUN_ENERGY = 1.6
 const OUTDOOR_AMBIENT_ENERGY = 0.7
 const INDOOR_AMBIENT_ENERGY = 0.28
@@ -18,6 +18,8 @@ const CAMERA_WALK_SPEED = 2.0
 const CAMERA_SPRINT_SPEED = 6.0
 const CAMERA_MOUSE_SENSITIVITY = 0.0025
 const CAMERA_PITCH_LIMIT = 1.5
+const ENABLE_DEBUG_CAMERA_CONTROLS = true
+const FLIP_SCENE_GEOMETRY_X = true
 @export var start_location := DEFAULT_START_LOCATION
 @export var start_timeblock := DEFAULT_START_TIMEBLOCK
 var camera_yaw = 0.0
@@ -167,13 +169,17 @@ func _input(event: InputEvent) -> void:
 			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 			return
 		if keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL]:
-			_capture_camera_mouse()
+			if ENABLE_DEBUG_CAMERA_CONTROLS:
+				_capture_camera_mouse()
 		elif keycode == KEY_ENTER:
-			_capture_camera_mouse()
+			if ENABLE_DEBUG_CAMERA_CONTROLS:
+				_capture_camera_mouse()
 		elif keycode == KEY_TAB or physical_keycode == KEY_TAB:
 			_cycle_sif_camera()
 		return
 	if event is InputEventMouseButton and event.pressed:
+		if not ENABLE_DEBUG_CAMERA_CONTROLS:
+			return
 		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
 		if ui_control != null and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
 			return
@@ -572,15 +578,19 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	var bounds_size = bounds_max - bounds_min
 	var largest_extent = max(bounds_size.x, max(bounds_size.y, bounds_size.z))
 	var preview_scale = 6.0 / max(largest_extent, 0.001)
-	instance.position = -bounds_center * preview_scale
-	instance.scale = Vector3.ONE * preview_scale
+	if FLIP_SCENE_GEOMETRY_X:
+		instance.position = Vector3(bounds_center.x, -bounds_center.y, -bounds_center.z) * preview_scale
+		instance.scale = Vector3(-preview_scale, preview_scale, preview_scale)
+	else:
+		instance.position = -bounds_center * preview_scale
+		instance.scale = Vector3.ONE * preview_scale
 	scene_preview_bounds_center = bounds_center
 	scene_preview_center = Vector3.ZERO
 	scene_preview_size = bounds_size * preview_scale
 	for material_index in range(surface_materials.size()):
 		instance.set_surface_override_material(material_index, surface_materials[material_index])
 	add_child(instance)
-	_create_scene_lights(result_data, geometry, preview_scale, instance.position, bounds_center)
+	_create_scene_lights(result_data, geometry, preview_scale, instance.position, bounds_center, FLIP_SCENE_GEOMETRY_X)
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if camera:
 		camera.position = Vector3(0, 0, 10)
@@ -632,13 +642,13 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 		print("Playable scene state ready: %s / %s" % [location_key, start_timeblock])
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
 		_instantiate_sif_entities(general_info, timeblock_info)
-		_apply_sif_camera_preview(general_info, timeblock_info)
-		var parsed_cameras = general_info.get("cameras", []) + timeblock_info.get("cameras", [])
-		print("SIF camera diagnostics: general=%d timeblock=%d total=%d" % [general_info.get("cameras", []).size(), timeblock_info.get("cameras", []).size(), parsed_cameras.size()])
-		for camera_entry in parsed_cameras:
-			print("SIF camera entry: %s -> pos=%s angle=%s" % [camera_entry.get("name", "<unnamed>"), camera_entry.get("pos", Vector3.ZERO), camera_entry.get("angle", "")])
-		if not parsed_cameras.is_empty():
-			print("SIF preview camera selected: %s" % parsed_cameras[0].get("name", "<unnamed>"))
+		_apply_initial_scene_camera(general_info, timeblock_info)
+		var parsed_room_cameras = general_info.get("room_cameras", []) + timeblock_info.get("room_cameras", [])
+		print("SIF room camera diagnostics: general=%d timeblock=%d total=%d" % [general_info.get("room_cameras", []).size(), timeblock_info.get("room_cameras", []).size(), parsed_room_cameras.size()])
+		for camera_entry in parsed_room_cameras:
+			print("SIF room camera entry: %s -> pos=%s angle=%s default=%s" % [camera_entry.get("name", "<unnamed>"), camera_entry.get("pos", Vector3.ZERO), camera_entry.get("angle", ""), camera_entry.get("default", false)])
+		var selected_room_camera = _select_initial_room_camera(general_info, timeblock_info)
+		print("SIF initial room camera selected: %s -> preview-pos=%s fov=%s" % [selected_room_camera.get("name", "<unnamed>"), _transform_to_preview_space(selected_room_camera.get("pos", Vector3.ZERO)), selected_room_camera.get("fov", "")])
 		report.text += "\n" + "\n".join(lines)
 	else:
 		print("Playable scene state incomplete: %s / %s" % [location_key, start_timeblock])
@@ -781,29 +791,73 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		_create_entity_proxy(entity_root, "Prop_%d" % model_index, label, entity_position, style)
 		model_index += 1
 
-func _apply_sif_camera_preview(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+func _apply_initial_scene_camera(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if not camera:
 		return
-	var cameras = []
-	for camera_entry in general_info.get("cameras", []) + timeblock_info.get("cameras", []):
-		cameras.append(camera_entry)
-	sif_cameras = cameras
+	var room_cameras = []
+	for camera_entry in general_info.get("room_cameras", []):
+		room_cameras.append(camera_entry)
+	for camera_entry in timeblock_info.get("room_cameras", []):
+		room_cameras.append(camera_entry)
+	sif_cameras = room_cameras
 	sif_camera_index = 0
-	if cameras.is_empty():
+	if room_cameras.is_empty():
 		camera.position = Vector3(0, 0, 10)
 		camera.look_at(Vector3.ZERO, Vector3.UP)
+		_update_camera_debug("No room cameras available")
 		return
 
-	var preview_camera = _select_preferred_sif_camera(cameras)
-	_apply_sif_camera_view(camera, preview_camera)
+	var initial_camera = _select_initial_room_camera(general_info, timeblock_info)
+	_apply_room_camera_view(camera, initial_camera)
+	_update_camera_debug("Room camera: %s" % str(initial_camera.get("name", "camera")))
 
-func _select_preferred_sif_camera(cameras: Array) -> Dictionary:
-	for candidate in cameras:
-		var marker = str(candidate.get("name", "")).to_lower()
-		if marker.contains("initial") or marker.contains("default"):
-			return candidate
-	return cameras[0]
+func _select_initial_room_camera(general_info: Dictionary, timeblock_info: Dictionary) -> Dictionary:
+	var room_cameras = []
+	for camera_entry in general_info.get("room_cameras", []):
+		room_cameras.append(camera_entry)
+	for camera_entry in timeblock_info.get("room_cameras", []):
+		room_cameras.append(camera_entry)
+	if room_cameras.is_empty():
+		var fallback_position_camera = _resolve_initial_position_camera_name(general_info, timeblock_info)
+		if fallback_position_camera != "":
+			for candidate in general_info.get("cameras", []) + timeblock_info.get("cameras", []):
+				if str(candidate.get("name", "")).to_lower() == fallback_position_camera.to_lower():
+					print("No room cameras parsed; using start-position camera: %s" % fallback_position_camera)
+					return candidate
+		print("No room cameras parsed; using scene-centered fallback camera")
+		return {"name": "fallback", "pos": Vector3(0, 0, 10), "angle": "0,0", "fov": 75.0}
+	var override_camera_name = _resolve_initial_position_camera_name(general_info, timeblock_info)
+	if override_camera_name != "":
+		for candidate in room_cameras:
+			if str(candidate.get("name", "")).to_lower() == override_camera_name.to_lower():
+				print("Initial camera override from start position: %s" % override_camera_name)
+				return candidate
+	var default_camera = {}
+	for candidate in room_cameras:
+		if bool(candidate.get("default", false)):
+			default_camera = candidate
+	if not default_camera.is_empty():
+		return default_camera
+	return room_cameras[0]
+
+func _resolve_initial_position_camera_name(general_info: Dictionary, timeblock_info: Dictionary) -> String:
+	var actor_lists = [timeblock_info.get("actors", []), general_info.get("actors", [])]
+	for actor_list in actor_lists:
+		for actor in actor_list:
+			if not bool(actor.get("ego", false)):
+				continue
+			var position_name = str(actor.get("pos", actor.get("position", actor.get("position_name", "")))).strip_edges()
+			if position_name == "":
+				continue
+			var position_data = timeblock_info.get("positions", {}).get(position_name, null)
+			if position_data == null:
+				position_data = general_info.get("positions", {}).get(position_name, null)
+			if position_data is Dictionary:
+				var camera_name = str(position_data.get("camera", "")).strip_edges()
+				if camera_name != "":
+					return camera_name
+	return ""
 
 func _cycle_sif_camera() -> void:
 	if sif_cameras.is_empty():
@@ -815,22 +869,27 @@ func _cycle_sif_camera() -> void:
 	sif_camera_index = (sif_camera_index + 1) % sif_cameras.size()
 	var next_camera = sif_cameras[sif_camera_index]
 	print("SIF camera switched to %s" % str(next_camera.get("name", "camera")))
-	_apply_sif_camera_view(camera, next_camera)
+	_apply_room_camera_view(camera, next_camera)
 	_update_camera_debug("SIF camera: %s" % str(next_camera.get("name", "camera")))
 
 func _update_camera_debug(message: String) -> void:
 	if camera_debug_label != null:
 		camera_debug_label.text = message
 
-func _apply_sif_camera_view(camera: Camera3D, preview_camera: Dictionary) -> void:
-	var preview_position = _get_safe_preview_camera_position(preview_camera)
-	camera.position = preview_position
-	var look_target = scene_preview_center
-	var preview_angle = str(preview_camera.get("angle", "")).strip_edges()
-	if preview_angle != "" and preview_angle.find(",") >= 0:
-		var angle_parts = preview_angle.split(",")
+func _apply_room_camera_view(camera: Camera3D, room_camera: Dictionary) -> void:
+	var camera_position = _transform_to_preview_space(room_camera.get("pos", Vector3.ZERO))
+	camera.position = camera_position
+	var camera_fov = str(room_camera.get("fov", "")).strip_edges()
+	if camera_fov != "":
+		camera.fov = float(camera_fov)
+	var look_target = camera.position + Vector3(0, 0, -32)
+	var camera_angle = str(room_camera.get("angle", "")).strip_edges()
+	camera_angle = camera_angle.replace("{", "").replace("}", "")
+	camera_angle = camera_angle.replace("(", "").replace(")", "")
+	if camera_angle != "" and camera_angle.find(",") >= 0:
+		var angle_parts = camera_angle.split(",")
 		if angle_parts.size() >= 2:
-			var yaw = deg_to_rad(float(angle_parts[0].strip_edges()))
+			var yaw = -deg_to_rad(float(angle_parts[0].strip_edges()))
 			var pitch = deg_to_rad(float(angle_parts[1].strip_edges()))
 			var direction = Vector3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
 			camera_yaw = yaw
@@ -842,18 +901,6 @@ func _apply_sif_camera_view(camera: Camera3D, preview_camera: Dictionary) -> voi
 	camera_pitch = -0.35
 	_apply_camera_rotation()
 	camera.look_at(look_target, Vector3.UP)
-
-func _transform_to_preview_space(world_position: Vector3) -> Vector3:
-	var preview_scale = _get_bsp_preview_scale()
-	return (world_position - scene_preview_bounds_center) * preview_scale
-
-func _get_safe_preview_camera_position(preview_camera: Dictionary) -> Vector3:
-	var raw_position = preview_camera.get("pos", Vector3.ZERO)
-	if raw_position != Vector3.ZERO:
-		return _transform_to_preview_space(raw_position)
-	var preview_extent = scene_preview_size
-	var scene_radius = max(preview_extent.x, max(preview_extent.y, preview_extent.z)) * 0.95
-	return scene_preview_center + Vector3(0.0, scene_radius * 0.35, scene_radius * 1.15)
 
 func _get_bsp_preview_scale() -> float:
 	var preview_node = get_node_or_null("BSPPreview") as Node3D
@@ -871,8 +918,13 @@ func _resolve_sif_position(positions: Dictionary, record: Dictionary, fallback_p
 	if position_name == "" and record.has("position_name"):
 		position_name = record["position_name"]
 	if position_name != "" and positions.has(position_name):
-		return _transform_to_preview_space(positions[position_name])
+		return _transform_to_preview_space(positions[position_name].get("pos", fallback_position))
 	return _transform_to_preview_space(fallback_position)
+
+func _transform_to_preview_space(world_position: Vector3) -> Vector3:
+	var preview_scale = _get_bsp_preview_scale()
+	var relative_position = world_position - scene_preview_bounds_center
+	return relative_position * preview_scale
 
 func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	if model.get("hidden", false):
@@ -979,7 +1031,7 @@ func _on_interactable_input_event(_camera: Camera3D, event: InputEvent, _positio
 		print("Interactable clicked: %s" % noun_label)
 		_update_camera_debug("Interact: %s" % noun_label)
 
-func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3) -> void:
+func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
 	var range_multiplier = 1.05 if current_scene_is_interior else 0.65
 	var energy_scale = 3.0 if current_scene_is_interior else 2.0
@@ -993,7 +1045,10 @@ func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview
 		var source_position = light_data["position"]
 		var inset_distance = light_data["radius"] * SCENE_LIGHT_INSET_FACTOR
 		var inset_position = source_position.move_toward(bounds_center, inset_distance)
-		light.position = inset_position * preview_scale + preview_position
+		var preview_light_position = inset_position * preview_scale
+		if mirror_x:
+			preview_light_position.x = -preview_light_position.x
+		light.position = preview_light_position + preview_position
 		light.omni_range = max(light_data["radius"] * preview_scale * range_multiplier, 0.45)
 		var color = _surface_light_color(mul_textures, surface_index)
 		light.light_color = color
