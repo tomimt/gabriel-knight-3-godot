@@ -9,6 +9,8 @@ const FFMPEG_FALLBACK_PATHS = [
 	"C:/Program Files/ffmpeg/bin/ffmpeg.exe",
 	"C:/Program Files (x86)/ffmpeg/bin/ffmpeg.exe",
 ]
+const CACHE_ROOT_DIR = "user://gk3_cache"
+const SCENE_MESH_CACHE_SCRIPT = "res://scripts/gk3_scene_mesh_cache.gd"
 
 func _ready():
 	print("AssetLoader ready")
@@ -356,7 +358,7 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
 		if line.begins_with("[") and line.ends_with("]"):
-			section = line.substr(1, line.length() - 2).strip_edges().to_lower()
+			section = _canonical_sif_section_name(line.substr(1, line.length() - 2))
 			continue
 
 		var separator = line.find("=")
@@ -437,6 +439,18 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 
 	result["ok"] = true
 	return result
+
+func _canonical_sif_section_name(raw_section: String) -> String:
+	var section_name = raw_section.strip_edges().to_lower()
+	if section_name == "":
+		return ""
+	var conditional_index = section_name.find("(")
+	if conditional_index > 0:
+		section_name = section_name.substr(0, conditional_index).strip_edges()
+	var space_index = section_name.find(" ")
+	if space_index > 0:
+		section_name = section_name.substr(0, space_index).strip_edges()
+	return section_name
 
 func _parse_gk3_sif_record(line: String) -> Dictionary:
 	var record = {}
@@ -855,6 +869,399 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	result["light_count"] = result["lights"].size()
 	result["polygon_count"] = polygon_count
 	return result
+
+func _cache_file_path(category: String, key: String) -> String:
+	var safe_key = _safe_file_name(key).to_lower()
+	return "%s/%s/%s.res" % [CACHE_ROOT_DIR, category, safe_key]
+
+func _load_cached_resource(path: String) -> Resource:
+	if not ResourceLoader.exists(path):
+		return null
+	return ResourceLoader.load(path)
+
+func _store_cached_resource(path: String, resource: Resource) -> void:
+	var absolute_dir = ProjectSettings.globalize_path(path.get_base_dir())
+	if not DirAccess.dir_exists_absolute(absolute_dir):
+		if DirAccess.make_dir_recursive_absolute(absolute_dir) != OK:
+			push_warning("Could not create asset cache directory: %s" % absolute_dir)
+			return
+	var err = ResourceSaver.save(resource, path)
+	if err != OK:
+		push_warning("Could not write asset cache file %s (error %d)" % [path, err])
+
+# Converts a decoded .BSP into a Godot ArrayMesh on first use and caches the
+# result (mesh + per-surface texture names + ambient lights) to user://gk3_cache
+# so subsequent launches skip the GDScript BSP parser and mesh assembly.
+func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String) -> Dictionary:
+	var result = {"ok": false}
+	if bsp_asset_name == "":
+		return result
+
+	var cache_path = _cache_file_path("meshes", bsp_asset_name)
+	var cached = _load_cached_resource(cache_path)
+	if cached != null and cached.mesh != null:
+		return {
+			"ok": true,
+			"mesh": cached.mesh,
+			"surface_texture_names": Array(cached.surface_texture_names),
+			"lights": _lights_from_cache(cached),
+			"polygon_count": cached.polygon_count,
+			"vertex_count": cached.vertex_count,
+			"triangle_count": cached.triangle_count,
+			"from_cache": true,
+		}
+
+	var data = read_asset(game_data, bsp_asset_name)
+	if data.is_empty():
+		return result
+	var geometry = decode_gk3_bsp(data)
+	if not geometry.get("ok", false):
+		return result
+
+	var built = _build_mesh_from_geometry(geometry)
+	result = {
+		"ok": true,
+		"mesh": built["mesh"],
+		"surface_texture_names": built["surface_texture_names"],
+		"lights": geometry.get("lights", []),
+		"polygon_count": geometry.get("polygon_count", 0),
+		"vertex_count": geometry.get("vertices", PackedVector3Array()).size(),
+		"triangle_count": geometry.get("indices", PackedInt32Array()).size() / 3,
+		"from_cache": false,
+	}
+	_store_scene_mesh_cache(cache_path, result)
+	return result
+
+func _build_mesh_from_geometry(geometry: Dictionary) -> Dictionary:
+	var mesh = ArrayMesh.new()
+	var mesh_surface_groups = {}
+	for source_surface_index in geometry["surface_indices"].keys():
+		var texture_name = ""
+		if source_surface_index >= 0 and source_surface_index < geometry["surface_names"].size():
+			texture_name = geometry["surface_names"][source_surface_index]
+		var group_key = texture_name if texture_name != "" else "__surface_%d" % int(source_surface_index)
+		if not mesh_surface_groups.has(group_key):
+			mesh_surface_groups[group_key] = {
+				"texture_name": texture_name,
+				"indices": PackedInt32Array(),
+			}
+		var group = mesh_surface_groups[group_key]
+		var combined_indices: PackedInt32Array = group["indices"]
+		for index in geometry["surface_indices"][source_surface_index]:
+			combined_indices.append(index)
+		group["indices"] = combined_indices
+		mesh_surface_groups[group_key] = group
+
+	var surface_texture_names = []
+	for group_key in mesh_surface_groups.keys():
+		var group = mesh_surface_groups[group_key]
+		var surface_arrays = []
+		surface_arrays.resize(Mesh.ARRAY_MAX)
+		surface_arrays[Mesh.ARRAY_VERTEX] = geometry["vertices"]
+		surface_arrays[Mesh.ARRAY_TEX_UV] = geometry["uvs"]
+		if geometry.has("normals") and geometry["normals"].size() == geometry["vertices"].size():
+			surface_arrays[Mesh.ARRAY_NORMAL] = geometry["normals"]
+		surface_arrays[Mesh.ARRAY_INDEX] = group["indices"]
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
+		surface_texture_names.append(group.get("texture_name", ""))
+	return {"mesh": mesh, "surface_texture_names": surface_texture_names}
+
+func _lights_from_cache(cached: Resource) -> Array:
+	var lights = []
+	var positions = cached.light_positions
+	var radii = cached.light_radii
+	var surfaces = cached.light_surfaces
+	for i in range(positions.size()):
+		lights.append({
+			"position": positions[i],
+			"radius": radii[i] if i < radii.size() else 0.0,
+			"surface": surfaces[i] if i < surfaces.size() else -1,
+		})
+	return lights
+
+func _store_scene_mesh_cache(cache_path: String, result: Dictionary) -> void:
+	var cache_script = ResourceLoader.load(SCENE_MESH_CACHE_SCRIPT)
+	if cache_script == null:
+		return
+	var cache_resource = cache_script.new()
+	cache_resource.mesh = result["mesh"]
+	cache_resource.surface_texture_names = PackedStringArray(result["surface_texture_names"])
+	var positions = PackedVector3Array()
+	var radii = PackedFloat32Array()
+	var surfaces = PackedInt32Array()
+	for light in result["lights"]:
+		positions.append(light.get("position", Vector3.ZERO))
+		radii.append(light.get("radius", 0.0))
+		surfaces.append(int(light.get("surface", -1)))
+	cache_resource.light_positions = positions
+	cache_resource.light_radii = radii
+	cache_resource.light_surfaces = surfaces
+	cache_resource.polygon_count = int(result.get("polygon_count", 0))
+	cache_resource.vertex_count = int(result.get("vertex_count", 0))
+	cache_resource.triangle_count = int(result.get("triangle_count", 0))
+	_store_cached_resource(cache_path, cache_resource)
+
+# Decodes a GK3 .MOD character/prop model: one or more mesh blocks, each with
+# its own local i/j/k basis + position, containing one or more textured
+# submeshes (vertices/normals/uvs/triangle indices). No skeleton/animation
+# data is read here; GK3 uses per-vertex ("morph") animation instead, so a
+# .MOD only ever describes a single static pose.
+func decode_gk3_model(data: PackedByteArray) -> Dictionary:
+	var result = {"ok": false, "billboard": false, "meshes": []}
+	if data.size() < 48 or data.slice(0, 4).get_string_from_ascii() != "LDOM":
+		return result
+
+	var cursor = 4
+	cursor += 2 # minor/major version bytes
+	cursor += 2 # unknown ushort
+	var num_meshes = _read_u32_le(data, cursor)
+	cursor += 4
+	cursor += 4 # data size
+	cursor += 4 # unknown
+	cursor += 4 # unknown
+	var flags = _read_u32_le(data, cursor)
+	cursor += 4
+	if (flags & 2) != 0:
+		result["billboard"] = true
+	cursor += 16 # remaining flag bytes
+	cursor += 4 # trailing constant (usually 8)
+
+	if num_meshes <= 0 or num_meshes > 4096:
+		return result
+
+	for _mesh_index in range(num_meshes):
+		if cursor + 4 > data.size() or data.slice(cursor, cursor + 4).get_string_from_ascii() != "HSEM":
+			return result
+		cursor += 4
+		if cursor + 84 > data.size():
+			return result
+		var i_basis = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+		cursor += 12
+		var j_basis = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+		cursor += 12
+		var k_basis = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+		cursor += 12
+		var mesh_pos = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+		cursor += 12
+		var num_submeshes = _read_u32_le(data, cursor)
+		cursor += 4
+		cursor += 24 # bounds min/max, unused here (recomputed from the final mesh)
+
+		var mesh_basis = Basis(i_basis, j_basis, k_basis)
+		var mesh_transform = Transform3D(mesh_basis, mesh_pos)
+		var submeshes = []
+		for _submesh_index in range(num_submeshes):
+			if cursor + 4 > data.size() or data.slice(cursor, cursor + 4).get_string_from_ascii() != "PRGM":
+				return result
+			cursor += 4
+			if cursor + 32 > data.size():
+				return result
+			var raw_texture_name = data.slice(cursor, cursor + 32)
+			var null_index = raw_texture_name.find(0)
+			if null_index >= 0:
+				raw_texture_name = raw_texture_name.slice(0, null_index)
+			var texture_name = raw_texture_name.get_string_from_ascii().strip_edges()
+			cursor += 32
+			cursor += 4 # color (0xAABBGGRR); vertex textures already carry color
+			cursor += 4 # unknown
+			var vertex_count = _read_u32_le(data, cursor)
+			cursor += 4
+			var face_count = _read_u32_le(data, cursor)
+			cursor += 4
+			var lodk_count = _read_u32_le(data, cursor)
+			cursor += 4
+			cursor += 4 # unknown
+
+			if vertex_count < 0 or vertex_count > 200000 or face_count < 0 or face_count > 400000:
+				return result
+			var block_bytes = vertex_count * 12 + vertex_count * 12 + vertex_count * 8 + face_count * 8
+			if cursor + block_bytes > data.size():
+				return result
+
+			var vertices = PackedVector3Array()
+			vertices.resize(vertex_count)
+			for k in range(vertex_count):
+				var local_point = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+				vertices[k] = mesh_transform * local_point
+				cursor += 12
+
+			var normals = PackedVector3Array()
+			normals.resize(vertex_count)
+			for k in range(vertex_count):
+				normals[k] = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+				cursor += 12
+
+			var uvs = PackedVector2Array()
+			uvs.resize(vertex_count)
+			for k in range(vertex_count):
+				uvs[k] = Vector2(data.decode_float(cursor), data.decode_float(cursor + 4))
+				cursor += 8
+
+			var indices = PackedInt32Array()
+			indices.resize(face_count * 3)
+			for k in range(face_count):
+				indices[k * 3] = _read_u16_le(data, cursor)
+				indices[k * 3 + 1] = _read_u16_le(data, cursor + 2)
+				indices[k * 3 + 2] = _read_u16_le(data, cursor + 4)
+				cursor += 8 # 3 indices + 1 unknown ushort
+
+			for _lodk_index in range(lodk_count):
+				if cursor + 16 > data.size() or data.slice(cursor, cursor + 4).get_string_from_ascii() != "KDOL":
+					return result
+				cursor += 4
+				var count1 = _read_u32_le(data, cursor)
+				cursor += 4
+				var count2 = _read_u32_le(data, cursor)
+				cursor += 4
+				var count3 = _read_u32_le(data, cursor)
+				cursor += 4
+				var lodk_bytes = count1 * 8 + count2 * 4 + count3 * 2
+				if cursor + lodk_bytes > data.size():
+					return result
+				cursor += lodk_bytes
+
+			submeshes.append({
+				"texture_name": texture_name,
+				"vertices": vertices,
+				"normals": normals,
+				"uvs": uvs,
+				"indices": indices,
+				"mesh_basis": mesh_basis,
+			})
+		result["meshes"].append({"submeshes": submeshes})
+
+	result["ok"] = true
+	return result
+
+# Builds (or reuses a cached) ArrayMesh for a GK3 actor/prop .MOD model,
+# combining every mesh block's submeshes into one mesh (one surface each).
+func get_or_build_actor_mesh(game_data: Dictionary, model_asset_name: String) -> Dictionary:
+	var result = {"ok": false}
+	if model_asset_name == "":
+		return result
+
+	var cache_path = _cache_file_path("actor_meshes", model_asset_name)
+	var cached = _load_cached_resource(cache_path)
+	if cached != null and cached.mesh != null:
+		return {
+			"ok": true,
+			"mesh": cached.mesh,
+			"surface_texture_names": Array(cached.surface_texture_names),
+			"from_cache": true,
+		}
+
+	var data = read_asset(game_data, model_asset_name)
+	if data.is_empty():
+		return result
+	var model = decode_gk3_model(data)
+	if not model.get("ok", false):
+		return result
+
+	# GK3's own renderer only applies this "actor normal" transform to models
+	# named with a 3-letter actor code (e.g. GAB); other props keep raw normals.
+	var is_actor = model_asset_name.get_file().get_basename().length() == 3
+	var mesh = ArrayMesh.new()
+	var surface_texture_names = []
+	for mesh_block in model.get("meshes", []):
+		for submesh in mesh_block.get("submeshes", []):
+			if submesh["vertices"].is_empty() or submesh["indices"].is_empty():
+				continue
+			var normals: PackedVector3Array = submesh["normals"]
+			if is_actor:
+				var mesh_basis: Basis = submesh["mesh_basis"]
+				var transformed_normals = PackedVector3Array()
+				transformed_normals.resize(normals.size())
+				for i in range(normals.size()):
+					transformed_normals[i] = (mesh_basis * normals[i]).normalized()
+				normals = transformed_normals
+			var surface_arrays = []
+			surface_arrays.resize(Mesh.ARRAY_MAX)
+			surface_arrays[Mesh.ARRAY_VERTEX] = submesh["vertices"]
+			surface_arrays[Mesh.ARRAY_NORMAL] = normals
+			surface_arrays[Mesh.ARRAY_TEX_UV] = submesh["uvs"]
+			surface_arrays[Mesh.ARRAY_INDEX] = submesh["indices"]
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
+			surface_texture_names.append(submesh.get("texture_name", ""))
+
+	if surface_texture_names.is_empty():
+		return result
+
+	result = {
+		"ok": true,
+		"mesh": mesh,
+		"surface_texture_names": surface_texture_names,
+		"from_cache": false,
+	}
+	_store_scene_mesh_cache(cache_path, {"mesh": mesh, "surface_texture_names": surface_texture_names, "lights": [], "polygon_count": 0, "vertex_count": 0, "triangle_count": 0})
+	return result
+
+
+# user://gk3_cache/textures so repeat launches skip the per-pixel decode.
+func get_cached_texture_image(game_data: Dictionary, asset_name: String) -> Image:
+	if asset_name == "":
+		return null
+	var cache_path = _cache_file_path("textures", asset_name)
+	var cached = _load_cached_resource(cache_path)
+	if cached is Image:
+		return cached
+	var data = read_asset(game_data, asset_name)
+	if data.is_empty():
+		return null
+	var image = decode_gk3_texture(data)
+	if image != null:
+		_store_cached_resource(cache_path, image)
+	return image
+
+# Generates (or reuses a cached) normal map for a decoded albedo image.
+func get_cached_normal_map_image(asset_name: String, source_image: Image, strength: float = 1.0) -> Image:
+	if source_image == null:
+		return null
+	var cache_path = _cache_file_path("textures", asset_name + "__normal")
+	var cached = _load_cached_resource(cache_path)
+	if cached is Image:
+		return cached
+	var normal_image = generate_normal_map_image(source_image, strength)
+	if normal_image != null:
+		_store_cached_resource(cache_path, normal_image)
+	return normal_image
+
+func generate_normal_map_image(source_image: Image, strength: float = 1.0) -> Image:
+	if source_image == null:
+		return null
+
+	var image = source_image.duplicate()
+	if image.get_format() != Image.FORMAT_RGBA8:
+		image.convert(Image.FORMAT_RGBA8)
+
+	var width = image.get_width()
+	var height = image.get_height()
+	if width < 2 or height < 2:
+		return null
+
+	var normal_image = Image.create(width, height, false, Image.FORMAT_RGBA8)
+	for y in range(height):
+		for x in range(width):
+			var center = image.get_pixel(x, y)
+			if center.a <= 0.001:
+				normal_image.set_pixel(x, y, Color(0.5, 0.5, 1.0, 0.0))
+				continue
+
+			var h_center = center.get_luminance()
+			var h_l = image.get_pixel(max(x - 1, 0), y).get_luminance()
+			var h_r = image.get_pixel(min(x + 1, width - 1), y).get_luminance()
+			var h_u = image.get_pixel(x, max(y - 1, 0)).get_luminance()
+			var h_d = image.get_pixel(x, min(y + 1, height - 1)).get_luminance()
+			var h_ul = image.get_pixel(max(x - 1, 0), max(y - 1, 0)).get_luminance()
+			var h_ur = image.get_pixel(min(x + 1, width - 1), max(y - 1, 0)).get_luminance()
+			var h_dl = image.get_pixel(max(x - 1, 0), min(y + 1, height - 1)).get_luminance()
+			var h_dr = image.get_pixel(min(x + 1, width - 1), min(y + 1, height - 1)).get_luminance()
+
+			var dx = ((h_r - h_l) + 0.5 * ((h_ur + h_dr) - (h_ul + h_dl))) * strength
+			var dy = ((h_d - h_u) + 0.5 * ((h_dl + h_dr) - (h_ul + h_ur))) * strength
+			var detail = abs(h_center - 0.5) * 0.35
+			var normal = Vector3(-dx, -dy, 1.0 - detail).normalized()
+			normal_image.set_pixel(x, y, Color(normal.x * 0.5 + 0.5, normal.y * 0.5 + 0.5, normal.z * 0.5 + 0.5, center.a))
+	return normal_image
 
 func extract_asset(game_data: Dictionary, asset_name: String, output_dir: String) -> bool:
 	var entry = find_asset(game_data, asset_name)

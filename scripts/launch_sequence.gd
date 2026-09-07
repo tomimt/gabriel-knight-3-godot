@@ -48,54 +48,64 @@ func _ready() -> void:
 	_run_sequence()
 
 func _create_ui() -> void:
-	_backdrop = ColorRect.new()
-	_backdrop.name = "Backdrop"
-	_backdrop.color = Color(0, 0, 0, 1)
-	_backdrop.z_index = 0
-	add_child(_backdrop)
+	_backdrop = get_node_or_null("Backdrop") as ColorRect
+	if _backdrop == null:
+		_backdrop = ColorRect.new()
+		_backdrop.name = "Backdrop"
+		_backdrop.color = Color(0, 0, 0, 1)
+		_backdrop.z_index = 0
+		add_child(_backdrop)
 
-	_video_player = VideoStreamPlayer.new()
-	_video_player.name = "OpeningVideoPlayer"
-	_video_player.expand = true
-	_video_player.autoplay = false
-	_video_player.z_index = 10
+	_video_player = get_node_or_null("OpeningVideoPlayer") as VideoStreamPlayer
+	if _video_player == null:
+		_video_player = VideoStreamPlayer.new()
+		_video_player.name = "OpeningVideoPlayer"
+		_video_player.expand = true
+		_video_player.autoplay = false
+		_video_player.z_index = 10
+		add_child(_video_player)
 	_video_player.finished.connect(_on_video_finished)
-	add_child(_video_player)
 
-	_status_label = Label.new()
-	_status_label.name = "LaunchStatus"
-	_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	_status_label.text = "Preparing opening cinematics..."
-	_status_label.add_theme_font_size_override("font_size", 20)
-	_status_label.modulate = Color(0.95, 0.95, 0.95)
-	_status_label.z_index = 20
-	add_child(_status_label)
+	_status_label = get_node_or_null("LaunchStatus") as Label
+	if _status_label == null:
+		_status_label = Label.new()
+		_status_label.name = "LaunchStatus"
+		_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		_status_label.text = "Preparing opening cinematics..."
+		_status_label.add_theme_font_size_override("font_size", 20)
+		_status_label.modulate = Color(0.95, 0.95, 0.95)
+		_status_label.z_index = 20
+		add_child(_status_label)
 
-	_skip_hint_label = Label.new()
-	_skip_hint_label.name = "SkipHint"
-	_skip_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_skip_hint_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	_skip_hint_label.offset_bottom = -28
-	_skip_hint_label.text = "Press Esc, Enter, or Space to skip"
-	_skip_hint_label.add_theme_font_size_override("font_size", 14)
-	_skip_hint_label.modulate = Color(0.8, 0.8, 0.8)
-	_skip_hint_label.z_index = 25
-	add_child(_skip_hint_label)
+	_skip_hint_label = get_node_or_null("SkipHint") as Label
+	if _skip_hint_label == null:
+		_skip_hint_label = Label.new()
+		_skip_hint_label.name = "SkipHint"
+		_skip_hint_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_skip_hint_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+		_skip_hint_label.offset_bottom = -28
+		_skip_hint_label.text = "Press Esc, Enter, or Space to skip"
+		_skip_hint_label.add_theme_font_size_override("font_size", 14)
+		_skip_hint_label.modulate = Color(0.8, 0.8, 0.8)
+		_skip_hint_label.z_index = 25
+		add_child(_skip_hint_label)
 
-	_caption_label = Label.new()
-	_caption_label.name = "CinematicCaption"
-	_caption_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_caption_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	_caption_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_caption_label.offset_left = 64
-	_caption_label.offset_right = -64
-	_caption_label.offset_bottom = -60
-	_caption_label.add_theme_font_size_override("font_size", 24)
-	_caption_label.modulate = Color(0.98, 0.98, 0.9)
-	_caption_label.text = ""
-	_caption_label.z_index = 30
-	add_child(_caption_label)
+	_caption_label = get_node_or_null("CinematicCaption") as Label
+	if _caption_label == null:
+		_caption_label = Label.new()
+		_caption_label.name = "CinematicCaption"
+		_caption_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_caption_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+		_caption_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_caption_label.offset_left = 64
+		_caption_label.offset_right = -64
+		_caption_label.offset_bottom = -60
+		_caption_label.add_theme_font_size_override("font_size", 24)
+		_caption_label.modulate = Color(0.98, 0.98, 0.9)
+		_caption_label.text = ""
+		_caption_label.z_index = 30
+		add_child(_caption_label)
 
 func _on_viewport_size_changed() -> void:
 	_apply_fullscreen_layout()

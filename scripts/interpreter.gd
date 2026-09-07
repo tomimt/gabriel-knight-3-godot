@@ -20,6 +20,18 @@ const CAMERA_MOUSE_SENSITIVITY = 0.0025
 const CAMERA_PITCH_LIMIT = 1.5
 const ENABLE_DEBUG_CAMERA_CONTROLS = true
 const FLIP_SCENE_GEOMETRY_X = true
+const SIF_PROXY_YAW_DEGREES = 0.0
+const PLAYER_CHARACTER_SCRIPT = "res://scripts/player_character.gd"
+const GAME_HUD_SCENE = "res://scenes/game_hud.tscn"
+const PLAYER_WALK_SPEED = 1.8
+const PLAYER_RUN_SPEED = 3.6
+const CAMERA_FOLLOW_DISTANCE = 1.1
+const CAMERA_FOLLOW_HEIGHT = 0.75
+const CAMERA_KEY_LOOK_SPEED = 1.6
+const CAMERA_FOLLOW_SMOOTHING = 6.0
+const DEBUG_MOVEMENT_LOG_INTERVAL = 15
+# GABRIEL_BED_LEFT_OFFSET = Vector3(-0.96, 0.0, 0.20)
+#const DRESSER_CORNER_OFFSET_FROM_BED = Vector3(0.70, 0.0, -1.10)
 @export var start_location := DEFAULT_START_LOCATION
 @export var start_timeblock := DEFAULT_START_TIMEBLOCK
 var camera_yaw = 0.0
@@ -29,9 +41,14 @@ var ignore_next_mouse_motion = false
 var sif_camera_index = 0
 var sif_cameras = []
 var camera_debug_label = null
+var game_hud = null
+var player_body: CharacterBody3D = null
 var scene_preview_center = Vector3.ZERO
 var scene_preview_size = Vector3.ONE
 var scene_preview_bounds_center = Vector3.ZERO
+var scene_floor_faces: PackedVector3Array = PackedVector3Array()
+var _debug_movement_active := false
+var _debug_movement_frame_counter := 0
 var scene_selector = null
 var available_scenes = []
 var current_scene_key = ""
@@ -41,32 +58,48 @@ var current_scene_is_interior = false
 var cached_mul_textures = []
 var cached_mul_asset_name = ""
 var cached_surface_light_colors = {}
+var unresolved_position_labels = {}
+var proxy_rotation_pivot = Vector3.ZERO
 
 func _ready():
 	print("Interpreter ready")
-	var report = Label.new()
-	report.name = "ArchiveReport"
-	report.position = Vector2(24, 24)
-	report.add_theme_font_size_override("font_size", 18)
-	add_child(report)
-	camera_debug_label = Label.new()
-	camera_debug_label.name = "CameraDebug"
-	camera_debug_label.position = Vector2(24, 56)
-	camera_debug_label.add_theme_font_size_override("font_size", 16)
-	camera_debug_label.modulate = Color(0.95, 0.95, 0.7)
-	add_child(camera_debug_label)
-	var ui_container = Control.new()
-	ui_container.name = "SceneSelectorUI"
-	ui_container.layout_mode = 1
-	ui_container.anchor_right = 1.0
-	ui_container.anchor_bottom = 0.0
-	add_child(ui_container)
-	scene_selector = OptionButton.new()
-	scene_selector.name = "SceneSelector"
-	scene_selector.position = Vector2(24, 96)
-	scene_selector.custom_minimum_size = Vector2(220, 32)
-	scene_selector.add_theme_font_size_override("font_size", 16)
-	ui_container.add_child(scene_selector)
+	var report = get_node_or_null("ArchiveReport") as Label
+	if report == null:
+		report = Label.new()
+		report.name = "ArchiveReport"
+		report.position = Vector2(24, 24)
+		report.add_theme_font_size_override("font_size", 18)
+		add_child(report)
+	camera_debug_label = get_node_or_null("CameraDebug") as Label
+	if camera_debug_label == null:
+		camera_debug_label = Label.new()
+		camera_debug_label.name = "CameraDebug"
+		camera_debug_label.position = Vector2(24, 56)
+		camera_debug_label.add_theme_font_size_override("font_size", 16)
+		camera_debug_label.modulate = Color(0.95, 0.95, 0.7)
+		add_child(camera_debug_label)
+	var ui_container = get_node_or_null("SceneSelectorUI") as Control
+	if ui_container == null:
+		ui_container = Control.new()
+		ui_container.name = "SceneSelectorUI"
+		ui_container.layout_mode = 1
+		ui_container.anchor_right = 1.0
+		ui_container.anchor_bottom = 0.0
+		add_child(ui_container)
+	scene_selector = ui_container.get_node_or_null("SceneSelector") as OptionButton
+	if scene_selector == null:
+		scene_selector = OptionButton.new()
+		scene_selector.name = "SceneSelector"
+		scene_selector.position = Vector2(24, 96)
+		scene_selector.custom_minimum_size = Vector2(220, 32)
+		scene_selector.add_theme_font_size_override("font_size", 16)
+		ui_container.add_child(scene_selector)
+	game_hud = get_node_or_null("GameHUD")
+	if game_hud == null:
+		var hud_scene = ResourceLoader.load(GAME_HUD_SCENE)
+		if hud_scene:
+			game_hud = hud_scene.instantiate()
+			add_child(game_hud)
 	set_process_input(true)
 	set_process(true)
 	_configure_scene_sun()
@@ -149,6 +182,8 @@ func _reset_scene_runtime_caches() -> void:
 	cached_mul_textures = []
 	cached_mul_asset_name = ""
 	cached_surface_light_colors.clear()
+	unresolved_position_labels.clear()
+	scene_floor_faces = PackedVector3Array()
 
 
 func load_game_folder(path: String) -> Dictionary:
@@ -168,7 +203,7 @@ func _input(event: InputEvent) -> void:
 			camera_captured = false
 			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
 			return
-		if keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL]:
+		if keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]:
 			if ENABLE_DEBUG_CAMERA_CONTROLS:
 				_capture_camera_mouse()
 		elif keycode == KEY_ENTER:
@@ -199,6 +234,9 @@ func _unhandled_input(event: InputEvent) -> void:
 	_input(event)
 
 func _process(delta: float) -> void:
+	if player_body != null and is_instance_valid(player_body):
+		_ground_player_body()
+
 	if Input.is_key_pressed(KEY_TAB):
 		_cycle_sif_camera()
 		return
@@ -207,10 +245,10 @@ func _process(delta: float) -> void:
 	if not camera or not camera_captured:
 		return
 
-	var movement = Vector3.ZERO
 	var control_basis = Basis(Vector3.UP, camera_yaw)
 	var forward = -control_basis.z
 	var right = control_basis.x
+	var movement = Vector3.ZERO
 	if Input.is_physical_key_pressed(KEY_W):
 		movement += forward
 	if Input.is_physical_key_pressed(KEY_S):
@@ -219,6 +257,40 @@ func _process(delta: float) -> void:
 		movement -= right
 	if Input.is_physical_key_pressed(KEY_D):
 		movement += right
+
+	if player_body != null and is_instance_valid(player_body):
+		var running = Input.is_physical_key_pressed(KEY_SHIFT)
+		var is_moving = movement != Vector3.ZERO
+		var before_player_position = player_body.global_position
+		var before_camera_position = camera.global_position
+		if is_moving and not _debug_movement_active:
+			_debug_movement_active = true
+			print("[MovementDebug] Move key pressed. player=%s camera=%s yaw=%.2f pitch=%.2f" % [_format_vec3(before_player_position), _format_vec3(before_camera_position), camera_yaw, camera_pitch])
+			_debug_snapshot_sif_positions("before movement")
+		elif not is_moving and _debug_movement_active:
+			_debug_movement_active = false
+			print("[MovementDebug] Move key released. player=%s camera=%s" % [_format_vec3(before_player_position), _format_vec3(before_camera_position)])
+			_debug_snapshot_sif_positions("after movement")
+
+		player_body.movement_input = movement.normalized() if is_moving else Vector3.ZERO
+		player_body.move_speed = PLAYER_RUN_SPEED if running else PLAYER_WALK_SPEED
+		if Input.is_physical_key_pressed(KEY_LEFT):
+			camera_yaw += CAMERA_KEY_LOOK_SPEED * delta
+		if Input.is_physical_key_pressed(KEY_RIGHT):
+			camera_yaw -= CAMERA_KEY_LOOK_SPEED * delta
+		if Input.is_physical_key_pressed(KEY_UP):
+			camera_pitch = clamp(camera_pitch + CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+		if Input.is_physical_key_pressed(KEY_DOWN):
+			camera_pitch = clamp(camera_pitch - CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+		_update_follow_camera(camera, delta)
+
+		if is_moving:
+			_debug_movement_frame_counter += 1
+			if _debug_movement_frame_counter % DEBUG_MOVEMENT_LOG_INTERVAL == 0:
+				print("[MovementDebug] player %s -> %s | camera %s -> %s" % [_format_vec3(before_player_position), _format_vec3(player_body.global_position), _format_vec3(before_camera_position), _format_vec3(camera.global_position)])
+			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
+		return
+
 	if Input.is_physical_key_pressed(KEY_SPACE):
 		movement += Vector3.UP
 	if Input.is_physical_key_pressed(KEY_CTRL):
@@ -230,6 +302,72 @@ func _process(delta: float) -> void:
 	camera.position += movement.normalized() * speed * delta
 	_apply_camera_rotation()
 
+func _update_follow_camera(camera: Camera3D, delta: float) -> void:
+	if player_body == null or not is_instance_valid(player_body):
+		return
+	var control_basis = Basis(Vector3.UP, camera_yaw)
+	var follow_offset = control_basis.z * CAMERA_FOLLOW_DISTANCE + Vector3.UP * CAMERA_FOLLOW_HEIGHT
+	var pivot_position = player_body.global_position + Vector3.UP * CAMERA_FOLLOW_HEIGHT
+	var desired_position = player_body.global_position + follow_offset
+	var target_position = _clamp_camera_to_room(pivot_position, desired_position)
+	var previous_camera_position = camera.global_position
+	# Ease toward the follow position instead of snapping; the initial SIF
+	# camera rarely lines up with the third-person spot, so a hard assignment
+	# reads as a sudden jump the moment movement starts.
+	var smoothing = clamp(CAMERA_FOLLOW_SMOOTHING * delta, 0.0, 1.0)
+	camera.global_position = previous_camera_position.lerp(target_position, smoothing)
+	_apply_camera_rotation()
+	var jump_distance = previous_camera_position.distance_to(camera.global_position)
+	if jump_distance > 0.5:
+		print("[MovementDebug] Camera jump detected: %.2f units. before=%s after=%s player=%s follow_offset=%s" % [jump_distance, _format_vec3(previous_camera_position), _format_vec3(camera.global_position), _format_vec3(player_body.global_position), _format_vec3(follow_offset)])
+
+# Pulls the desired camera position back to the nearest room wall so backing
+# up behind the player near a wall can't push the camera outside the room.
+func _clamp_camera_to_room(from: Vector3, to: Vector3) -> Vector3:
+	if from.distance_to(to) < 0.001:
+		return to
+	var space_state = get_world_3d().direct_space_state
+	if space_state == null:
+		return to
+	var query = PhysicsRayQueryParameters3D.create(from, to)
+	query.collision_mask = 1
+	if player_body != null and is_instance_valid(player_body):
+		query.exclude = [player_body.get_rid()]
+	var result = space_state.intersect_ray(query)
+	if result.is_empty():
+		return to
+	var hit_position: Vector3 = result.get("position", to)
+	var direction = (to - from).normalized()
+	var margin = 0.15
+	print("[MovementDebug] Camera blocked by wall at %s, pulling in from %s" % [_format_vec3(hit_position), _format_vec3(to)])
+	return hit_position - direction * margin
+
+# The game has no gravity; re-sample the floor every frame instead so the
+# player rides the room's height (steps, ramps) without ever falling through.
+func _ground_player_body() -> void:
+	if scene_floor_faces.is_empty():
+		return
+	var world_xz = _preview_to_world_xz(player_body.position)
+	var floor_y_world = _raycast_floor_height(world_xz.x, world_xz.y)
+	if floor_y_world == null:
+		return
+	var floor_y_preview = _world_floor_height_to_preview(floor_y_world)
+	player_body.position.y = floor_y_preview + player_body.ground_offset
+
+func _preview_to_world_xz(preview_position: Vector3) -> Vector2:
+	var preview_scale = _get_bsp_preview_scale()
+	if preview_scale <= 0.0001:
+		return Vector2(preview_position.x, preview_position.z)
+	var relative_x = preview_position.x / preview_scale
+	if FLIP_SCENE_GEOMETRY_X:
+		relative_x = -relative_x
+	var relative_z = preview_position.z / preview_scale
+	return Vector2(relative_x + scene_preview_bounds_center.x, relative_z + scene_preview_bounds_center.z)
+
+func _world_floor_height_to_preview(world_floor_y: float) -> float:
+	var preview_scale = _get_bsp_preview_scale()
+	return (world_floor_y - scene_preview_bounds_center.y) * preview_scale
+
 func _capture_camera_mouse() -> void:
 	if camera_captured:
 		return
@@ -238,10 +376,33 @@ func _capture_camera_mouse() -> void:
 		camera_yaw = camera.rotation.y
 		camera_pitch = clamp(camera.rotation.x, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
 		_apply_camera_rotation()
+		var player_position_text = _format_vec3(player_body.global_position) if player_body != null and is_instance_valid(player_body) else "<none>"
+		print("[MovementDebug] Camera captured. initial camera=%s yaw=%.2f pitch=%.2f player=%s" % [_format_vec3(camera.global_position), camera_yaw, camera_pitch, player_position_text])
+		_debug_snapshot_sif_positions("camera captured")
 	camera_captured = true
 	ignore_next_mouse_motion = true
 	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
 	print("Camera controls captured: WASD + mouse")
+
+func _format_vec3(v: Vector3) -> String:
+	return "(%.2f, %.2f, %.2f)" % [v.x, v.y, v.z]
+
+# Dumps every SIF proxy's live position (and floor status under it) so
+# placement can be diffed before/after the player starts moving.
+func _debug_snapshot_sif_positions(tag: String) -> void:
+	var entity_root = get_node_or_null("SIFProxyRoot")
+	if entity_root == null:
+		print("[MovementDebug] SIF snapshot (%s): no SIFProxyRoot in scene" % tag)
+		return
+	print("[MovementDebug] SIF snapshot (%s):" % tag)
+	for child in entity_root.get_children():
+		if not (child is Node3D):
+			continue
+		var node3d = child as Node3D
+		var world_xz = _preview_to_world_xz(node3d.global_position)
+		var floor_y = _raycast_floor_height(world_xz.x, world_xz.y)
+		var floor_text = "%.2f" % floor_y if floor_y != null else "none"
+		print("  - %s @ %s (floor_under=%s)" % [node3d.name, _format_vec3(node3d.global_position), floor_text])
 
 func _configure_scene_sun() -> void:
 	var sun = get_node_or_null("DirectionalLight3D") as DirectionalLight3D
@@ -512,53 +673,22 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 		report.text += "\nScene geometry: no BSP resource found"
 		return
 	print("Scene geometry candidate: %s compression=%d" % [entry.get("name", ""), entry.get("compression", 0)])
-	var data = asset_loader.read_asset(result_data, entry.get("name", ""))
-	if data.is_empty():
-		print("Scene geometry blocked: could not load %s" % entry.get("name", ""))
-		report.text += "\nScene geometry blocked: could not load %s" % entry.get("name", "")
-		return
-	var geometry = asset_loader.decode_gk3_bsp(data)
-	if not geometry.get("ok", false):
+	var mesh_bundle = asset_loader.get_or_build_scene_mesh(result_data, entry.get("name", ""))
+	if not mesh_bundle.get("ok", false):
 		print("Scene geometry blocked: could not decode %s" % entry.get("name", ""))
 		report.text += "\nScene geometry blocked: could not decode %s" % entry.get("name", "")
 		return
 
-	var mesh = ArrayMesh.new()
+	var mesh: ArrayMesh = mesh_bundle["mesh"]
+	var surface_texture_names: Array = mesh_bundle["surface_texture_names"]
+	scene_floor_faces = mesh.get_faces()
 	var surface_materials = []
 	var textured_surface_count = 0
 	var attempted_texture_names = {}
 	var texture_cache = {}
 	var normal_texture_cache = {}
 	var unresolved_texture_names = {}
-	var mesh_surface_groups = {}
-	for source_surface_index in geometry["surface_indices"].keys():
-		var texture_name = ""
-		if source_surface_index >= 0 and source_surface_index < geometry["surface_names"].size():
-			texture_name = geometry["surface_names"][source_surface_index]
-		var group_key = texture_name if texture_name != "" else "__surface_%d" % int(source_surface_index)
-		if not mesh_surface_groups.has(group_key):
-			mesh_surface_groups[group_key] = {
-				"texture_name": texture_name,
-				"indices": PackedInt32Array(),
-			}
-		var group = mesh_surface_groups[group_key]
-		var combined_indices: PackedInt32Array = group["indices"]
-		for index in geometry["surface_indices"][source_surface_index]:
-			combined_indices.append(index)
-		group["indices"] = combined_indices
-		mesh_surface_groups[group_key] = group
-
-	for group_key in mesh_surface_groups.keys():
-		var group = mesh_surface_groups[group_key]
-		var surface_arrays = []
-		surface_arrays.resize(Mesh.ARRAY_MAX)
-		surface_arrays[Mesh.ARRAY_VERTEX] = geometry["vertices"]
-		surface_arrays[Mesh.ARRAY_TEX_UV] = geometry["uvs"]
-		if geometry.has("normals") and geometry["normals"].size() == geometry["vertices"].size():
-			surface_arrays[Mesh.ARRAY_NORMAL] = geometry["normals"]
-		surface_arrays[Mesh.ARRAY_INDEX] = group["indices"]
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
-		var texture_name = group.get("texture_name", "")
+	for texture_name in surface_texture_names:
 		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
 			unresolved_texture_names[texture_name] = true
 		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
@@ -569,11 +699,9 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	instance.name = "BSPPreview"
 	instance.mesh = mesh
 	instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	var bounds_min = geometry["vertices"][0]
-	var bounds_max = bounds_min
-	for vertex in geometry["vertices"]:
-		bounds_min = bounds_min.min(vertex)
-		bounds_max = bounds_max.max(vertex)
+	var mesh_aabb = mesh.get_aabb()
+	var bounds_min = mesh_aabb.position
+	var bounds_max = mesh_aabb.position + mesh_aabb.size
 	var bounds_center = (bounds_min + bounds_max) * 0.5
 	var bounds_size = bounds_max - bounds_min
 	var largest_extent = max(bounds_size.x, max(bounds_size.y, bounds_size.z))
@@ -587,10 +715,23 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	scene_preview_bounds_center = bounds_center
 	scene_preview_center = Vector3.ZERO
 	scene_preview_size = bounds_size * preview_scale
+	print("[MovementDebug] Floor faces cached: %d triangles, raw_bounds=%s..%s bounds_center=%s preview_scale=%.4f preview_size=%s" % [scene_floor_faces.size() / 3, _format_vec3(bounds_min), _format_vec3(bounds_max), _format_vec3(bounds_center), preview_scale, _format_vec3(scene_preview_size)])
 	for material_index in range(surface_materials.size()):
 		instance.set_surface_override_material(material_index, surface_materials[material_index])
 	add_child(instance)
-	_create_scene_lights(result_data, geometry, preview_scale, instance.position, bounds_center, FLIP_SCENE_GEOMETRY_X)
+	var static_body = StaticBody3D.new()
+	static_body.name = "BSPCollision"
+	var collider = CollisionShape3D.new()
+	var trimesh_shape = mesh.create_trimesh_shape()
+	# Wall triangle winding doesn't reliably match "faces the player"; without
+	# this the CharacterBody3D could walk straight through from the inside.
+	if trimesh_shape is ConcavePolygonShape3D:
+		trimesh_shape.backface_collision = true
+	collider.shape = trimesh_shape
+	static_body.add_child(collider)
+	instance.add_child(static_body)
+	var scene_lights: Array = mesh_bundle.get("lights", [])
+	_create_scene_lights(result_data, scene_lights, preview_scale, instance.position, bounds_center, FLIP_SCENE_GEOMETRY_X)
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if camera:
 		camera.position = Vector3(0, 0, 10)
@@ -602,9 +743,10 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	if unresolved_texture_names.size() > 0:
 		var unresolved_samples = unresolved_texture_names.keys().slice(0, 12)
 		print("Scene unresolved textures: %d (samples: %s)" % [unresolved_texture_names.size(), ", ".join(unresolved_samples)])
-	print("Scene ambient lights: %d/%d" % [min(geometry["lights"].size(), MAX_SCENE_LIGHTS), geometry["lights"].size()])
-	print("Scene geometry opened: %s (%d vertices, %d triangles)" % [entry.get("name", ""), geometry["vertices"].size(), geometry["indices"].size() / 3])
-	report.text += "\nScene geometry opened: %s (%d vertices, %d triangles)" % [entry.get("name", ""), geometry["vertices"].size(), geometry["indices"].size() / 3]
+	print("Scene ambient lights: %d/%d" % [min(scene_lights.size(), MAX_SCENE_LIGHTS), scene_lights.size()])
+	var cache_suffix = " [cached]" if mesh_bundle.get("from_cache", false) else " [converted]"
+	print("Scene geometry opened: %s (%d vertices, %d triangles)%s" % [entry.get("name", ""), mesh_bundle.get("vertex_count", 0), mesh_bundle.get("triangle_count", 0), cache_suffix])
+	report.text += "\nScene geometry opened: %s (%d vertices, %d triangles)%s" % [entry.get("name", ""), mesh_bundle.get("vertex_count", 0), mesh_bundle.get("triangle_count", 0), cache_suffix]
 	report.text += "\nScene textures applied: %d/%d surfaces" % [textured_surface_count, surface_materials.size()]
 	if unresolved_texture_names.size() > 0:
 		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
@@ -618,6 +760,8 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 	var general_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var timeblock_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var scene_bsp_name = ""
+	if game_hud != null:
+		game_hud.set_location_text("%s / %s" % [location_key, start_timeblock])
 	var lines = ["Playable scene state: %s / %s" % [location_key, start_timeblock]]
 	lines.append("General SIF: %s" % ("ready" if not general_sif.is_empty() else "missing"))
 	lines.append("Timeblock SIF: %s" % ("ready" if not timeblock_sif.is_empty() else "missing"))
@@ -641,13 +785,14 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 	if not general_sif.is_empty() or not timeblock_sif.is_empty():
 		print("Playable scene state ready: %s / %s" % [location_key, start_timeblock])
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
+		var selected_room_camera = _select_initial_room_camera(general_info, timeblock_info)
+		proxy_rotation_pivot = _transform_to_preview_space(selected_room_camera.get("pos", Vector3.ZERO))
 		_instantiate_sif_entities(general_info, timeblock_info)
 		_apply_initial_scene_camera(general_info, timeblock_info)
 		var parsed_room_cameras = general_info.get("room_cameras", []) + timeblock_info.get("room_cameras", [])
 		print("SIF room camera diagnostics: general=%d timeblock=%d total=%d" % [general_info.get("room_cameras", []).size(), timeblock_info.get("room_cameras", []).size(), parsed_room_cameras.size()])
 		for camera_entry in parsed_room_cameras:
 			print("SIF room camera entry: %s -> pos=%s angle=%s default=%s" % [camera_entry.get("name", "<unnamed>"), camera_entry.get("pos", Vector3.ZERO), camera_entry.get("angle", ""), camera_entry.get("default", false)])
-		var selected_room_camera = _select_initial_room_camera(general_info, timeblock_info)
 		print("SIF initial room camera selected: %s -> preview-pos=%s fov=%s" % [selected_room_camera.get("name", "<unnamed>"), _transform_to_preview_space(selected_room_camera.get("pos", Vector3.ZERO)), selected_room_camera.get("fov", "")])
 		report.text += "\n" + "\n".join(lines)
 	else:
@@ -698,98 +843,158 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 	if resolved_texture_name == "" or attempted_texture_names.size() >= MAX_INITIAL_SCENE_TEXTURES:
 		return material
 	attempted_texture_names[resolved_texture_name] = true
-	var texture_data = asset_loader.read_asset(result_data, resolved_texture_name)
-	var texture_image = asset_loader.decode_gk3_texture(texture_data)
+	var texture_image = asset_loader.get_cached_texture_image(result_data, resolved_texture_name)
 	if texture_image != null:
 		var texture = ImageTexture.create_from_image(texture_image)
 		texture_cache[resolved_texture_name] = texture
 		material.albedo_texture = texture
 		if ENABLE_GENERATED_NORMAL_MAPS:
-			var normal_image = _generate_normal_map_from_albedo(texture_image)
+			var normal_image = asset_loader.get_cached_normal_map_image(resolved_texture_name, texture_image, GENERATED_NORMAL_STRENGTH)
 			if normal_image != null:
 				var normal_texture = ImageTexture.create_from_image(normal_image)
 				normal_texture_cache[resolved_texture_name] = normal_texture
 				material.normal_texture = normal_texture
 	return material
 
-func _generate_normal_map_from_albedo(source_image: Image) -> Image:
-	if source_image == null:
-		return null
-
-	var image = source_image.duplicate()
-	if image.get_format() != Image.FORMAT_RGBA8:
-		image.convert(Image.FORMAT_RGBA8)
-
-	var width = image.get_width()
-	var height = image.get_height()
-	if width < 2 or height < 2:
-		return null
-
-	var normal_image = Image.create(width, height, false, Image.FORMAT_RGBA8)
-	for y in range(height):
-		for x in range(width):
-			var center = image.get_pixel(x, y)
-			if center.a <= 0.001:
-				normal_image.set_pixel(x, y, Color(0.5, 0.5, 1.0, 0.0))
-				continue
-
-			var h_center = center.get_luminance()
-			var h_l = image.get_pixel(max(x - 1, 0), y).get_luminance()
-			var h_r = image.get_pixel(min(x + 1, width - 1), y).get_luminance()
-			var h_u = image.get_pixel(x, max(y - 1, 0)).get_luminance()
-			var h_d = image.get_pixel(x, min(y + 1, height - 1)).get_luminance()
-			var h_ul = image.get_pixel(max(x - 1, 0), max(y - 1, 0)).get_luminance()
-			var h_ur = image.get_pixel(min(x + 1, width - 1), max(y - 1, 0)).get_luminance()
-			var h_dl = image.get_pixel(max(x - 1, 0), min(y + 1, height - 1)).get_luminance()
-			var h_dr = image.get_pixel(min(x + 1, width - 1), min(y + 1, height - 1)).get_luminance()
-
-			var dx = ((h_r - h_l) + 0.5 * ((h_ur + h_dr) - (h_ul + h_dl))) * GENERATED_NORMAL_STRENGTH
-			var dy = ((h_d - h_u) + 0.5 * ((h_dl + h_dr) - (h_ul + h_ur))) * GENERATED_NORMAL_STRENGTH
-			var detail = abs(h_center - 0.5) * 0.35
-			var normal = Vector3(-dx, -dy, 1.0 - detail).normalized()
-			normal_image.set_pixel(x, y, Color(normal.x * 0.5 + 0.5, normal.y * 0.5 + 0.5, normal.z * 0.5 + 0.5, center.a))
-
-	return normal_image
-
 func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Dictionary) -> void:
-	var scene_instance = get_node_or_null("BSPPreview")
-	if not scene_instance:
-		return
-	var old_entities = scene_instance.get_node_or_null("SIFEntities")
+	var old_entities = get_node_or_null("SIFProxyRoot")
 	if old_entities:
 		old_entities.queue_free()
+	player_body = null
 	var entity_root = Node3D.new()
-	entity_root.name = "SIFEntities"
-	scene_instance.add_child(entity_root)
+	entity_root.name = "SIFProxyRoot"
+	add_child(entity_root)
+	var gabriel_proxy: Node3D = null
+	var dresser_proxy: Node3D = null
+	var bed_proxy: Node3D = null
 
 	var positions = general_info.get("positions", {}).duplicate()
 	positions.merge(timeblock_info.get("positions", {}), true)
+	var positions_lookup = _build_position_lookup(positions)
 
 	var actor_index = 0
-	for actor in general_info.get("actors", []) + timeblock_info.get("actors", []):
+	var ego_spawned = false
+	# Timeblock actors are the current-state override; process them first so
+	# a stale/default ego entry from the general SIF can't clobber Gabriel's
+	# real position (or spawn a second, unpositioned player body).
+	for actor in timeblock_info.get("actors", []) + general_info.get("actors", []):
 		if actor.get("hidden", false):
 			continue
+		var is_ego = actor.get("ego", false)
+		if is_ego and ego_spawned:
+			actor_index += 1
+			continue
 		var fallback_position = Vector3(actor_index * 80.0, 30.0, 0.0)
-		var entity_position = _resolve_sif_position(positions, actor, fallback_position)
+		var entity_position = _resolve_sif_position(positions, positions_lookup, actor, fallback_position)
 		var label = actor.get("noun", actor.get("model", actor.get("label", "Actor")))
 		var style = _build_proxy_style(actor, true)
-		var proxy_name = "Player" if actor.get("ego", false) else "Actor_%d" % actor_index
-		_create_entity_proxy(entity_root, proxy_name, label, entity_position, style)
+		var proxy_name = "Player" if is_ego else "Actor_%d" % actor_index
+		var actor_proxy: Node3D
+		if is_ego:
+			actor_proxy = _create_player_character(entity_root, label, entity_position, style, str(actor.get("model", "")))
+			player_body = actor_proxy
+			ego_spawned = true
+		else:
+			actor_proxy = _create_entity_proxy(entity_root, proxy_name, label, entity_position, style)
+		print("[MovementDebug] SIF actor '%s' (ego=%s) placed at preview=%s" % [label, is_ego, _format_vec3(entity_position)])
+		if gabriel_proxy == null and str(label).to_upper().find("GABRIEL") >= 0:
+			gabriel_proxy = actor_proxy
 		actor_index += 1
 
 	var model_index = 0
+	var skipped_model_proxy_count = 0
 	for model in general_info.get("models", []) + timeblock_info.get("models", []):
 		var model_type = str(model.get("type", "scene")).to_lower()
 		if not _should_show_model_proxy(model, model_type):
 			continue
-		var fallback_position = Vector3(model_index * 80.0, 15.0, 80.0)
-		var entity_position = _resolve_sif_position(positions, model, fallback_position)
+		var model_pos = _try_resolve_model_proxy_position(positions, positions_lookup, model)
+		if model_pos == null:
+			skipped_model_proxy_count += 1
+			continue
+		var entity_position: Vector3 = model_pos
 		var label = model.get("noun", model.get("model", model.get("label", "Prop")))
 		if label == "":
 			label = model.get("name", "Prop")
 		var style = _build_proxy_style(model, false)
-		_create_entity_proxy(entity_root, "Prop_%d" % model_index, label, entity_position, style)
+		var model_proxy = _create_entity_proxy(entity_root, "Prop_%d" % model_index, label, entity_position, style)
+		print("[MovementDebug] SIF model '%s' placed at preview=%s" % [label, _format_vec3(entity_position)])
+		if dresser_proxy == null and str(label).to_upper().find("DRESSER") >= 0:
+			dresser_proxy = model_proxy
+		if bed_proxy == null and str(label).to_upper().find("BED") >= 0:
+			bed_proxy = model_proxy
 		model_index += 1
+	if skipped_model_proxy_count > 0:
+		print("Skipped model proxies without resolvable positions: %d" % skipped_model_proxy_count)
+	#if bed_proxy != null:
+	#	if dresser_proxy != null:
+	#		dresser_proxy.position = bed_proxy.position + DRESSER_CORNER_OFFSET_FROM_BED
+	#		print("Placed DRESSER to corner anchor: %s" % dresser_proxy.position)
+	#	if gabriel_proxy != null:
+	#		gabriel_proxy.position = bed_proxy.position + GABRIEL_BED_LEFT_OFFSET
+	#		print("Placed GABRIEL to bed-left anchor: %s" % gabriel_proxy.position)
+
+func _build_position_lookup(positions: Dictionary) -> Dictionary:
+	var lookup = {}
+	for key in positions.keys():
+		var normalized_key = _normalize_position_label(key)
+		if normalized_key == "":
+			continue
+		var value = positions.get(key, null)
+		if value is Dictionary:
+			lookup[normalized_key] = value
+	return lookup
+
+func _normalize_position_label(raw_label: Variant) -> String:
+	var normalized = str(raw_label).replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	normalized = normalized.trim_suffix(",").trim_suffix(":")
+	return normalized.to_upper()
+
+func _lookup_position_entry(positions_lookup: Dictionary, raw_label: Variant) -> Dictionary:
+	var normalized_key = _normalize_position_label(raw_label)
+	if normalized_key == "":
+		return {}
+	if positions_lookup.has(normalized_key):
+		var entry = positions_lookup[normalized_key]
+		if entry is Dictionary:
+			return entry
+	return {}
+
+func _parse_inline_position_vector(raw_value: Variant) -> Variant:
+	var position_text = str(raw_value).replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if position_text == "":
+		return null
+	if position_text.find(",") < 0:
+		return null
+	var cleaned = position_text.replace("{", "").replace("}", "").replace("(", "").replace(")", "")
+	var parts = cleaned.split(",")
+	if parts.size() < 3:
+		return null
+	return Vector3(float(parts[0].strip_edges()), float(parts[1].strip_edges()), float(parts[2].strip_edges()))
+
+func _try_resolve_model_proxy_position(positions: Dictionary, positions_lookup: Dictionary, model: Dictionary) -> Variant:
+	var explicit_position_keys = ["pos", "position", "position_name", "positionname", "startpos", "start_pos", "at"]
+	for key_name in explicit_position_keys:
+		if not model.has(key_name):
+			continue
+		var raw_position = model.get(key_name, "")
+		if str(raw_position).strip_edges() == "":
+			continue
+		var position_entry = _lookup_position_entry(positions_lookup, raw_position)
+		if not position_entry.is_empty():
+			return _transform_entity_to_preview_space(position_entry.get("pos", Vector3.ZERO))
+		var inline_vector = _parse_inline_position_vector(raw_position)
+		if inline_vector is Vector3:
+			return _transform_entity_to_preview_space(inline_vector)
+		return null
+
+	for hint_key in ["noun", "model", "name", "label"]:
+		if not model.has(hint_key):
+			continue
+		var hint = str(model.get(hint_key, "")).strip_edges().to_upper()
+		if hint != "" and positions_lookup.has(hint):
+			return _transform_entity_to_preview_space(positions_lookup[hint].get("pos", Vector3.ZERO))
+
+	return null
 
 func _apply_initial_scene_camera(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	var camera = get_node_or_null("Camera3D") as Camera3D
@@ -879,6 +1084,7 @@ func _update_camera_debug(message: String) -> void:
 func _apply_room_camera_view(camera: Camera3D, room_camera: Dictionary) -> void:
 	var camera_position = _transform_to_preview_space(room_camera.get("pos", Vector3.ZERO))
 	camera.position = camera_position
+	print("[MovementDebug] Initial SIF room camera '%s': raw_pos=%s -> camera_pos=%s" % [room_camera.get("name", ""), _format_vec3(room_camera.get("pos", Vector3.ZERO)), _format_vec3(camera_position)])
 	var camera_fov = str(room_camera.get("fov", "")).strip_edges()
 	if camera_fov != "":
 		camera.fov = float(camera_fov)
@@ -911,20 +1117,85 @@ func _get_bsp_preview_scale() -> float:
 func _get_bsp_preview_origin() -> Vector3:
 	return scene_preview_center
 
-func _resolve_sif_position(positions: Dictionary, record: Dictionary, fallback_position: Vector3) -> Vector3:
-	var position_name = record.get("pos", "")
-	if position_name == "" and record.has("position"):
-		position_name = record["position"]
-	if position_name == "" and record.has("position_name"):
-		position_name = record["position_name"]
-	if position_name != "" and positions.has(position_name):
-		return _transform_to_preview_space(positions[position_name].get("pos", fallback_position))
-	return _transform_to_preview_space(fallback_position)
+func _resolve_sif_position(positions: Dictionary, positions_lookup: Dictionary, record: Dictionary, fallback_position: Vector3) -> Vector3:
+	var position_name = ""
+	for key_name in ["pos", "position", "position_name", "positionname", "startpos", "start_pos", "at"]:
+		if record.has(key_name):
+			position_name = str(record.get(key_name, ""))
+			if position_name != "":
+				break
+
+	position_name = position_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"").trim_suffix(",").trim_suffix(":")
+	if position_name != "":
+		var position_entry = _lookup_position_entry(positions_lookup, position_name)
+		if not position_entry.is_empty():
+			return _transform_entity_to_preview_space(position_entry.get("pos", fallback_position))
+
+		# Some SIF variants inline world coordinates instead of a position label.
+		var inline_vec = _parse_inline_position_vector(position_name)
+		if inline_vec is Vector3:
+			return _transform_entity_to_preview_space(inline_vec)
+
+		var normalized_name = _normalize_position_label(position_name)
+		if not unresolved_position_labels.has(normalized_name):
+			unresolved_position_labels[normalized_name] = true
+			print("Unresolved SIF position label: %s record=%s" % [position_name, record])
+	return _transform_entity_to_preview_space(fallback_position)
 
 func _transform_to_preview_space(world_position: Vector3) -> Vector3:
 	var preview_scale = _get_bsp_preview_scale()
 	var relative_position = world_position - scene_preview_bounds_center
+	if FLIP_SCENE_GEOMETRY_X:
+		relative_position.x = -relative_position.x
 	return relative_position * preview_scale
+
+func _transform_entity_to_preview_space(world_position: Vector3) -> Vector3:
+	var snapped_position = _snap_world_position_to_floor(world_position)
+	var preview_position = _transform_to_preview_space(snapped_position)
+	if is_zero_approx(SIF_PROXY_YAW_DEGREES):
+		return preview_position
+	var local = preview_position - proxy_rotation_pivot
+	return proxy_rotation_pivot + local.rotated(Vector3.UP, deg_to_rad(SIF_PROXY_YAW_DEGREES))
+
+func _snap_world_position_to_floor(world_position: Vector3) -> Vector3:
+	if scene_floor_faces.is_empty():
+		return world_position
+	var floor_y = _raycast_floor_height(world_position.x, world_position.z)
+	if floor_y != null:
+		return Vector3(world_position.x, floor_y, world_position.z)
+	# No floor under this X/Z at all means the resolved SIF position isn't
+	# actually inside this room (stale/mismatched data); fall back to the
+	# room's own center instead of leaving an entity stranded outside it.
+	var center_floor_y = _raycast_floor_height(scene_preview_bounds_center.x, scene_preview_bounds_center.z)
+	if center_floor_y != null:
+		print("[MovementDebug] SIF position %s has no floor in this room; using room center instead" % _format_vec3(world_position))
+		return Vector3(scene_preview_bounds_center.x, center_floor_y, scene_preview_bounds_center.z)
+	return world_position
+
+func _raycast_floor_height(x: float, z: float) -> Variant:
+	# Walks the room's raw BSP triangles to find the actual floor height under
+	# (x, z); the parsed SIF Y coordinate is unreliable across scenes.
+	var best_y = null
+	var origin = Vector3(x, 100000.0, z)
+	var direction = Vector3.DOWN
+	var faces = scene_floor_faces
+	var i = 0
+	var count = faces.size()
+	while i + 2 < count:
+		var a = faces[i]
+		var b = faces[i + 1]
+		var c = faces[i + 2]
+		i += 3
+		if x < min(a.x, min(b.x, c.x)) or x > max(a.x, max(b.x, c.x)):
+			continue
+		if z < min(a.z, min(b.z, c.z)) or z > max(a.z, max(b.z, c.z)):
+			continue
+		var hit = Geometry3D.ray_intersects_triangle(origin, direction, a, b, c)
+		if hit == null:
+			continue
+		if best_y == null or hit.y > best_y:
+			best_y = hit.y
+	return best_y
 
 func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	if model.get("hidden", false):
@@ -932,10 +1203,10 @@ func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	return true
 
 func _build_proxy_style(record: Dictionary, actor: bool) -> Dictionary:
-	var style = {"shape": "prop", "color": Color(0.95, 0.65, 0.25), "size": Vector3(24.0, 24.0, 24.0)}
+	var style = {"shape": "prop", "color": Color(0.95, 0.65, 0.25), "size": Vector3(0.28, 0.28, 0.28)}
 	if actor:
 		style["shape"] = "actor"
-		style["size"] = Vector3(18.0, 36.0, 18.0)
+		style["size"] = Vector3(0.22, 0.48, 0.22)
 		style["color"] = Color(0.25, 0.85, 0.45)
 		if record.get("ego", false):
 			style["color"] = Color(0.95, 0.68, 0.25)
@@ -944,24 +1215,24 @@ func _build_proxy_style(record: Dictionary, actor: bool) -> Dictionary:
 	var model_type = str(record.get("type", "prop")).to_lower()
 	if model_type == "gasprop":
 		style["color"] = Color(0.70, 0.42, 0.95)
-		style["size"] = Vector3(20.0, 32.0, 20.0)
+		style["size"] = Vector3(0.24, 0.42, 0.24)
 	elif model_type == "scene":
 		style["color"] = Color(0.30, 0.75, 0.95)
-		style["size"] = Vector3(28.0, 20.0, 14.0)
+		style["size"] = Vector3(0.36, 0.22, 0.18)
 		style["shape"] = "interactable"
 	elif model_type == "hittest":
 		style["color"] = Color(0.95, 0.42, 0.32)
-		style["size"] = Vector3(24.0, 24.0, 12.0)
+		style["size"] = Vector3(0.30, 0.30, 0.16)
 		style["shape"] = "interactable"
 	elif model_type == "prop":
 		style["color"] = Color(0.95, 0.65, 0.25)
-		style["size"] = Vector3(24.0, 24.0, 24.0)
+		style["size"] = Vector3(0.28, 0.28, 0.28)
 	else:
 		style["color"] = Color(0.72, 0.72, 0.72)
-		style["size"] = Vector3(20.0, 20.0, 20.0)
+		style["size"] = Vector3(0.24, 0.24, 0.24)
 	return style
 
-func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, proxy_position: Vector3, style: Dictionary) -> void:
+func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, proxy_position: Vector3, style: Dictionary) -> Node3D:
 	var proxy_root = Node3D.new()
 	proxy_root.name = proxy_name
 	proxy_root.position = proxy_position
@@ -982,19 +1253,19 @@ func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, pro
 	var base = MeshInstance3D.new()
 	base.name = "Base"
 	var base_mesh = CylinderMesh.new()
-	base_mesh.top_radius = 12.0
-	base_mesh.bottom_radius = 16.0
-	base_mesh.height = 2.0
+	base_mesh.top_radius = 0.08
+	base_mesh.bottom_radius = 0.11
+	base_mesh.height = 0.03
 	base.mesh = base_mesh
 	base.material_override = material
-	base.position = Vector3(0.0, -18.0, 0.0)
+	base.position = Vector3(0.0, -0.24, 0.0)
 	proxy_root.add_child(base)
 
 	var name_label = Label3D.new()
 	name_label.text = label
-	name_label.position = Vector3(0, 36.0, 0)
+	name_label.position = Vector3(0, 0.38, 0)
 	name_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	name_label.font_size = 24
+	name_label.font_size = 36
 	name_label.modulate = material.albedo_color
 	proxy_root.add_child(name_label)
 
@@ -1002,6 +1273,12 @@ func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, pro
 		var interact_body = StaticBody3D.new()
 		interact_body.name = "Interactable"
 		interact_body.input_ray_pickable = true
+		# Placeholder proxy positions are approximate and can overlap the
+		# player at spawn; keep them off the player's collision layer so a
+		# deep overlap doesn't violently shove the character (and camera)
+		# away the instant physics starts resolving it.
+		interact_body.collision_layer = 4
+		interact_body.collision_mask = 0
 		proxy_root.add_child(interact_body)
 
 		var collider = CollisionShape3D.new()
@@ -1011,12 +1288,144 @@ func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, pro
 		interact_body.add_child(collider)
 
 		interact_body.input_event.connect(_on_interactable_input_event.bind(label))
+	else:
+		# Non-interactable actors/props had no collider at all, so the player
+		# could walk straight through NPCs and furniture; block them too, but
+		# on a layer the player doesn't collide with (see comment above).
+		var block_body = StaticBody3D.new()
+		block_body.name = "Collision"
+		block_body.input_ray_pickable = false
+		block_body.collision_layer = 4
+		block_body.collision_mask = 0
+		proxy_root.add_child(block_body)
+
+		var block_collider = CollisionShape3D.new()
+		var block_shape = BoxShape3D.new()
+		block_shape.size = style.get("size", Vector3(24.0, 24.0, 24.0))
+		block_collider.shape = block_shape
+		block_body.add_child(block_collider)
+
+	return proxy_root
+
+func _create_player_character(parent: Node3D, label: String, proxy_position: Vector3, style: Dictionary, model_name: String = "") -> CharacterBody3D:
+	var body = CharacterBody3D.new()
+	body.name = "Player"
+	var player_script = ResourceLoader.load(PLAYER_CHARACTER_SCRIPT)
+	if player_script:
+		body.set_script(player_script)
+
+	var size: Vector3 = style.get("size", Vector3(0.22, 0.48, 0.22))
+	var capsule_shape = CapsuleShape3D.new()
+	capsule_shape.radius = max(size.x * 0.5, 0.08)
+	capsule_shape.height = max(size.y, 0.2)
+	var ground_offset = capsule_shape.height * 0.5
+
+	var real_mesh_info = _try_build_actor_mesh(model_name)
+
+	# SIF positions are floor-contact points, not the capsule center; the
+	# player has no gravity, so place it directly on the floor at spawn.
+	if real_mesh_info != null:
+		capsule_shape.radius = real_mesh_info["radius"]
+		capsule_shape.height = real_mesh_info["height"]
+		ground_offset = real_mesh_info["ground_offset"]
+	body.position = proxy_position + Vector3(0.0, ground_offset, 0.0)
+	if player_script:
+		body.ground_offset = ground_offset
+	print("[MovementDebug] Player spawn: raw_pos=%s -> body_pos=%s ground_offset=%.2f real_model=%s" % [_format_vec3(proxy_position), _format_vec3(body.position), ground_offset, real_mesh_info != null])
+	parent.add_child(body)
+
+	var collider = CollisionShape3D.new()
+	collider.shape = capsule_shape
+	body.add_child(collider)
+
+	if real_mesh_info != null:
+		var mesh_instance = MeshInstance3D.new()
+		mesh_instance.name = "Body"
+		mesh_instance.mesh = real_mesh_info["mesh"]
+		mesh_instance.scale = Vector3.ONE * real_mesh_info["preview_scale"]
+		mesh_instance.position = Vector3(0.0, -ground_offset, 0.0)
+		mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		for surface_index in range(real_mesh_info["materials"].size()):
+			mesh_instance.set_surface_override_material(surface_index, real_mesh_info["materials"][surface_index])
+		body.add_child(mesh_instance)
+	else:
+		var material = StandardMaterial3D.new()
+		material.albedo_color = style.get("color", Color(0.95, 0.68, 0.25))
+		material.emission_enabled = true
+		material.emission = material.albedo_color * 0.25
+		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+
+		var mesh_instance = MeshInstance3D.new()
+		mesh_instance.name = "Body"
+		var capsule_mesh = CapsuleMesh.new()
+		capsule_mesh.radius = capsule_shape.radius
+		capsule_mesh.height = capsule_shape.height
+		mesh_instance.mesh = capsule_mesh
+		mesh_instance.material_override = material
+		body.add_child(mesh_instance)
+
+	var name_label = Label3D.new()
+	name_label.text = label
+	name_label.position = Vector3(0, capsule_shape.height * 0.5 + 0.16, 0)
+	name_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	name_label.font_size = 36
+	name_label.modulate = Color(0.95, 0.68, 0.25) if real_mesh_info != null else style.get("color", Color(0.95, 0.68, 0.25))
+	body.add_child(name_label)
+
+	return body
+
+# Attempts to load the actor's real .MOD geometry (e.g. GAB.MOD for Gabriel)
+# and build materials for it; returns null to fall back to the capsule proxy.
+func _try_build_actor_mesh(model_name: String) -> Variant:
+	var resolved_name = _resolve_model_asset_name(current_result_data, model_name)
+	if resolved_name == "":
+		return null
+	var mesh_bundle = asset_loader.get_or_build_actor_mesh(current_result_data, resolved_name)
+	if not mesh_bundle.get("ok", false):
+		return null
+
+	var mesh: ArrayMesh = mesh_bundle["mesh"]
+	var preview_scale = _get_bsp_preview_scale()
+	var model_aabb = mesh.get_aabb()
+	var scaled_size = model_aabb.size * preview_scale
+	if scaled_size.y <= 0.001:
+		return null
+	var ground_offset = -model_aabb.position.y * preview_scale
+
+	var attempted_texture_names = {}
+	var texture_cache = {}
+	var normal_texture_cache = {}
+	var materials = []
+	for texture_name in mesh_bundle["surface_texture_names"]:
+		materials.append(_create_surface_material(current_result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache))
+
+	return {
+		"mesh": mesh,
+		"materials": materials,
+		"preview_scale": preview_scale,
+		"radius": max(max(scaled_size.x, scaled_size.z) * 0.5, 0.08),
+		"height": max(scaled_size.y, 0.2),
+		"ground_offset": max(ground_offset, 0.05),
+	}
+
+func _resolve_model_asset_name(result_data: Dictionary, model_name: String) -> String:
+	var candidate = model_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	if candidate == "":
+		return ""
+	if not asset_loader.find_asset(result_data, candidate).is_empty():
+		return candidate
+	if not candidate.contains("."):
+		for extension in [".MOD", ".mod"]:
+			var with_extension = candidate + extension
+			if not asset_loader.find_asset(result_data, with_extension).is_empty():
+				return with_extension
+	return ""
 
 func _build_proxy_mesh(shape: String, size: Vector3) -> Mesh:
 	if shape == "actor":
 		var capsule = CapsuleMesh.new()
-		capsule.radius = max(size.x * 0.5, 8.0)
-		capsule.height = max(size.y, 16.0)
+		capsule.radius = max(size.x * 0.5, 0.08)
+		capsule.height = max(size.y, 0.2)
 		return capsule
 	if shape == "interactable":
 		var prism = BoxMesh.new()
@@ -1030,15 +1439,17 @@ func _on_interactable_input_event(_camera: Camera3D, event: InputEvent, _positio
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		print("Interactable clicked: %s" % noun_label)
 		_update_camera_debug("Interact: %s" % noun_label)
+		if game_hud != null:
+			game_hud.show_interaction_prompt("Look at: %s" % noun_label)
 
-func _create_scene_lights(result_data: Dictionary, geometry: Dictionary, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
+func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
 	var range_multiplier = 1.05 if current_scene_is_interior else 0.65
 	var energy_scale = 3.0 if current_scene_is_interior else 2.0
 	var energy_bias = 1.0 if current_scene_is_interior else 0.6
 	var min_energy = 0.65 if current_scene_is_interior else 0.3
 	var max_energy = 4.5 if current_scene_is_interior else 3.0
-	for light_data in geometry.get("lights", []).slice(0, MAX_SCENE_LIGHTS):
+	for light_data in lights.slice(0, MAX_SCENE_LIGHTS):
 		var light = OmniLight3D.new()
 		var surface_index = int(light_data.get("surface", 0))
 		light.name = "BSPAmbientLight_%d" % surface_index

@@ -16,6 +16,12 @@ const _MENU_BUTTON_IDS = {
 	ACTION_INTRO: "TITLE_INTRO",
 	ACTION_QUIT: "TITLE_QUIT",
 }
+const _MENU_BUTTON_NODE_NAMES = {
+	ACTION_PLAY: "PlayButton",
+	ACTION_RESTORE: "RestoreButton",
+	ACTION_INTRO: "IntroButton",
+	ACTION_QUIT: "QuitButton",
+}
 
 var selected_action := ""
 var _status_label: Label
@@ -74,67 +80,107 @@ func _create_ui() -> void:
 	offset_right = 0.0
 	offset_bottom = 0.0
 
-	var backdrop := ColorRect.new()
-	backdrop.color = Color(0.03, 0.03, 0.03, 1.0)
-	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
-	add_child(backdrop)
+	var backdrop := get_node_or_null("Backdrop") as ColorRect
+	if backdrop == null:
+		backdrop = ColorRect.new()
+		backdrop.name = "Backdrop"
+		backdrop.color = Color(0.03, 0.03, 0.03, 1.0)
+		backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+		add_child(backdrop)
 
-	_background_art = TextureRect.new()
-	_background_art.set_anchors_preset(Control.PRESET_FULL_RECT)
-	_background_art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	_background_art.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_background_art.visible = false
-	add_child(_background_art)
+	_background_art = get_node_or_null("BackgroundArt") as TextureRect
+	if _background_art == null:
+		_background_art = TextureRect.new()
+		_background_art.name = "BackgroundArt"
+		_background_art.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_background_art.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		_background_art.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_background_art.visible = false
+		add_child(_background_art)
 
-	_gfx_overlay = Control.new()
-	_gfx_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
-	_gfx_overlay.mouse_filter = Control.MOUSE_FILTER_PASS
-	_gfx_overlay.visible = false
-	add_child(_gfx_overlay)
+	_gfx_overlay = get_node_or_null("GfxOverlay") as Control
+	if _gfx_overlay == null:
+		_gfx_overlay = Control.new()
+		_gfx_overlay.name = "GfxOverlay"
+		_gfx_overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_gfx_overlay.mouse_filter = Control.MOUSE_FILTER_PASS
+		_gfx_overlay.visible = false
+		add_child(_gfx_overlay)
 
-	_center_container = CenterContainer.new()
-	_center_container.set_anchors_preset(Control.PRESET_FULL_RECT)
-	_center_container.mouse_filter = Control.MOUSE_FILTER_PASS
-	add_child(_center_container)
+	_center_container = get_node_or_null("CenterContainer") as CenterContainer
+	if _center_container == null:
+		_center_container = CenterContainer.new()
+		_center_container.name = "CenterContainer"
+		_center_container.set_anchors_preset(Control.PRESET_FULL_RECT)
+		_center_container.mouse_filter = Control.MOUSE_FILTER_PASS
+		add_child(_center_container)
 
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(420, 360)
-	_fallback_panel = panel
-	_center_container.add_child(panel)
+	_fallback_panel = _center_container.get_node_or_null("Panel") as PanelContainer
+	if _fallback_panel == null:
+		_fallback_panel = PanelContainer.new()
+		_fallback_panel.name = "Panel"
+		_fallback_panel.custom_minimum_size = Vector2(420, 360)
+		_center_container.add_child(_fallback_panel)
 
-	var content := VBoxContainer.new()
-	content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	content.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	content.alignment = BoxContainer.ALIGNMENT_CENTER
-	content.add_theme_constant_override("separation", 12)
-	panel.add_child(content)
+	var content := _fallback_panel.get_node_or_null("Content") as VBoxContainer
+	if content == null:
+		content = VBoxContainer.new()
+		content.name = "Content"
+		content.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		content.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		content.alignment = BoxContainer.ALIGNMENT_CENTER
+		content.add_theme_constant_override("separation", 12)
+		_fallback_panel.add_child(content)
 
-	var title := Label.new()
-	title.text = "Gabriel Knight 3"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 34)
-	content.add_child(title)
+	var title := content.get_node_or_null("Title") as Label
+	if title == null:
+		title = Label.new()
+		title.name = "Title"
+		title.text = "Gabriel Knight 3"
+		title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		title.add_theme_font_size_override("font_size", 34)
+		content.add_child(title)
 
-	var subtitle := Label.new()
-	subtitle.text = "Blood of the Sacred, Blood of the Damned"
-	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	subtitle.add_theme_font_size_override("font_size", 16)
-	content.add_child(subtitle)
+	var subtitle := content.get_node_or_null("Subtitle") as Label
+	if subtitle == null:
+		subtitle = Label.new()
+		subtitle.name = "Subtitle"
+		subtitle.text = "Blood of the Sacred, Blood of the Damned"
+		subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		subtitle.add_theme_font_size_override("font_size", 16)
+		content.add_child(subtitle)
 
-	content.add_child(HSeparator.new())
+	if content.get_node_or_null("HSeparator") == null:
+		content.add_child(HSeparator.new())
 
-	_default_button = _create_action_button(content, "New Game (P)", ACTION_PLAY)
-	_create_action_button(content, "Restore (R)", ACTION_RESTORE)
-	_create_action_button(content, "Intro (I)", ACTION_INTRO)
-	_create_action_button(content, "Quit (Q)", ACTION_QUIT)
+	_default_button = _get_or_create_action_button(content, ACTION_PLAY, "New Game (P)")
+	_get_or_create_action_button(content, ACTION_RESTORE, "Restore (R)")
+	_get_or_create_action_button(content, ACTION_INTRO, "Intro (I)")
+	_get_or_create_action_button(content, ACTION_QUIT, "Quit (Q)")
 
-	_status_label = Label.new()
-	_status_label.text = "Select an option"
-	_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_status_label.custom_minimum_size = Vector2(360, 40)
-	_status_label.modulate = Color(0.9, 0.9, 0.9, 1.0)
-	content.add_child(_status_label)
+	_status_label = content.get_node_or_null("StatusLabel") as Label
+	if _status_label == null:
+		_status_label = Label.new()
+		_status_label.name = "StatusLabel"
+		_status_label.text = "Select an option"
+		_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		_status_label.custom_minimum_size = Vector2(360, 40)
+		_status_label.modulate = Color(0.9, 0.9, 0.9, 1.0)
+		content.add_child(_status_label)
+
+func _get_or_create_action_button(parent: VBoxContainer, action: String, text: String) -> BaseButton:
+	var node_name = str(_MENU_BUTTON_NODE_NAMES.get(action, ""))
+	var button := parent.get_node_or_null(node_name) as BaseButton
+	if button == null:
+		button = _create_action_button(parent, text, action)
+	else:
+		button.focus_mode = Control.FOCUS_ALL
+		button.pressed.connect(func() -> void:
+			_on_action_pressed(action)
+		)
+		_buttons.append(button)
+	return button
 
 func _create_action_button(parent: VBoxContainer, text: String, action: String) -> BaseButton:
 	var button := Button.new()

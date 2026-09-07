@@ -2,8 +2,8 @@ extends Node
 
 # Entry point for interpreter app
 const INTERPRETER_SCENE = "res://scenes/interpreter.tscn"
-const LAUNCH_SEQUENCE_SCRIPT = "res://scripts/launch_sequence.gd"
-const MAIN_MENU_SCRIPT = "res://scripts/main_menu.gd"
+const LAUNCH_SEQUENCE_SCENE = "res://scenes/launch_sequence.tscn"
+const MAIN_MENU_SCENE = "res://scenes/main_menu.tscn"
 const STARTUP_CONFIG_FILE = "res://config/game_startup.cfg"
 const RESTORE_STATE_FILE = "user://restore_state.cfg"
 const DEFAULT_START_LOCATION = "R25"
@@ -33,28 +33,28 @@ func _sync_render_resolution_to_window_size() -> void:
 		root_window.content_scale_size = size
 
 func _run_launch_sequence() -> void:
-	var launch_script = ResourceLoader.load(LAUNCH_SEQUENCE_SCRIPT)
-	if not launch_script:
-		push_warning("Could not load launch sequence script: %s" % LAUNCH_SEQUENCE_SCRIPT)
+	var launch_packed_scene = ResourceLoader.load(LAUNCH_SEQUENCE_SCENE)
+	if not launch_packed_scene:
+		push_warning("Could not load launch sequence scene: %s" % LAUNCH_SEQUENCE_SCENE)
 		return
-	var launch_sequence = launch_script.new()
+	var launch_sequence = launch_packed_scene.instantiate()
 	if not launch_sequence:
-		push_warning("Could not instantiate launch sequence: %s" % LAUNCH_SEQUENCE_SCRIPT)
+		push_warning("Could not instantiate launch sequence: %s" % LAUNCH_SEQUENCE_SCENE)
 		return
 	add_child(launch_sequence)
 	if launch_sequence.has_signal("launch_sequence_finished"):
 		await launch_sequence.launch_sequence_finished
 
 func _run_title_menu() -> void:
-	var menu_script = ResourceLoader.load(MAIN_MENU_SCRIPT)
-	if not menu_script:
-		push_error("Could not load main menu script: %s" % MAIN_MENU_SCRIPT)
+	var menu_packed_scene = ResourceLoader.load(MAIN_MENU_SCENE)
+	if not menu_packed_scene:
+		push_error("Could not load main menu scene: %s" % MAIN_MENU_SCENE)
 		_start_interpreter()
 		return
 
-	var menu = menu_script.new()
+	var menu = menu_packed_scene.instantiate()
 	if not menu:
-		push_error("Could not instantiate main menu script: %s" % MAIN_MENU_SCRIPT)
+		push_error("Could not instantiate main menu scene: %s" % MAIN_MENU_SCENE)
 		_start_interpreter()
 		return
 
@@ -90,13 +90,13 @@ func _run_title_menu() -> void:
 			return
 
 func _play_long_intro_video() -> void:
-	var launch_script = ResourceLoader.load(LAUNCH_SEQUENCE_SCRIPT)
-	if not launch_script:
-		push_warning("Could not load launch sequence script for intro playback")
+	var launch_packed_scene = ResourceLoader.load(LAUNCH_SEQUENCE_SCENE)
+	if not launch_packed_scene:
+		push_warning("Could not load launch sequence scene for intro playback")
 		return
-	var launch_sequence = launch_script.new()
+	var launch_sequence = launch_packed_scene.instantiate()
 	if not launch_sequence:
-		push_warning("Could not instantiate launch sequence script for intro playback")
+		push_warning("Could not instantiate launch sequence scene for intro playback")
 		return
 	launch_sequence.clip_id_filter = "intro"
 	launch_sequence.force_include_first_run = true

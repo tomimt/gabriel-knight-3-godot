@@ -1,0 +1,13 @@
+extends Resource
+class_name GK3SceneMeshCache
+
+# Cached, pre-built representation of a decoded GK3 .BSP scene, saved to
+# user://gk3_cache/meshes so repeat launches skip the GDScript BSP parser.
+@export var mesh: ArrayMesh
+@export var surface_texture_names: PackedStringArray = PackedStringArray()
+@export var light_positions: PackedVector3Array = PackedVector3Array()
+@export var light_radii: PackedFloat32Array = PackedFloat32Array()
+@export var light_surfaces: PackedInt32Array = PackedInt32Array()
+@export var polygon_count: int = 0
+@export var vertex_count: int = 0
+@export var triangle_count: int = 0
