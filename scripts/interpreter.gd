@@ -16,9 +16,7 @@ const DEFAULT_START_LOCATION = "R25"
 const DEFAULT_START_TIMEBLOCK = "110A"
 const CAMERA_WALK_SPEED = 2.0
 const CAMERA_SPRINT_SPEED = 6.0
-const CAMERA_MOUSE_SENSITIVITY = 0.0025
 const CAMERA_PITCH_LIMIT = 1.5
-const ENABLE_DEBUG_CAMERA_CONTROLS = true
 const FLIP_SCENE_GEOMETRY_X = true
 const SIF_PROXY_YAW_DEGREES = 0.0
 const PLAYER_CHARACTER_SCRIPT = "res://scripts/player_character.gd"
@@ -36,8 +34,6 @@ const DEBUG_MOVEMENT_LOG_INTERVAL = 15
 @export var start_timeblock := DEFAULT_START_TIMEBLOCK
 var camera_yaw = 0.0
 var camera_pitch = 0.0
-var camera_captured = false
-var ignore_next_mouse_motion = false
 var sif_camera_index = 0
 var sif_cameras = []
 var camera_debug_label = null
@@ -200,38 +196,114 @@ func _input(event: InputEvent) -> void:
 		var keycode = event.keycode
 		var physical_keycode = event.physical_keycode
 		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
-			camera_captured = false
-			Input.set_mouse_mode(Input.MOUSE_MODE_VISIBLE)
+			_close_ingame_menu()
 			return
-		if keycode in [KEY_W, KEY_A, KEY_S, KEY_D, KEY_SPACE, KEY_CTRL, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN]:
-			if ENABLE_DEBUG_CAMERA_CONTROLS:
-				_capture_camera_mouse()
-		elif keycode == KEY_ENTER:
-			if ENABLE_DEBUG_CAMERA_CONTROLS:
-				_capture_camera_mouse()
-		elif keycode == KEY_TAB or physical_keycode == KEY_TAB:
+		if keycode == KEY_TAB or physical_keycode == KEY_TAB:
 			_cycle_sif_camera()
 		return
 	if event is InputEventMouseButton and event.pressed:
-		if not ENABLE_DEBUG_CAMERA_CONTROLS:
+		if _ingame_menu_visible():
 			return
 		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
 		if ui_control != null and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
 			return
-		_capture_camera_mouse()
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			_handle_scene_left_click()
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			_toggle_ingame_menu()
 		return
-	if event is InputEventMouseMotion:
-		if not camera_captured:
-			return
-		if ignore_next_mouse_motion:
-			ignore_next_mouse_motion = false
-			return
-		camera_yaw -= event.relative.x * CAMERA_MOUSE_SENSITIVITY
-		camera_pitch = clamp(camera_pitch - event.relative.y * CAMERA_MOUSE_SENSITIVITY, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-		_apply_camera_rotation()
 
 func _unhandled_input(event: InputEvent) -> void:
 	_input(event)
+
+# Raycasts the click into the room (floor/walls only, layer 1) and walks
+# Gabriel there; this is GK3's actual control scheme, not WASD.
+func _handle_scene_left_click() -> void:
+	if player_body == null or not is_instance_valid(player_body):
+		return
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if not camera:
+		return
+	var space_state = get_world_3d().direct_space_state
+	if space_state == null:
+		return
+	var mouse_pos = get_viewport().get_mouse_position()
+	var ray_origin = camera.project_ray_origin(mouse_pos)
+	var ray_end = ray_origin + camera.project_ray_normal(mouse_pos) * 200.0
+	var query = PhysicsRayQueryParameters3D.create(ray_origin, ray_end)
+	query.collision_mask = 1
+	query.exclude = [player_body.get_rid()]
+	var result = space_state.intersect_ray(query)
+	if result.is_empty():
+		return
+	var target: Vector3 = result.get("position", Vector3.ZERO)
+	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(target))
+	player_body.walk_to(target)
+
+func _ingame_menu_visible() -> bool:
+	var menu = get_node_or_null("IngameMenu") as Control
+	return menu != null and menu.visible
+
+func _toggle_ingame_menu() -> void:
+	if _ingame_menu_visible():
+		_close_ingame_menu()
+	else:
+		_open_ingame_menu()
+
+func _open_ingame_menu() -> void:
+	_get_or_create_ingame_menu().visible = true
+
+func _close_ingame_menu() -> void:
+	var menu = get_node_or_null("IngameMenu") as Control
+	if menu != null:
+		menu.visible = false
+
+func _get_or_create_ingame_menu() -> Control:
+	var menu = get_node_or_null("IngameMenu") as Control
+	if menu != null:
+		return menu
+
+	menu = Control.new()
+	menu.name = "IngameMenu"
+	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
+	menu.mouse_filter = Control.MOUSE_FILTER_STOP
+	menu.visible = false
+	add_child(menu)
+
+	var backdrop = ColorRect.new()
+	backdrop.color = Color(0, 0, 0, 0.55)
+	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+	menu.add_child(backdrop)
+
+	var center = CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	menu.add_child(center)
+
+	var panel = PanelContainer.new()
+	panel.custom_minimum_size = Vector2(280, 200)
+	center.add_child(panel)
+
+	var content = VBoxContainer.new()
+	content.add_theme_constant_override("separation", 10)
+	panel.add_child(content)
+
+	var title = Label.new()
+	title.text = "Menu"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	title.add_theme_font_size_override("font_size", 24)
+	content.add_child(title)
+
+	var resume_button = Button.new()
+	resume_button.text = "Resume"
+	resume_button.pressed.connect(_close_ingame_menu)
+	content.add_child(resume_button)
+
+	var quit_button = Button.new()
+	quit_button.text = "Quit to Desktop"
+	quit_button.pressed.connect(func() -> void: get_tree().quit())
+	content.add_child(quit_button)
+
+	return menu
 
 func _process(delta: float) -> void:
 	if player_body != null and is_instance_valid(player_body):
@@ -242,9 +314,49 @@ func _process(delta: float) -> void:
 		return
 
 	var camera = get_node_or_null("Camera3D") as Camera3D
-	if not camera or not camera_captured:
+	if not camera:
 		return
 
+	if player_body != null and is_instance_valid(player_body):
+		var is_moving = player_body.is_walking()
+		var before_player_position = player_body.global_position
+		var before_camera_position = camera.global_position
+		if is_moving and not _debug_movement_active:
+			_debug_movement_active = true
+			print("[MovementDebug] Walk started. player=%s camera=%s yaw=%.2f pitch=%.2f" % [_format_vec3(before_player_position), _format_vec3(before_camera_position), camera_yaw, camera_pitch])
+			_debug_snapshot_sif_positions("before movement")
+		elif not is_moving and _debug_movement_active:
+			_debug_movement_active = false
+			print("[MovementDebug] Walk finished. player=%s camera=%s" % [_format_vec3(before_player_position), _format_vec3(before_camera_position)])
+			_debug_snapshot_sif_positions("after movement")
+
+		var manual_look = false
+		if Input.is_physical_key_pressed(KEY_LEFT):
+			camera_yaw += CAMERA_KEY_LOOK_SPEED * delta
+			manual_look = true
+		if Input.is_physical_key_pressed(KEY_RIGHT):
+			camera_yaw -= CAMERA_KEY_LOOK_SPEED * delta
+			manual_look = true
+		if Input.is_physical_key_pressed(KEY_UP):
+			camera_pitch = clamp(camera_pitch + CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+			manual_look = true
+		if Input.is_physical_key_pressed(KEY_DOWN):
+			camera_pitch = clamp(camera_pitch - CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+			manual_look = true
+		if not manual_look and is_moving:
+			# Auto-orient the follow camera to trail behind Gabriel while he walks.
+			camera_yaw = lerp_angle(camera_yaw, player_body.rotation.y, clamp(CAMERA_FOLLOW_SMOOTHING * delta, 0.0, 1.0))
+		player_body.move_speed = PLAYER_RUN_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else PLAYER_WALK_SPEED
+		_update_follow_camera(camera, delta)
+
+		if is_moving:
+			_debug_movement_frame_counter += 1
+			if _debug_movement_frame_counter % DEBUG_MOVEMENT_LOG_INTERVAL == 0:
+				print("[MovementDebug] player %s -> %s | camera %s -> %s" % [_format_vec3(before_player_position), _format_vec3(player_body.global_position), _format_vec3(before_camera_position), _format_vec3(camera.global_position)])
+			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
+		return
+
+	# Fallback free-fly camera for scenes with no recognized ego actor.
 	var control_basis = Basis(Vector3.UP, camera_yaw)
 	var forward = -control_basis.z
 	var right = control_basis.x
@@ -257,40 +369,6 @@ func _process(delta: float) -> void:
 		movement -= right
 	if Input.is_physical_key_pressed(KEY_D):
 		movement += right
-
-	if player_body != null and is_instance_valid(player_body):
-		var running = Input.is_physical_key_pressed(KEY_SHIFT)
-		var is_moving = movement != Vector3.ZERO
-		var before_player_position = player_body.global_position
-		var before_camera_position = camera.global_position
-		if is_moving and not _debug_movement_active:
-			_debug_movement_active = true
-			print("[MovementDebug] Move key pressed. player=%s camera=%s yaw=%.2f pitch=%.2f" % [_format_vec3(before_player_position), _format_vec3(before_camera_position), camera_yaw, camera_pitch])
-			_debug_snapshot_sif_positions("before movement")
-		elif not is_moving and _debug_movement_active:
-			_debug_movement_active = false
-			print("[MovementDebug] Move key released. player=%s camera=%s" % [_format_vec3(before_player_position), _format_vec3(before_camera_position)])
-			_debug_snapshot_sif_positions("after movement")
-
-		player_body.movement_input = movement.normalized() if is_moving else Vector3.ZERO
-		player_body.move_speed = PLAYER_RUN_SPEED if running else PLAYER_WALK_SPEED
-		if Input.is_physical_key_pressed(KEY_LEFT):
-			camera_yaw += CAMERA_KEY_LOOK_SPEED * delta
-		if Input.is_physical_key_pressed(KEY_RIGHT):
-			camera_yaw -= CAMERA_KEY_LOOK_SPEED * delta
-		if Input.is_physical_key_pressed(KEY_UP):
-			camera_pitch = clamp(camera_pitch + CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-		if Input.is_physical_key_pressed(KEY_DOWN):
-			camera_pitch = clamp(camera_pitch - CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-		_update_follow_camera(camera, delta)
-
-		if is_moving:
-			_debug_movement_frame_counter += 1
-			if _debug_movement_frame_counter % DEBUG_MOVEMENT_LOG_INTERVAL == 0:
-				print("[MovementDebug] player %s -> %s | camera %s -> %s" % [_format_vec3(before_player_position), _format_vec3(player_body.global_position), _format_vec3(before_camera_position), _format_vec3(camera.global_position)])
-			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
-		return
-
 	if Input.is_physical_key_pressed(KEY_SPACE):
 		movement += Vector3.UP
 	if Input.is_physical_key_pressed(KEY_CTRL):
@@ -367,22 +445,6 @@ func _preview_to_world_xz(preview_position: Vector3) -> Vector2:
 func _world_floor_height_to_preview(world_floor_y: float) -> float:
 	var preview_scale = _get_bsp_preview_scale()
 	return (world_floor_y - scene_preview_bounds_center.y) * preview_scale
-
-func _capture_camera_mouse() -> void:
-	if camera_captured:
-		return
-	var camera = get_node_or_null("Camera3D") as Camera3D
-	if camera:
-		camera_yaw = camera.rotation.y
-		camera_pitch = clamp(camera.rotation.x, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-		_apply_camera_rotation()
-		var player_position_text = _format_vec3(player_body.global_position) if player_body != null and is_instance_valid(player_body) else "<none>"
-		print("[MovementDebug] Camera captured. initial camera=%s yaw=%.2f pitch=%.2f player=%s" % [_format_vec3(camera.global_position), camera_yaw, camera_pitch, player_position_text])
-		_debug_snapshot_sif_positions("camera captured")
-	camera_captured = true
-	ignore_next_mouse_motion = true
-	Input.set_mouse_mode(Input.MOUSE_MODE_CAPTURED)
-	print("Camera controls captured: WASD + mouse")
 
 func _format_vec3(v: Vector3) -> String:
 	return "(%.2f, %.2f, %.2f)" % [v.x, v.y, v.z]
