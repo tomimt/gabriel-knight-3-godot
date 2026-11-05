@@ -1,9 +1,10 @@
 extends Control
 
-# Minimal in-game HUD: location/timeblock, interaction prompt, inventory strip.
+# Minimal in-game HUD: location/timeblock, interaction prompt, inventory strip, score.
 var _location_label: Label
 var _interaction_label: Label
 var _inventory_label: Label
+var _score_label: Label
 
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -49,6 +50,52 @@ func _create_ui() -> void:
 		_inventory_label.name = "InventoryLabel"
 		_inventory_label.text = "Inventory: (empty)"
 		row.add_child(_inventory_label)
+
+	_score_label = row.get_node_or_null("ScoreLabel") as Label
+	if _score_label == null:
+		_score_label = Label.new()
+		_score_label.name = "ScoreLabel"
+		_score_label.text = "Score: 0"
+		row.add_child(_score_label)
+
+	var gp: Node = _get_game_progress()
+	if gp != null:
+		if not gp.score_changed.is_connected(_on_score_changed):
+			gp.score_changed.connect(_on_score_changed)
+		_on_score_changed(gp.get_score())
+
+	var im: Node = _get_inventory_manager()
+	if im != null:
+		if not im.item_added.is_connected(_on_inventory_changed):
+			im.item_added.connect(_on_inventory_changed.unbind(2))
+		if not im.item_removed.is_connected(_on_inventory_changed):
+			im.item_removed.connect(_on_inventory_changed.unbind(2))
+		_refresh_inventory_strip()
+
+func _get_game_progress() -> Node:
+	var tree := get_tree()
+	if tree == null or tree.root == null:
+		return null
+	return tree.root.get_node_or_null("GameProgress")
+
+func _on_inventory_changed() -> void:
+	_refresh_inventory_strip()
+
+func _refresh_inventory_strip() -> void:
+	var im: Node = _get_inventory_manager()
+	if im == null:
+		return
+	set_inventory_items(im.get_items())
+
+func _get_inventory_manager() -> Node:
+	var tree := get_tree()
+	if tree == null or tree.root == null:
+		return null
+	return tree.root.get_node_or_null("InventoryManager")
+
+func _on_score_changed(new_score: int) -> void:
+	if _score_label != null:
+		_score_label.text = "Score: %d" % new_score
 
 func set_location_text(text: String) -> void:
 	if _location_label != null:

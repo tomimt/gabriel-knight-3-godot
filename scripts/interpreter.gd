@@ -23,10 +23,7 @@ const PLAYER_CHARACTER_SCRIPT = "res://scripts/player_character.gd"
 const GAME_HUD_SCENE = "res://scenes/game_hud.tscn"
 const PLAYER_WALK_SPEED = 1.8
 const PLAYER_RUN_SPEED = 3.6
-const CAMERA_FOLLOW_DISTANCE = 1.1
-const CAMERA_FOLLOW_HEIGHT = 0.75
 const CAMERA_KEY_LOOK_SPEED = 1.6
-const CAMERA_FOLLOW_SMOOTHING = 6.0
 const DEBUG_MOVEMENT_LOG_INTERVAL = 15
 # GABRIEL_BED_LEFT_OFFSET = Vector3(-0.96, 0.0, 0.20)
 #const DRESSER_CORNER_OFFSET_FROM_BED = Vector3(0.70, 0.0, -1.10)
@@ -319,44 +316,33 @@ func _process(delta: float) -> void:
 
 	if player_body != null and is_instance_valid(player_body):
 		var is_moving = player_body.is_walking()
-		var before_player_position = player_body.global_position
-		var before_camera_position = camera.global_position
 		if is_moving and not _debug_movement_active:
 			_debug_movement_active = true
-			print("[MovementDebug] Walk started. player=%s camera=%s yaw=%.2f pitch=%.2f" % [_format_vec3(before_player_position), _format_vec3(before_camera_position), camera_yaw, camera_pitch])
+			print("[MovementDebug] Walk started. player=%s camera=%s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
 			_debug_snapshot_sif_positions("before movement")
 		elif not is_moving and _debug_movement_active:
 			_debug_movement_active = false
-			print("[MovementDebug] Walk finished. player=%s camera=%s" % [_format_vec3(before_player_position), _format_vec3(before_camera_position)])
+			print("[MovementDebug] Walk finished. player=%s camera=%s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
 			_debug_snapshot_sif_positions("after movement")
-
-		var manual_look = false
-		if Input.is_physical_key_pressed(KEY_LEFT):
-			camera_yaw += CAMERA_KEY_LOOK_SPEED * delta
-			manual_look = true
-		if Input.is_physical_key_pressed(KEY_RIGHT):
-			camera_yaw -= CAMERA_KEY_LOOK_SPEED * delta
-			manual_look = true
-		if Input.is_physical_key_pressed(KEY_UP):
-			camera_pitch = clamp(camera_pitch + CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-			manual_look = true
-		if Input.is_physical_key_pressed(KEY_DOWN):
-			camera_pitch = clamp(camera_pitch - CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
-			manual_look = true
-		if not manual_look and is_moving:
-			# Auto-orient the follow camera to trail behind Gabriel while he walks.
-			camera_yaw = lerp_angle(camera_yaw, player_body.rotation.y, clamp(CAMERA_FOLLOW_SMOOTHING * delta, 0.0, 1.0))
 		player_body.move_speed = PLAYER_RUN_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else PLAYER_WALK_SPEED
-		_update_follow_camera(camera, delta)
-
 		if is_moving:
 			_debug_movement_frame_counter += 1
 			if _debug_movement_frame_counter % DEBUG_MOVEMENT_LOG_INTERVAL == 0:
-				print("[MovementDebug] player %s -> %s | camera %s -> %s" % [_format_vec3(before_player_position), _format_vec3(player_body.global_position), _format_vec3(before_camera_position), _format_vec3(camera.global_position)])
+				print("[MovementDebug] player @ %s" % _format_vec3(player_body.global_position))
 			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
-		return
 
-	# Fallback free-fly camera for scenes with no recognized ego actor.
+	# The camera is always free-fly via WASD/arrows; it is never locked to
+	# or auto-oriented behind the player character.
+	if Input.is_physical_key_pressed(KEY_LEFT):
+		camera_yaw += CAMERA_KEY_LOOK_SPEED * delta
+	if Input.is_physical_key_pressed(KEY_RIGHT):
+		camera_yaw -= CAMERA_KEY_LOOK_SPEED * delta
+	if Input.is_physical_key_pressed(KEY_UP):
+		camera_pitch = clamp(camera_pitch + CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+	if Input.is_physical_key_pressed(KEY_DOWN):
+		camera_pitch = clamp(camera_pitch - CAMERA_KEY_LOOK_SPEED * delta, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+	_apply_camera_rotation()
+
 	var control_basis = Basis(Vector3.UP, camera_yaw)
 	var forward = -control_basis.z
 	var right = control_basis.x
@@ -378,47 +364,6 @@ func _process(delta: float) -> void:
 
 	var speed = CAMERA_SPRINT_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else CAMERA_WALK_SPEED
 	camera.position += movement.normalized() * speed * delta
-	_apply_camera_rotation()
-
-func _update_follow_camera(camera: Camera3D, delta: float) -> void:
-	if player_body == null or not is_instance_valid(player_body):
-		return
-	var control_basis = Basis(Vector3.UP, camera_yaw)
-	var follow_offset = control_basis.z * CAMERA_FOLLOW_DISTANCE + Vector3.UP * CAMERA_FOLLOW_HEIGHT
-	var pivot_position = player_body.global_position + Vector3.UP * CAMERA_FOLLOW_HEIGHT
-	var desired_position = player_body.global_position + follow_offset
-	var target_position = _clamp_camera_to_room(pivot_position, desired_position)
-	var previous_camera_position = camera.global_position
-	# Ease toward the follow position instead of snapping; the initial SIF
-	# camera rarely lines up with the third-person spot, so a hard assignment
-	# reads as a sudden jump the moment movement starts.
-	var smoothing = clamp(CAMERA_FOLLOW_SMOOTHING * delta, 0.0, 1.0)
-	camera.global_position = previous_camera_position.lerp(target_position, smoothing)
-	_apply_camera_rotation()
-	var jump_distance = previous_camera_position.distance_to(camera.global_position)
-	if jump_distance > 0.5:
-		print("[MovementDebug] Camera jump detected: %.2f units. before=%s after=%s player=%s follow_offset=%s" % [jump_distance, _format_vec3(previous_camera_position), _format_vec3(camera.global_position), _format_vec3(player_body.global_position), _format_vec3(follow_offset)])
-
-# Pulls the desired camera position back to the nearest room wall so backing
-# up behind the player near a wall can't push the camera outside the room.
-func _clamp_camera_to_room(from: Vector3, to: Vector3) -> Vector3:
-	if from.distance_to(to) < 0.001:
-		return to
-	var space_state = get_world_3d().direct_space_state
-	if space_state == null:
-		return to
-	var query = PhysicsRayQueryParameters3D.create(from, to)
-	query.collision_mask = 1
-	if player_body != null and is_instance_valid(player_body):
-		query.exclude = [player_body.get_rid()]
-	var result = space_state.intersect_ray(query)
-	if result.is_empty():
-		return to
-	var hit_position: Vector3 = result.get("position", to)
-	var direction = (to - from).normalized()
-	var margin = 0.15
-	print("[MovementDebug] Camera blocked by wall at %s, pulling in from %s" % [_format_vec3(hit_position), _format_vec3(to)])
-	return hit_position - direction * margin
 
 # The game has no gravity; re-sample the floor every frame instead so the
 # player rides the room's height (steps, ramps) without ever falling through.

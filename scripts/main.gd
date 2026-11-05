@@ -124,6 +124,9 @@ func _start_interpreter_with_state(location: String, timeblock: String) -> void:
 	scene.set("start_location", normalized_location)
 	scene.set("start_timeblock", normalized_timeblock)
 	add_child(scene)
+	var gp := get_tree().root.get_node_or_null("GameProgress")
+	if gp != null:
+		gp.set_timeblock(normalized_timeblock)
 	_store_restore_state(normalized_location, normalized_timeblock)
 	print("Gabriel Knight 3 Interpreter started at %s (%s/%s)" % [INTERPRETER_SCENE, normalized_location, normalized_timeblock])
 
