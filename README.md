@@ -30,11 +30,12 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - Uncompressed resources can currently be read or extracted directly.
 - GK3's compact RGB565 texture format is decoded into a Godot `Image` and applied to the BSP preview material.
 - Magenta-like texture pixels use GK3's alpha-test transparency rule and are decoded as fully transparent RGBA pixels; BSP materials use alpha scissor rendering.
-- Native `NECS` BSP scene geometry is decoded into a Godot `ArrayMesh` preview without materials or lightmaps.
+- Native `NECS` BSP scene geometry is decoded into a Godot `ArrayMesh` with per-surface textures and baked lightmaps.
 - BSP surface texture names are retained, extensionless names resolve against GK3 texture extensions, and the first 32 unique textures are cached for the initial preview.
 - Godot's 256-surface mesh limit is respected; surfaces beyond that limit are currently grouped into the final mesh surface.
-- BSP ambient-light probes are converted to up to 64 Godot `OmniLight3D` nodes. Their current warm fallback color will be replaced with lightmap-derived colors when `.MUL` decoding is added.
-- The scene sun uses `DirectionalLight3D` with four-split cascaded shadows; BSP ambient probes remain shadowless `OmniLight3D` nodes for performance.
+- BSP surfaces use GK3's baked lighting: each scene variant's `.MUL` lightmaps (named after the scene asset, e.g. `R25_A.SCN` -> `R25_A.MUL`; `_E`/`_M`/`_N` are other times of day) are packed into one atlas, and `shaders/gk3_lightmapped.gdshader` renders `diffuse x lightmap x 2` unlit, as the original does. The multiply is in gamma space; this project's Compatibility renderer passes unshaded `ALBEDO` to the screen unchanged.
+- BSP ambient-light probes are converted to up to 64 Godot `OmniLight3D` nodes, colored from the scene's own lightmaps. With lightmaps they only light actors and props; scenes without a `.MUL` (DEFAULT, TE2A, TE2B) fall back to lighting the BSP with them.
+- The scene sun uses `DirectionalLight3D` with four-split cascaded shadows (affects actors and non-lightmapped scenes); BSP ambient probes remain shadowless `OmniLight3D` nodes for performance.
 - The first playable resource state is identified as location `CD1` at timeblock `102P`, using `CD1.SIF`, `CD1102P.SIF`, and `CD1_A.SCN`. Actor placement and Sheep logic are not yet executed.
 - `CD1_A.SCN` skybox definitions are parsed into a camera-centered six-face skybox with GK3's orientation corrections; the current CD1 data decodes 5 of 6 faces.
 - The original skybox images are LDR, not HDRI, but they are still suitable as the visible background. They should not be used as HDR reflection or image-based lighting sources; Godot's separate ambient environment and directional sun provide scene lighting.

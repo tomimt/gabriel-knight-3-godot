@@ -18,6 +18,9 @@ const CAMERA_WALK_SPEED = 2.0
 const CAMERA_SPRINT_SPEED = 6.0
 const CAMERA_PITCH_LIMIT = 1.5
 const FLIP_SCENE_GEOMETRY_X = true
+const LIGHTMAPPED_SHADER = preload("res://shaders/gk3_lightmapped.gdshader")
+# Multiplier on top of GK3's own 2x lightmap brightness; 1.0 = original look.
+const LIGHTMAP_BRIGHTNESS = 1.0
 const SIF_PROXY_YAW_DEGREES = 0.0
 const PLAYER_CHARACTER_SCRIPT = "res://scripts/player_character.gd"
 const GAME_HUD_SCENE = "res://scenes/game_hud.tscn"
@@ -50,6 +53,7 @@ var current_report_label = null
 var current_scene_is_interior = false
 var cached_mul_textures = []
 var cached_mul_asset_name = ""
+var current_lightmap_asset_name = ""
 var cached_surface_light_colors = {}
 var unresolved_position_labels = {}
 var proxy_rotation_pivot = Vector3.ZERO
@@ -635,14 +639,14 @@ func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
 		_apply_scene_lighting_profile(scene_info)
 		var chosen_bsp = scene_info.get("bsp", "")
 		if chosen_bsp != "":
-			_show_first_bsp(result_data, report, chosen_bsp)
+			_show_first_bsp(result_data, report, chosen_bsp, selected_scene_asset)
 			show_scene_preview_for_asset(result_data, report, selected_scene_asset)
 			_show_scene_playable_state(result_data, report, current_scene_key)
 			_show_scene_skybox(result_data, report, selected_scene_asset)
 			_show_scene_audio(result_data, report, active_location_key)
 			return
 	_apply_scene_lighting_profile({})
-	_show_first_bsp(result_data, report, current_scene_key)
+	_show_first_bsp(result_data, report, current_scene_key, _resolve_scene_asset_name(result_data, current_scene_key))
 	_show_scene_playable_state(result_data, report, current_scene_key)
 	_show_scene_skybox(result_data, report, _resolve_scene_asset_name(result_data, current_scene_key))
 	_show_scene_audio(result_data, report, active_location_key)
@@ -665,7 +669,8 @@ func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene
 	scene_label.modulate = Color(0.9, 0.9, 0.9)
 	add_child(scene_label)
 
-func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String = "") -> void:
+# scene_asset_name (e.g. R25_A.SCN) selects the lightmap variant (R25_A.MUL).
+func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String = "", scene_asset_name: String = "") -> void:
 	print("Scene geometry: searching BSP resources")
 	var placeholder = get_node_or_null("Sphere")
 	if placeholder:
@@ -680,12 +685,13 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 		report.text += "\nScene geometry: no BSP resource found"
 		return
 	print("Scene geometry candidate: %s compression=%d" % [entry.get("name", ""), entry.get("compression", 0)])
-	var mesh_bundle = asset_loader.get_or_build_scene_mesh(result_data, entry.get("name", ""))
+	var mesh_bundle = asset_loader.get_or_build_scene_mesh(result_data, entry.get("name", ""), scene_asset_name)
 	if not mesh_bundle.get("ok", false):
 		print("Scene geometry blocked: could not decode %s" % entry.get("name", ""))
 		report.text += "\nScene geometry blocked: could not decode %s" % entry.get("name", "")
 		return
 
+	current_lightmap_asset_name = scene_asset_name.get_basename() + ".MUL" if scene_asset_name != "" else ""
 	var mesh: ArrayMesh = mesh_bundle["mesh"]
 	var surface_texture_names: Array = mesh_bundle["surface_texture_names"]
 	scene_floor_faces = mesh.get_faces()
@@ -695,13 +701,19 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	var texture_cache = {}
 	var normal_texture_cache = {}
 	var unresolved_texture_names = {}
+	# Baked GK3 lightmaps (from <scene>.MUL) when available; otherwise dynamic lights.
+	var lightmap_atlas: Image = mesh_bundle.get("lightmap_atlas", null)
+	var lightmap_texture: ImageTexture = ImageTexture.create_from_image(lightmap_atlas) if lightmap_atlas != null else null
 	for texture_name in surface_texture_names:
 		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
 			unresolved_texture_names[texture_name] = true
 		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
 		if material.albedo_texture != null:
 			textured_surface_count += 1
-		surface_materials.append(material)
+		if lightmap_texture != null:
+			surface_materials.append(_create_lightmapped_material(material.albedo_texture, lightmap_texture))
+		else:
+			surface_materials.append(material)
 	var instance = MeshInstance3D.new()
 	instance.name = "BSPPreview"
 	instance.mesh = mesh
@@ -755,6 +767,9 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	print("Scene geometry opened: %s (%d vertices, %d triangles)%s" % [entry.get("name", ""), mesh_bundle.get("vertex_count", 0), mesh_bundle.get("triangle_count", 0), cache_suffix])
 	report.text += "\nScene geometry opened: %s (%d vertices, %d triangles)%s" % [entry.get("name", ""), mesh_bundle.get("vertex_count", 0), mesh_bundle.get("triangle_count", 0), cache_suffix]
 	report.text += "\nScene textures applied: %d/%d surfaces" % [textured_surface_count, surface_materials.size()]
+	var lightmap_status = "baked %dx%d atlas" % [lightmap_atlas.get_width(), lightmap_atlas.get_height()] if lightmap_atlas != null else "none (dynamic lights)"
+	print("Scene lightmaps: %s" % lightmap_status)
+	report.text += "\nScene lightmaps: %s" % lightmap_status
 	if unresolved_texture_names.size() > 0:
 		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
 
@@ -830,6 +845,18 @@ func _resolve_scene_bsp_name(result_data: Dictionary) -> String:
 			return bsp_name
 	return ""
 
+# BSP surface material reproducing GK3's baked lighting: diffuse x lightmap x 2, unlit.
+func _create_lightmapped_material(albedo_texture: Texture2D, lightmap_texture: Texture2D) -> ShaderMaterial:
+	var material = ShaderMaterial.new()
+	material.shader = LIGHTMAPPED_SHADER
+	material.set_shader_parameter("lightmap_texture", lightmap_texture)
+	material.set_shader_parameter("brightness", LIGHTMAP_BRIGHTNESS)
+	if albedo_texture != null:
+		material.set_shader_parameter("albedo_texture", albedo_texture)
+	else:
+		material.set_shader_parameter("has_albedo_texture", false)
+	return material
+
 func _create_surface_material(result_data: Dictionary, texture_name: String, attempted_texture_names: Dictionary, texture_cache: Dictionary, normal_texture_cache: Dictionary) -> StandardMaterial3D:
 	var material = StandardMaterial3D.new()
 	material.albedo_color = Color(0.45, 0.62, 0.74)
@@ -843,6 +870,7 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 	material.normal_scale = 2.0
 	var resolved_texture_name = _resolve_texture_asset_name(result_data, texture_name)
 	if texture_cache.has(resolved_texture_name):
+		material.albedo_color = Color.WHITE
 		material.albedo_texture = texture_cache[resolved_texture_name]
 		if normal_texture_cache.has(resolved_texture_name):
 			material.normal_texture = normal_texture_cache[resolved_texture_name]
@@ -854,6 +882,8 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 	if texture_image != null:
 		var texture = ImageTexture.create_from_image(texture_image)
 		texture_cache[resolved_texture_name] = texture
+		# albedo_color multiplies the texture: the placeholder tint must not stay.
+		material.albedo_color = Color.WHITE
 		material.albedo_texture = texture
 		if ENABLE_GENERATED_NORMAL_MAPS:
 			var normal_image = asset_loader.get_cached_normal_map_image(resolved_texture_name, texture_image, GENERATED_NORMAL_STRENGTH)
@@ -1479,22 +1509,16 @@ func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale:
 		add_child(light)
 
 func _get_cached_mul_textures(result_data: Dictionary) -> Array:
-	if cached_mul_textures.size() > 0:
+	# The scene's lightmaps are <scene asset>.MUL, e.g. R25_A.MUL (not just any .MUL).
+	if current_lightmap_asset_name == "":
+		return []
+	var mul_asset_name = current_lightmap_asset_name
+	if mul_asset_name == cached_mul_asset_name:
 		return cached_mul_textures
 
-	var mul_asset_name = ""
-	for archive_name in result_data.get("brn", {}).keys():
-		for entry in result_data["brn"][archive_name].get("entries", []):
-			var entry_name = entry.get("name", "")
-			if entry_name.to_upper().ends_with(".MUL"):
-				mul_asset_name = entry_name
-				break
-		if mul_asset_name != "":
-			break
-
-	if mul_asset_name == "":
-		return []
-
+	# Per-surface colors belong to the previous scene's lightmaps.
+	cached_surface_light_colors.clear()
+	cached_mul_textures = []
 	cached_mul_asset_name = mul_asset_name
 	var mul_entry = asset_loader.find_asset(result_data, mul_asset_name)
 	if mul_entry.is_empty():

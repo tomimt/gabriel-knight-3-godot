@@ -739,16 +739,25 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 
 	cursor += name_count * 32
 	var surface_names = []
+	# Per surface (gengine BSP::ParseFromData): object index, 32-byte texture name,
+	# lightmap UV offset (vec2), lightmap UV scale (vec2), unknown float, flags.
+	var surface_lightmaps = []
 	for surface_index in range(surface_count):
 		cursor += 4
-		if cursor + 32 > data.size():
+		if cursor + 32 + 24 > data.size():
 			return result
 		var raw_surface_name = data.slice(cursor, cursor + 32)
 		var null_index = raw_surface_name.find(0)
 		if null_index >= 0:
 			raw_surface_name = raw_surface_name.slice(0, null_index)
 		surface_names.append(raw_surface_name.get_string_from_ascii().strip_edges())
-		cursor += 32 + 8 + 8 + 4 + 4
+		cursor += 32
+		surface_lightmaps.append({
+			"offset": Vector2(data.decode_float(cursor), data.decode_float(cursor + 4)),
+			"scale": Vector2(data.decode_float(cursor + 8), data.decode_float(cursor + 12)),
+			"flags": _read_u32_le(data, cursor + 20),
+		})
+		cursor += 8 + 8 + 4 + 4
 	cursor += node_count * 16
 	var polygon_records = []
 	for polygon_index in range(polygon_count):
@@ -866,6 +875,7 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	result["indices"] = triangle_indices
 	result["surface_indices"] = surface_indices
 	result["surface_names"] = surface_names
+	result["surface_lightmaps"] = surface_lightmaps
 	result["light_count"] = result["lights"].size()
 	result["polygon_count"] = polygon_count
 	return result
@@ -892,12 +902,20 @@ func _store_cached_resource(path: String, resource: Resource) -> void:
 # Converts a decoded .BSP into a Godot ArrayMesh on first use and caches the
 # result (mesh + per-surface texture names + ambient lights) to user://gk3_cache
 # so subsequent launches skip the GDScript BSP parser and mesh assembly.
-func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String) -> Dictionary:
+#
+# Lightmaps are named after the scene asset, not the BSP (gengine
+# SceneGeometryData::Load): R25_A.SCN -> R25_A.MUL, with _E/_M/_N variants for
+# other times of day sharing R25.BSP. UV2s depend on the atlas, so the cache is
+# keyed by BSP + lightmap.
+func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, lightmap_asset_name: String = "") -> Dictionary:
 	var result = {"ok": false}
 	if bsp_asset_name == "":
 		return result
+	var mul_name = lightmap_asset_name.get_basename() + ".MUL" if lightmap_asset_name != "" else ""
 
-	var cache_path = _cache_file_path("meshes", bsp_asset_name)
+	# v2: meshes carry lightmap UV2s and the scene's lightmap atlas.
+	var cache_key = bsp_asset_name + ("__" + mul_name if mul_name != "" else "")
+	var cache_path = _cache_file_path("meshes_v2", cache_key)
 	var cached = _load_cached_resource(cache_path)
 	if cached != null and cached.mesh != null:
 		return {
@@ -905,6 +923,7 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String) -> D
 			"mesh": cached.mesh,
 			"surface_texture_names": Array(cached.surface_texture_names),
 			"lights": _lights_from_cache(cached),
+			"lightmap_atlas": cached.lightmap_atlas,
 			"polygon_count": cached.polygon_count,
 			"vertex_count": cached.vertex_count,
 			"triangle_count": cached.triangle_count,
@@ -918,12 +937,19 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String) -> D
 	if not geometry.get("ok", false):
 		return result
 
-	var built = _build_mesh_from_geometry(geometry)
+	# One lightmap bitmap per BSP surface, in surface order.
+	var atlas = {}
+	if mul_name != "" and not find_asset(game_data, mul_name).is_empty():
+		var mul_info = decode_gk3_mul(read_asset(game_data, mul_name))
+		if mul_info.get("ok", false):
+			atlas = build_lightmap_atlas(mul_info.get("textures", []))
+	var built = _build_mesh_from_geometry(geometry, atlas)
 	result = {
 		"ok": true,
 		"mesh": built["mesh"],
 		"surface_texture_names": built["surface_texture_names"],
 		"lights": geometry.get("lights", []),
+		"lightmap_atlas": atlas.get("image", null),
 		"polygon_count": geometry.get("polygon_count", 0),
 		"vertex_count": geometry.get("vertices", PackedVector3Array()).size(),
 		"triangle_count": geometry.get("indices", PackedInt32Array()).size() / 3,
@@ -932,7 +958,87 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String) -> D
 	_store_scene_mesh_cache(cache_path, result)
 	return result
 
-func _build_mesh_from_geometry(geometry: Dictionary) -> Dictionary:
+# Surfaces with these flags skip lightmapping (gengine BSPSurface::kIgnoreLightmapFlag
+# and kShadowTextureFlag; see BSPSurface::Activate).
+const BSP_IGNORE_LIGHTMAP_FLAG = 8 | 64
+# Atlas texel used by surfaces without a lightmap: raw 128 x the 2x multiplier = 1.0.
+const LIGHTMAP_NEUTRAL_VALUE = 128.0 / 255.0
+
+# Packs per-surface lightmaps into one atlas (shelf packing). Every lightmap gets
+# a 1px border copied from its edges so bilinear filtering matches the original's
+# clamp-to-edge sampling without bleeding into neighbours. Returns
+# { image, rects: Array[Rect2i] (inner rects, indexed like the input), neutral_rect }.
+func build_lightmap_atlas(images: Array) -> Dictionary:
+	var neutral = Image.create(2, 2, false, Image.FORMAT_RGBA8)
+	neutral.fill(Color(LIGHTMAP_NEUTRAL_VALUE, LIGHTMAP_NEUTRAL_VALUE, LIGHTMAP_NEUTRAL_VALUE, 1.0))
+	var all_images = [neutral] + images
+	var order = range(all_images.size())
+	order.sort_custom(func(a, b): return _image_height(all_images[a]) > _image_height(all_images[b]))
+	var area = 0
+	for img in all_images:
+		if img != null:
+			area += (img.get_width() + 2) * (img.get_height() + 2)
+	var atlas_width = 256
+	while atlas_width * atlas_width < area * 1.3 and atlas_width < 8192:
+		atlas_width *= 2
+	var placements = {}
+	var x = 0
+	var y = 0
+	var shelf_height = 0
+	for index in order:
+		var img: Image = all_images[index]
+		if img == null:
+			continue
+		var w = img.get_width() + 2
+		var h = img.get_height() + 2
+		if x + w > atlas_width:
+			x = 0
+			y += shelf_height
+			shelf_height = 0
+		placements[index] = Vector2i(x, y)
+		x += w
+		shelf_height = max(shelf_height, h)
+	var atlas_height = 1
+	while atlas_height < y + shelf_height:
+		atlas_height *= 2
+	var atlas = Image.create(atlas_width, atlas_height, false, Image.FORMAT_RGBA8)
+	atlas.fill(Color(LIGHTMAP_NEUTRAL_VALUE, LIGHTMAP_NEUTRAL_VALUE, LIGHTMAP_NEUTRAL_VALUE, 1.0))
+	var rects = []
+	rects.resize(images.size())
+	var neutral_rect = Rect2i()
+	for index in placements:
+		var img: Image = all_images[index]
+		if img.get_format() != Image.FORMAT_RGBA8:
+			img = img.duplicate()
+			img.convert(Image.FORMAT_RGBA8)
+		var w = img.get_width()
+		var h = img.get_height()
+		var at: Vector2i = placements[index]
+		var inner = Vector2i(at.x + 1, at.y + 1)
+		atlas.blit_rect(img, Rect2i(0, 0, w, h), inner)
+		# Edge extension: rows, columns, then corners.
+		atlas.blit_rect(img, Rect2i(0, 0, w, 1), Vector2i(inner.x, at.y))
+		atlas.blit_rect(img, Rect2i(0, h - 1, w, 1), Vector2i(inner.x, inner.y + h))
+		atlas.blit_rect(img, Rect2i(0, 0, 1, h), Vector2i(at.x, inner.y))
+		atlas.blit_rect(img, Rect2i(w - 1, 0, 1, h), Vector2i(inner.x + w, inner.y))
+		atlas.set_pixel(at.x, at.y, img.get_pixel(0, 0))
+		atlas.set_pixel(inner.x + w, at.y, img.get_pixel(w - 1, 0))
+		atlas.set_pixel(at.x, inner.y + h, img.get_pixel(0, h - 1))
+		atlas.set_pixel(inner.x + w, inner.y + h, img.get_pixel(w - 1, h - 1))
+		var rect = Rect2i(inner, Vector2i(w, h))
+		if index == 0:
+			neutral_rect = rect
+		else:
+			rects[index - 1] = rect
+	return {"image": atlas, "rects": rects, "neutral_rect": neutral_rect}
+
+static func _image_height(img) -> int:
+	return img.get_height() if img != null else 0
+
+# Builds one mesh surface per texture. Vertices are duplicated per BSP surface
+# because lightmap UVs depend on the surface: uv2 = (uv + offset) * scale
+# (gengine Uber.glsl), clamped to the lightmap and remapped into the atlas.
+func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> Dictionary:
 	var mesh = ArrayMesh.new()
 	var mesh_surface_groups = {}
 	for source_surface_index in geometry["surface_indices"].keys():
@@ -941,27 +1047,59 @@ func _build_mesh_from_geometry(geometry: Dictionary) -> Dictionary:
 			texture_name = geometry["surface_names"][source_surface_index]
 		var group_key = texture_name if texture_name != "" else "__surface_%d" % int(source_surface_index)
 		if not mesh_surface_groups.has(group_key):
-			mesh_surface_groups[group_key] = {
-				"texture_name": texture_name,
-				"indices": PackedInt32Array(),
-			}
-		var group = mesh_surface_groups[group_key]
-		var combined_indices: PackedInt32Array = group["indices"]
-		for index in geometry["surface_indices"][source_surface_index]:
-			combined_indices.append(index)
-		group["indices"] = combined_indices
-		mesh_surface_groups[group_key] = group
+			mesh_surface_groups[group_key] = {"texture_name": texture_name, "surfaces": []}
+		mesh_surface_groups[group_key]["surfaces"].append(source_surface_index)
 
+	var vertices: PackedVector3Array = geometry["vertices"]
+	var uvs: PackedVector2Array = geometry["uvs"]
+	var normals: PackedVector3Array = geometry.get("normals", PackedVector3Array())
+	var has_normals = normals.size() == vertices.size()
+	var lightmap_info: Array = geometry.get("surface_lightmaps", [])
+	var atlas_image: Image = atlas.get("image", null)
+	var atlas_size = Vector2(atlas_image.get_size()) if atlas_image != null else Vector2.ONE
+	var rects: Array = atlas.get("rects", [])
+	var neutral_rect: Rect2i = atlas.get("neutral_rect", Rect2i())
 	var surface_texture_names = []
 	for group_key in mesh_surface_groups.keys():
 		var group = mesh_surface_groups[group_key]
+		var out_vertices = PackedVector3Array()
+		var out_uvs = PackedVector2Array()
+		var out_uv2s = PackedVector2Array()
+		var out_normals = PackedVector3Array()
+		var out_indices = PackedInt32Array()
+		for source_surface_index in group["surfaces"]:
+			var lm = lightmap_info[source_surface_index] if source_surface_index < lightmap_info.size() else {}
+			var rect = neutral_rect
+			var use_lightmap = atlas_image != null and source_surface_index < rects.size() and rects[source_surface_index] != null \
+				and (int(lm.get("flags", 0)) & BSP_IGNORE_LIGHTMAP_FLAG) == 0
+			if use_lightmap:
+				rect = rects[source_surface_index]
+			var offset: Vector2 = lm.get("offset", Vector2.ZERO)
+			var scale: Vector2 = lm.get("scale", Vector2.ONE)
+			var remap = {}
+			for index in geometry["surface_indices"][source_surface_index]:
+				if not remap.has(index):
+					remap[index] = out_vertices.size()
+					out_vertices.append(vertices[index])
+					var uv = uvs[index] if index < uvs.size() else Vector2.ZERO
+					out_uvs.append(uv)
+					if has_normals:
+						out_normals.append(normals[index])
+					if atlas_image != null:
+						var local = Vector2(0.5, 0.5)
+						if use_lightmap:
+							local = ((uv + offset) * scale).clamp(Vector2.ZERO, Vector2.ONE)
+						out_uv2s.append((Vector2(rect.position) + local * Vector2(rect.size)) / atlas_size)
+				out_indices.append(remap[index])
 		var surface_arrays = []
 		surface_arrays.resize(Mesh.ARRAY_MAX)
-		surface_arrays[Mesh.ARRAY_VERTEX] = geometry["vertices"]
-		surface_arrays[Mesh.ARRAY_TEX_UV] = geometry["uvs"]
-		if geometry.has("normals") and geometry["normals"].size() == geometry["vertices"].size():
-			surface_arrays[Mesh.ARRAY_NORMAL] = geometry["normals"]
-		surface_arrays[Mesh.ARRAY_INDEX] = group["indices"]
+		surface_arrays[Mesh.ARRAY_VERTEX] = out_vertices
+		surface_arrays[Mesh.ARRAY_TEX_UV] = out_uvs
+		if atlas_image != null:
+			surface_arrays[Mesh.ARRAY_TEX_UV2] = out_uv2s
+		if has_normals:
+			surface_arrays[Mesh.ARRAY_NORMAL] = out_normals
+		surface_arrays[Mesh.ARRAY_INDEX] = out_indices
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
 		surface_texture_names.append(group.get("texture_name", ""))
 	return {"mesh": mesh, "surface_texture_names": surface_texture_names}
@@ -999,6 +1137,7 @@ func _store_scene_mesh_cache(cache_path: String, result: Dictionary) -> void:
 	cache_resource.polygon_count = int(result.get("polygon_count", 0))
 	cache_resource.vertex_count = int(result.get("vertex_count", 0))
 	cache_resource.triangle_count = int(result.get("triangle_count", 0))
+	cache_resource.lightmap_atlas = result.get("lightmap_atlas", null)
 	_store_cached_resource(cache_path, cache_resource)
 
 # Decodes a GK3 .MOD character/prop model: one or more mesh blocks, each with

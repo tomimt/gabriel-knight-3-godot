@@ -11,3 +11,6 @@ class_name GK3SceneMeshCache
 @export var polygon_count: int = 0
 @export var vertex_count: int = 0
 @export var triangle_count: int = 0
+# Scene lightmaps packed into one atlas; the mesh's UV2 indexes into it. Null if
+# the scene has no .MUL lightmap file.
+@export var lightmap_atlas: Image
