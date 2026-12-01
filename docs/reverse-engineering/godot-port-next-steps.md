@@ -47,22 +47,68 @@ Variables, Functions, Code, line numbers).
   - Cross-checked against gengine `SheepScript.cpp` Parse* methods.
   - Tested: `tests/test_sheep_script.gd` — 26 checks, 0 failures (synthetic blobs).
   - Integration: `tests/test_sheep_real.gd` — 8 real .shp parsed from the BRN archives
-    (e.g. ARM202P.SHP: 43 sysimports, 166 strings, 3 funcs, 8,791 bytecode bytes).
+    (e.g. ARM202P.SHP: 43 sysimports, 166 strings, 32 funcs, 8,791 bytecode bytes).
     All 225 .shp assets are LZO type-2; they read through the existing
     `gk3_lzo_extract.exe` bridge.
-- [ ] `scripts/sheep_vm.gd` — interpreter core
-  - Opcode dispatch for the Sheep bytecode ISA (from gengine SheepVM::Execute).
-  - Stack machine: push/pop int/float/string, call/return, branch, arithmetic.
-  - Per-instance thread list; `wait` suspends until a notify link fires.
-- [ ] `scripts/sheep_api.gd` — SysFunc registry
-  - Register functions by name (as the binary does: paired name+signature strings).
-  - Start with GameLogic family: GetScore/SetScore/IncreaseScore/ChangeScore,
-    GetFlag/SetFlag/ClearFlag, GetGameVariableInt/SetGameVariableInt/IncGameVariableInt,
-    timeblock getters/setters. Back them with `game_progress.gd`.
-  - Call kinds from FUN_005a0e92: 0 async, 1 blocking-wait, 2 attach-or-start.
-    In Godot: async = fire-and-forget Callable; wait = suspend VM thread until the
-    callee signals completion; attach = find existing thread by name.
-  - `$`-suffixed function name convention when resolving entry points.
+  - **Fixed 2026-12-01:** name length prefixes (u16) do *not* include the null
+    terminator (gengine `ReadString16` + `Skip(1)`). The old parser dropped the last
+    character of every sysimport/variable/function name and shifted every later field
+    by one byte (wrong arg types, misread function table: ARM202P showed 3 funcs instead of 32).
+- [x] `scripts/sheep_vm.gd` — interpreter core (`class_name SheepVM`)
+  - Full opcode table 0x00–0x34 ported from gengine `SheepVM::ContinueExecution`.
+  - Shared per-script instances (variables visible across functions while any thread
+    uses the script), threads with wait blocks + wait counters, notify links that
+    detach on stop, tags inherited by child threads, `evaluate()` for NVC conditions
+    ($n/$v in variables 0/1), `$`-suffix + case-insensitive function lookup.
+  - Sysfuncs registered by name as Callables (`register_sys_func`); waitable ones
+    call `add_wait()` and fire the returned Callable on completion.
+  - Deviations from gengine (its bugs): undeclared sysfuncs still pop args; no double
+    release when a thread is stopped mid-sysfunc; modulo by zero → 0; `Yield` resumes
+    on `tick()`; instruction budget (default 1M per run) stops runaway loops.
+  - `SheepVM.disassemble(script)` for debugging/validation; `trace` flag logs execution.
+  - Tested: `tests/test_sheep_vm.gd` — 49 checks, 0 failures (hand-assembled bytecode).
+  - Integration: `tests/test_sheep_vm_real.gd` — all 224 compiled .shp scripts:
+    147,223 instructions statically validated (opcodes, operands, branch targets,
+    variable types), all 1,481 functions executed with stubbed sysfuncs, 0 problems.
+    17 background-loop functions hit the instruction budget, as expected under
+    non-blocking stubs. GK3.SHP is uncompiled Sheep source (barn build script), skipped.
+  - Not yet: save/restore of blocked threads (gengine `OnPersist` restarts them from
+    `wait_block_code_offset`; the field is tracked already).
+- [x] `scripts/sheep_api.gd` — SysFunc registry (`class_name SheepAPI`, a Node that
+  owns a `SheepVM` and drives its timers/`tick()` from `_process`)
+  - 70 sysfuncs with real semantics, ported from gengine SheepAPI*.cpp:
+    Sheep core (Call/CallSheep/CallDefaultSheep/CallGlobal/CallGlobalSheep, layer tags,
+    current sheep name/function), GameLogic (score, flags, game variables,
+    noun-verb/topic/chat counts, wait timers, game timers, verb modality, time
+    multiplier, inclusive random ints), LocTime (time/location queries and changes,
+    actor locations, ego location counts), ego (SetEgo/IsCurrentEgo/GetEgoName),
+    inventory (ego/Gabe/Grace queries, take/combine/status/active item).
+  - Engine-facing requests are signals with a `done` Callable
+    (`location_change_requested`, `timeblock_change_requested`,
+    `scene_function_requested`, ...). With no handler connected they complete
+    immediately and update `GameProgress`, so scripts run headless.
+  - `$` suffix added when missing (gengine CallSheep; GK3.exe FUN_004abf91).
+  - `GameProgress` gained: score table lookup for `change_score(label)`, an ego with
+    per-ego noun-verb/topic counts, count setters, and LocationManager-style location
+    state (current/last, actor locations, visit counts per timeblock and overall).
+  - Score table: read at runtime from the user's GK3.exe by `scripts/gk3_exe_tables.gd`
+    (see analysis doc, "Score event table"); nothing copied into the repo.
+  - Tested: `tests/test_sheep_api.gd` — 65 checks, 0 failures (every sysfunc driven
+    through bytecode).
+  - Integration: `tests/test_sheep_api_real.gd` — score table validates (385 events,
+    978 points); all 275 literal ChangeScore labels in shipped scripts are in it;
+    1,470 of 1,481 functions finish through the real API with simulated timer time,
+    11 are endless background loops (maids, drive-bys, followers) as expected.
+  - Shipped scripts import 139 distinct sysfuncs; 47 of those are implemented. The
+    other 92 (animation, camera, dialogue, walking, models, sound) need the scene
+    runtime; the VM warns once per name and counts calls in `vm.unimplemented_calls`.
+    Most called: StartAnimation, CutToCameraAngle, SetMood, ContinueDialogue,
+    ClearMood, StartMoveAnimation, StartDialogue(NoFidgets), TurnHead, WalkTo.
+  - Not yet: call kind 2 (attach-or-start) from FUN_005a0e92 isn't used by any
+    sysfunc gengine implements; location/actor name validation (gengine uses
+    hand-made Locations.txt/Actors.txt — the real tables are likely in GK3.exe too).
+  - Note: scripts use explicit "Gabriel"/"Grace" inventories; the HUD still shows the
+    default ("" actor) inventory and should switch to the ego's when scenes run Sheep.
 
 ## Phase 3 — Scene logic integration
 
@@ -90,11 +136,29 @@ Variables, Functions, Code, line numbers).
 ## Open evidence gaps (may need another REA batch)
 
 - Exact 36-byte SysFunc record layout fields +12/+16/+20/+24 (flags/arg counts).
-- Sheep bytecode opcode map (not yet recovered — gengine SheepVM is the reference).
+- Sheep bytecode opcode map (not yet recovered from GK3.exe — gengine SheepVM is the
+  reference). Shipped scripts use 28 of the 52 opcodes; none use 0x0C, MulI/DivI,
+  any float arithmetic/comparison, or Yield.
 - Verb/Noun tables in the binary ("VerbManager" string search returned 0 hits;
   verbs likely come from .shp data, not the exe).
 - Timeblock completion criteria (which flags gate each transition) — data-driven,
   likely in day*.brn Sheep scripts rather than the exe.
+
+## Findings from the .shp parser work (2026-11-06)
+
+- **All 225 .shp assets in the BRN archives are LZO type-2 compressed.** Raw BRN
+  reads start with an LZO frame (`\x1aGK3Shee…` at offset 9); decompressed bytes
+  begin with the `GK3Sheep` magic. They read through the existing
+  `gk3_lzo_extract.exe` bridge (verified by `tests/test_sheep_real.gd`).
+- **asset_loader.find_asset gaps**: `.shp` is not in its extension fallback list,
+  and only exact lowercase names resolve. When Sheep is wired into the interpreter,
+  add `.shp` to the fallback list (see asset_loader.gd `find_asset`).
+- **Real script shape**: e.g. `ARM202P.SHP` = 43 sysimports, 166 string constants,
+  32 functions, 8,791 bytes of bytecode. Small `*_all.shp` files = 1 sysimport,
+  1 function, ~22 bytes of bytecode (likely stub/init scripts).
+- `.shp` section names confirmed in real files: SysImports, StringConsts, Variables,
+  Functions, Code. The `SheepImports`/`SheepExports` sections from the binary's
+  table were not present in the sampled scripts.
 
 ## Toolchain note
 

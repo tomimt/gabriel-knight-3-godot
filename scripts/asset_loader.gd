@@ -255,7 +255,7 @@ func find_asset(game_data: Dictionary, asset_name: String) -> Dictionary:
 			result["archive_path"] = archive.get("path", "")
 			return result
 	if not wanted.contains("."):
-		for extension in [".bmp", ".act", ".anm", ".gas", ".mul", ".bsp"]:
+		for extension in [".bmp", ".act", ".anm", ".gas", ".mul", ".bsp", ".shp"]:
 			var with_extension = find_asset(game_data, asset_name + extension)
 			if not with_extension.is_empty():
 				return with_extension

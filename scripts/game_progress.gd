@@ -8,26 +8,44 @@ extends Node
 # - Flag names are case-insensitive; unknown names resolve to an "Unknown"
 #   sentinel index and reads return false (never crash).
 # - Timeblocks are "day + hour + AM/PM" strings, e.g. "110A" = day 1, 10 AM.
+# - Score event points live in a table hard-coded in GK3.exe (385 events); load it
+#   with set_score_table(GK3ExeTables.load_score_table(...)).
+# - Noun-verb and topic counts are per ego actor (gengine GameProgress keys them
+#   by Scene::GetEgoName(); the *Both sysfuncs update Gabriel and Grace).
+# - Location state mirrors gengine LocationManager: current/last location, actor
+#   locations (absent = offstage), visit counts per actor+location overall and
+#   per actor+location+timeblock.
 #
 # Register as an AutoLoad named "GameProgress" (see project.godot).
 
 signal score_changed(new_score: int)
 signal timeblock_changed(new_timeblock: String, last_timeblock: String)
 signal flag_changed(flag_name: String, is_set: bool)
+signal ego_changed(ego_name: String)
+signal location_changed(new_location: String, last_location: String)
 
 const MAX_SCORE := 965
+const DEFAULT_EGO := "Gabriel"
 
 var _score := 0
 var _score_events := {}      # label (lower) -> points already awarded
+var _score_table := {}       # label (lower) -> points (from GK3.exe)
 var _flags := {}             # name (lower) -> bool
 var _game_variables := {}    # name (lower) -> int
 var _chat_counts := {}       # noun (lower) -> int
-var _topic_counts := {}      # "noun|topic" (lower) -> int
-var _noun_verb_counts := {}  # "noun|verb" (lower) -> int
+var _topic_counts := {}      # "actor|noun|topic" (lower) -> int
+var _noun_verb_counts := {}  # "actor|noun|verb" (lower) -> int
 
 var _timeblock := ""
 var _last_timeblock := ""
 var _changing_timeblock := false
+
+var _ego := DEFAULT_EGO
+var _location := ""
+var _last_location := ""
+var _actor_locations := {}            # actor (lower) -> location (lower); absent = offstage
+var _location_counts := {}            # "actor|location" (lower) -> visits, all timeblocks
+var _location_timeblock_counts := {}  # "actor|location|timeblock" (lower) -> visits
 
 
 # ---- Score ----
@@ -46,13 +64,33 @@ func increase_score(points: int) -> void:
 	set_score(_score + points)
 
 # Awards points for a named score event once (deduplicated by label).
-# Matches gengine GameProgress::ChangeScore label semantics.
-func change_score(label: String, points: int) -> void:
+# With points < 0 (the Sheep ChangeScore path) the points come from the score
+# table; labels missing from it are rejected ("Illegal score name" in gengine).
+# Returns true if points were awarded.
+func change_score(label: String, points := -1) -> bool:
 	var key := label.to_lower()
+	if points < 0:
+		if not _score_table.has(key):
+			push_error("GameProgress: illegal score name '%s'" % label)
+			return false
+		points = _score_table[key]
 	if _score_events.has(key):
-		return
+		return false
 	_score_events[key] = points
 	increase_score(points)
+	return true
+
+# label -> points, as returned by GK3ExeTables.load_score_table.
+func set_score_table(table: Dictionary) -> void:
+	_score_table.clear()
+	for label: String in table:
+		_score_table[label.to_lower()] = int(table[label])
+
+func get_score_table_size() -> int:
+	return _score_table.size()
+
+func is_valid_score_event(label: String) -> bool:
+	return _score_table.has(label.to_lower())
 
 func has_score_event(label: String) -> bool:
 	return _score_events.has(label.to_lower())
@@ -150,6 +188,8 @@ func inc_game_variable(var_name: String) -> void:
 
 # ---- Chat / topic / noun-verb counts (dialogue + interaction tracking) ----
 
+# Topic and noun-verb counts are tracked per actor; actor "" = the current ego.
+
 func get_chat_count(noun: String) -> int:
 	return _chat_counts.get(noun.to_lower(), 0)
 
@@ -157,25 +197,100 @@ func inc_chat_count(noun: String) -> void:
 	var key := noun.to_lower()
 	_chat_counts[key] = _chat_counts.get(key, 0) + 1
 
-func get_topic_count(noun: String, topic: String) -> int:
-	return _topic_counts.get(_topic_key(noun, topic), 0)
+func set_chat_count(noun: String, count: int) -> void:
+	_chat_counts[noun.to_lower()] = count
 
-func inc_topic_count(noun: String, topic: String) -> void:
-	var key := _topic_key(noun, topic)
+func get_topic_count(noun: String, topic: String, actor := "") -> int:
+	return _topic_counts.get(_actor_key(actor, noun, topic), 0)
+
+func inc_topic_count(noun: String, topic: String, actor := "") -> void:
+	var key := _actor_key(actor, noun, topic)
 	_topic_counts[key] = _topic_counts.get(key, 0) + 1
 
-func get_noun_verb_count(noun: String, verb: String) -> int:
-	return _noun_verb_counts.get(_noun_verb_key(noun, verb), 0)
+func set_topic_count(noun: String, topic: String, count: int, actor := "") -> void:
+	_topic_counts[_actor_key(actor, noun, topic)] = count
 
-func inc_noun_verb_count(noun: String, verb: String) -> void:
-	var key := _noun_verb_key(noun, verb)
+func get_noun_verb_count(noun: String, verb: String, actor := "") -> int:
+	return _noun_verb_counts.get(_actor_key(actor, noun, verb), 0)
+
+func inc_noun_verb_count(noun: String, verb: String, actor := "") -> void:
+	var key := _actor_key(actor, noun, verb)
 	_noun_verb_counts[key] = _noun_verb_counts.get(key, 0) + 1
 
-static func _topic_key(noun: String, topic: String) -> String:
-	return "%s|%s" % [noun.to_lower(), topic.to_lower()]
+func set_noun_verb_count(noun: String, verb: String, count: int, actor := "") -> void:
+	_noun_verb_counts[_actor_key(actor, noun, verb)] = count
 
-static func _noun_verb_key(noun: String, verb: String) -> String:
-	return "%s|%s" % [noun.to_lower(), verb.to_lower()]
+func _actor_key(actor: String, a: String, b: String) -> String:
+	return "%s|%s|%s" % [(actor if actor != "" else _ego).to_lower(), a.to_lower(), b.to_lower()]
+
+
+# ---- Ego (the player-controlled actor: "Gabriel" or "Grace") ----
+
+func get_ego() -> String:
+	return _ego
+
+func is_ego(actor: String) -> bool:
+	return _ego.nocasecmp_to(actor) == 0
+
+func set_ego(actor: String) -> void:
+	if actor.is_empty() or _ego == actor:
+		return
+	_ego = actor
+	ego_changed.emit(_ego)
+
+
+# ---- Locations (gengine LocationManager state; codes are 3 letters, e.g. "R25") ----
+
+func get_location() -> String:
+	return _location
+
+func get_last_location() -> String:
+	return _last_location
+
+func set_location(location: String) -> void:
+	if location == _location:
+		return
+	_last_location = _location
+	_location = location
+	location_changed.emit(_location, _last_location)
+
+func get_actor_location(actor: String) -> String:
+	return _actor_locations.get(actor.to_lower(), "")
+
+func is_actor_at_location(actor: String, location: String) -> bool:
+	return get_actor_location(actor).nocasecmp_to(location) == 0 and is_actor_onstage(actor)
+
+func is_actor_onstage(actor: String) -> bool:
+	return _actor_locations.has(actor.to_lower())
+
+# Empty location = offstage (gengine SetActorLocation).
+func set_actor_location(actor: String, location: String) -> void:
+	if location.is_empty():
+		_actor_locations.erase(actor.to_lower())
+	else:
+		_actor_locations[actor.to_lower()] = location.to_lower()
+
+func set_actor_offstage(actor: String) -> void:
+	_actor_locations.erase(actor.to_lower())
+
+# Called by the scene loader when an actor enters a location.
+func inc_location_count(actor: String, location: String, timeblock := "") -> void:
+	var key := "%s|%s" % [actor.to_lower(), location.to_lower()]
+	_location_counts[key] = _location_counts.get(key, 0) + 1
+	var tb_key := "%s|%s" % [key, (timeblock if timeblock != "" else _timeblock).to_lower()]
+	_location_timeblock_counts[tb_key] = _location_timeblock_counts.get(tb_key, 0) + 1
+
+func get_location_count(actor: String, location: String, timeblock := "") -> int:
+	var key := "%s|%s|%s" % [actor.to_lower(), location.to_lower(), (timeblock if timeblock != "" else _timeblock).to_lower()]
+	return _location_timeblock_counts.get(key, 0)
+
+# Sets only the current-timeblock count, not the all-time one (gengine behavior).
+func set_location_count(actor: String, location: String, count: int, timeblock := "") -> void:
+	var key := "%s|%s|%s" % [actor.to_lower(), location.to_lower(), (timeblock if timeblock != "" else _timeblock).to_lower()]
+	_location_timeblock_counts[key] = count
+
+func get_location_count_all_timeblocks(actor: String, location: String) -> int:
+	return _location_counts.get("%s|%s" % [actor.to_lower(), location.to_lower()], 0)
 
 
 # ---- Persistence ----
@@ -191,6 +306,12 @@ func save_state(path: String = "user://game_progress.cfg") -> bool:
 	cfg.set_value("counts", "noun_verb", _noun_verb_counts)
 	cfg.set_value("timeblock", "current", _timeblock)
 	cfg.set_value("timeblock", "last", _last_timeblock)
+	cfg.set_value("ego", "name", _ego)
+	cfg.set_value("location", "current", _location)
+	cfg.set_value("location", "last", _last_location)
+	cfg.set_value("location", "actors", _actor_locations)
+	cfg.set_value("location", "counts", _location_counts)
+	cfg.set_value("location", "timeblock_counts", _location_timeblock_counts)
 	return cfg.save(path) == OK
 
 func load_state(path: String = "user://game_progress.cfg") -> bool:
@@ -206,6 +327,12 @@ func load_state(path: String = "user://game_progress.cfg") -> bool:
 	_noun_verb_counts = cfg.get_value("counts", "noun_verb", {})
 	_timeblock = String(cfg.get_value("timeblock", "current", ""))
 	_last_timeblock = String(cfg.get_value("timeblock", "last", ""))
+	_ego = String(cfg.get_value("ego", "name", DEFAULT_EGO))
+	_location = String(cfg.get_value("location", "current", ""))
+	_last_location = String(cfg.get_value("location", "last", ""))
+	_actor_locations = cfg.get_value("location", "actors", {})
+	_location_counts = cfg.get_value("location", "counts", {})
+	_location_timeblock_counts = cfg.get_value("location", "timeblock_counts", {})
 	return true
 
 func reset() -> void:
@@ -219,3 +346,10 @@ func reset() -> void:
 	_timeblock = ""
 	_last_timeblock = ""
 	_changing_timeblock = false
+	_ego = DEFAULT_EGO
+	_location = ""
+	_last_location = ""
+	_actor_locations.clear()
+	_location_counts.clear()
+	_location_timeblock_counts.clear()
+	# The score table is static game data, not progress; reset() keeps it.

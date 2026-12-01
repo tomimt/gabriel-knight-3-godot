@@ -1,0 +1,74 @@
+# Gabriel Knight 3 — Godot interpreter
+
+Godot 4.5 (GL Compatibility renderer) project that loads and runs the **original GK3 data**
+from a GOG install. It interprets the shipped content (BRN archives, BSP scenes, SIF/SCN,
+Sheep scripts); it does not recreate or bundle game assets.
+
+## Key docs (read before non-trivial work)
+- [README.md](README.md) — setup, feature status, native bridge build.
+- [docs/reverse-engineering/godot-port-next-steps.md](docs/reverse-engineering/godot-port-next-steps.md)
+  — the roadmap. Tick boxes and add findings here as work lands.
+- [docs/reverse-engineering/gk3-game-logic-analysis.md](docs/reverse-engineering/gk3-game-logic-analysis.md)
+  — evidence recovered from `GK3.exe` (addresses, struct layouts, dispatch semantics).
+
+## Layout
+- `scripts/` — all GDScript. Core: `asset_loader.gd` (BRN index + extraction),
+  `interpreter.gd` (scene loading/rendering), `sheep_script.gd` (.shp parser).
+- Autoloads: `GameProgress` (`game_progress.gd`: score/flags/timeblock/counters),
+  `InventoryManager` (`inventory_manager.gd`).
+- `scenes/` — `main.tscn` is the entry scene (launch sequence → menu → interpreter).
+- `config/*.cfg` — data paths (`DataDir`, `LzoHelper`, `BinkBridge`, `FFmpeg`),
+  start state (default `R25` / `110A` = day 1, 10 AM), cinematics manifest.
+- `native/` — C++ helper exes (CMake, needs `GENGINE_ROOT=D:/stuff/gengine-master`):
+  `gk3_lzo_extract.exe` (LZO type-2 assets, incl. every .shp) and `gk3_bink_to_ogv.exe`.
+  Built binaries go in `native/bin/`.
+- `tests/` — headless test scripts (`extends SceneTree`).
+
+## Conventions
+- **Evidence first.** Game-logic behavior must be backed by either gengine source
+  (`D:/stuff/gengine-master`) or the GK3.exe analysis. Cite the source (gengine class/method
+  or `FUN_xxxxxxxx` address) in a comment or doc when porting behavior.
+- GDScript: **tabs** for indentation, static typing (`var x := ...`, typed returns),
+  `class_name` for reusable non-autoload classes.
+- The project treats "type inferred from Variant" as an **error**: write `var x: Variant = ...`
+  (or a concrete type) instead of `:=` when the right side is untyped.
+- Don't name constants `TYPE_INT`/`TYPE_STRING`/... (they shadow Godot's `Variant.Type`
+  globals and silently break `typeof()` checks) or members `script` (clashes with `Object.script`).
+- Name lookups against GK3 data are **case-insensitive** (original engine behavior).
+  Unknown flags/names must not crash: return a safe default (e.g. flag → `false`).
+- Text files must be UTF-8 without NUL bytes or UTF-16 BOMs — encoding corruption has
+  bitten this repo before (see the `scan-*`/`check-file-encodings` tasks in `.vscode/tasks.json`).
+  In PowerShell, don't use `>` to capture output for files you commit; use
+  `Out-File -Encoding utf8` (existing `tests/*.txt` captures are UTF-16).
+
+## Testing
+Each test prints `"<name> tests: N checks, M failures"` and exits with the failure count:
+
+```text
+D:/godot/Godot_v4.5.1-stable_win64_console.exe --headless --path d:/godot/projects/gabriel-knight-3 --script res://tests/test_game_progress.gd
+```
+
+- After adding a new `class_name`, run `<godot> --headless --path . --import` once so the
+  global class cache picks it up; otherwise scripts using it fail with "not declared".
+- Use the 4.5.1 `_console.exe` build (it prints to stdout). `D:\godot` also holds 3.4.4 and
+  4.2.1 builds — don't use those for this project.
+
+- Unit tests use synthetic data. `test_*_real.gd` / `test_brn_survey.gd` need the real
+  GOG data at `DataDir` and the LZO bridge (the real suites take ~15–30 s each).
+- If you stop a background test run, check for leftover `Godot_v4.5.1*` processes: the
+  child process survives and keeps writing to the old log.
+- Add a test alongside every new core script and record the check count in the roadmap.
+
+## Reverse-engineering toolchain
+REA + Ghidra live under `D:\tools` (persistent batch runner `rea-mcp-session.mjs`, batches
+in `D:\tools\work\batch-NNN.json` → `out-NNN.json`). Ghidra cold start is ~5 min, so batch
+queries aggressively. Raw evidence files are listed in the analysis doc.
+
+## Current focus
+Phase 2 (Sheep) is done: `sheep_script.gd` → `sheep_vm.gd` → `sheep_api.gd`. Next is Phase 3,
+running a location's Sheep on scene load in the interpreter. Shipped scripts import 139
+sysfuncs; 47 are implemented, and the rest (animation, camera, dialogue, walking) need the
+scene runtime. `tests/test_sheep_api_real.gd` prints which unimplemented ones are called most.
+
+Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime
+from the user's exe (`gk3_exe_tables.gd`); don't commit extracted game data.

@@ -32,6 +32,8 @@ clean-room gengine sources.
 
 ### Score system
 - Max score 965; score events keyed by label (e.g. `e_110a_r25_tape`).
+- Label -> points table is hard-coded in the exe (385 events); see
+  "Score event table" below.
 
 ### Timeblocks
 - Day/hour AM-PM based progression ("110A" = day 1, 10 AM).
@@ -116,6 +118,32 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
   (3071 bytes; matches gengine's `SheepScript::Decompile`).
 - 30 call sites of the accessor map the whole parse/compile subsystem
   (0x5a44d5 loader, 0x5a4b84-0x5a4e2e readers, 0x5a96fc-0x5abb0e writers).
+- Name fields in SysImports/Variables/Functions are a u16 length that does **not**
+  count the terminator, then the bytes, then a NUL (gengine `ReadString16` + `Skip(1)`);
+  verified by parsing all 224 compiled scripts with consistent field alignment.
+- `GK3.SHP` in core.brn is uncompiled Sheep source (Sierra's barn-layout build
+  script), not bytecode; the game doesn't run it.
+
+### Score event table (static data, found 2026-12-01)
+
+Found by byte search, not decompilation: the 385 score labels appear once each as
+strings, and are referenced from a single pointer array.
+
+- Labels: 385 `char*` at VA `0x6f0c14`–`0x6f1214` (.data), stride 4, ordered by
+  timeblock (first `e_110a_r25_tape`).
+- Points: 385 `int32` at VA `0x685f40` (.rdata), parallel to the labels. Checked by
+  sliding the window ±6 dwords: only offset 0 matches all 385 entries of gengine's
+  hand-written `Assets/Scores.txt` (the next best matches 245).
+- Sum of points = 978 (> max score 965: some events are mutually exclusive).
+- 273 of the labels have the `e_<timeblock>_...` shape; the rest are e.g.
+  `e_talk_wilkes_grail`, `e_notebook_wilkes_license`.
+- All 275 distinct literal labels passed to `ChangeScore` in the shipped scripts
+  are in the table.
+- The port reads it at runtime from the user's exe: `scripts/gk3_exe_tables.gd`.
+- Not yet located: the code that reads the table (xref the two VAs in Ghidra to
+  find the ChangeScore implementation behind the `ChangeScore` SysFunc record).
+  gengine's other hand-made tables (`Locations.txt`, `Actors.txt`) are probably
+  hard-coded the same way.
 
 ### Console command interpreter
 

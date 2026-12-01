@@ -1,0 +1,397 @@
+extends Node
+class_name SheepAPI
+
+# SheepAPI — the system functions ("sysfuncs") Sheep scripts call, registered on a
+# SheepVM. Ported from gengine SheepAPI*.cpp; names/signatures match the import
+# tables of the shipped .shp files.
+#
+# Implemented families (real semantics, backed by GameProgress/InventoryManager):
+#   Sheep core  Call, CallSheep, CallDefaultSheep, CallGlobal, CallGlobalSheep,
+#               GetCurrentSheepFunction, GetCurrentSheepName, SetGlobalSheep,
+#               SetTopSheep, PreloadSheep
+#   GameLogic   score, flags, game variables, noun-verb/topic/chat counts, timers,
+#               verb modality, time multiplier, random numbers
+#   LocTime     current/last time + location, actor locations, ego location counts,
+#               SetLocation/SetTime/SetLocationTime
+#   Scene/ego   SetEgo, IsCurrentEgo, GetEgoName, CallSceneFunction
+#   Inventory   ego/Gabriel/Grace item queries, take/combine/status/active item
+#
+# Engine-facing requests are signals carrying a `done` Callable the handler must
+# call when finished (it may be invalid when the script isn't waiting). When no
+# handler is connected the request completes immediately, updating GameProgress
+# state where the request implies it. Everything else (animation, camera,
+# dialogue, sound, models, walking) is still unregistered: the VM warns once per
+# name, returns 0/"" and counts calls in vm.unimplemented_calls.
+#
+# Usage:
+#   var api := SheepAPI.new()
+#   add_child(api)                        # drives timers and Yield from _process
+#   api.set_asset_source(loader, game_data)
+#   api.vm.execute(api.load_script("R25"), "...")
+
+signal location_change_requested(location: String, done: Callable)
+signal timeblock_change_requested(timeblock: String, done: Callable)
+signal scene_function_requested(function_name: String, done: Callable)
+signal game_timer_fired(noun: String, verb: String)
+signal noun_verb_triggered(noun: String, verb: String)
+signal verb_modal_changed(is_modal: bool)
+signal verb_cancel_changed(allowed: bool)
+signal inventory_requested(show: bool)
+signal inventory_inspect_requested(item: String)  # "" = uninspect
+
+# gengine tags threads with layer names; scene changes stop the top layer's threads.
+const GLOBAL_TAG := "Global"
+const GABRIEL := "Gabriel"
+const GRACE := "Grace"
+const INV_STATUSES := ["notplaced", "placed", "used", "gracehas", "gabehas", "bothhave"]
+
+var vm := SheepVM.new()
+var progress: Node = null    # GameProgress (autoload by default)
+var inventory: Node = null   # InventoryManager (autoload by default)
+var rng := RandomNumberGenerator.new()
+var top_layer_tag := "Scene"
+var time_multiplier := 1.0
+var verb_modal := false
+var verb_cancel_allowed := false
+
+# name -> SheepScript. Override script_loader to load from somewhere else.
+var script_loader := Callable()
+var _script_cache := {}
+var _asset_loader: Node = null
+var _game_data := {}
+
+# [{ remaining: float (seconds), callback: Callable }]
+var _timers: Array = []
+
+
+func _init(progress_node: Node = null, inventory_node: Node = null) -> void:
+	progress = progress_node
+	inventory = inventory_node
+	rng.randomize()
+	_register_all()
+
+func _ready() -> void:
+	if progress == null:
+		progress = get_node_or_null("/root/GameProgress")
+	if inventory == null:
+		inventory = get_node_or_null("/root/InventoryManager")
+
+func _process(delta: float) -> void:
+	advance_time(delta)
+	vm.tick()
+
+
+# ---- Hosting ----
+
+func set_asset_source(asset_loader: Node, game_data: Dictionary) -> void:
+	_asset_loader = asset_loader
+	_game_data = game_data
+	_script_cache.clear()
+
+# Loads and caches a compiled script by asset name ("R25" or "R25.SHP").
+func load_script(script_name: String) -> SheepScript:
+	var key := script_name.to_lower()
+	if not key.contains("."):
+		key += ".shp"
+	if _script_cache.has(key):
+		return _script_cache[key]
+	var script: SheepScript = null
+	if script_loader.is_valid():
+		script = script_loader.call(key)
+	elif _asset_loader != null:
+		var bytes: PackedByteArray = _asset_loader.read_asset(_game_data, key)
+		if not bytes.is_empty():
+			script = SheepScript.new()
+			if not script.parse(bytes, key.to_upper()):
+				script = null
+	if script != null:
+		_script_cache[key] = script
+	return script
+
+func register_script(script_name: String, script: SheepScript) -> void:
+	var key := script_name.to_lower()
+	if not key.contains("."):
+		key += ".shp"
+	_script_cache[key] = script
+
+# Advances game timers. Called from _process; tests call it directly.
+func advance_time(delta: float) -> void:
+	if _timers.is_empty():
+		return
+	var step := delta * time_multiplier
+	var due: Array[Callable] = []
+	for t in _timers:
+		t.remaining -= step
+		if t.remaining <= 0.0:
+			due.append(t.callback)
+	_timers = _timers.filter(func(t: Dictionary) -> bool: return float(t.remaining) > 0.0)
+	for callback in due:
+		if callback.is_valid():
+			callback.call()
+
+func get_pending_timer_count() -> int:
+	return _timers.size()
+
+func _add_timer(seconds: float, callback: Callable) -> void:
+	_timers.append({ "remaining": seconds, "callback": callback })
+
+static func _complete(done: Callable) -> void:
+	if done.is_valid():
+		done.call()
+
+func _ego() -> String:
+	return progress.get_ego() if progress != null else GABRIEL
+
+
+# ---- Registration ----
+
+func _register_all() -> void:
+	var r := vm.register_sys_func
+	# Sheep core (SheepAPI.cpp)
+	r.call("Call", _call, true)
+	r.call("CallSheep", _call_sheep, true)
+	r.call("CallDefaultSheep", _call_default_sheep, true)
+	r.call("CallGlobal", _call_global, true)
+	r.call("CallGlobalSheep", _call_global_sheep, true)
+	r.call("GetCurrentSheepFunction", func() -> String: return vm.get_current_function())
+	r.call("GetCurrentSheepName", _get_current_sheep_name)
+	r.call("SetGlobalSheep", func() -> void: vm.set_current_tag(GLOBAL_TAG))
+	r.call("SetTopSheep", func() -> void: vm.set_current_tag(top_layer_tag))
+	r.call("PreloadSheep", func(_a: String, _b: String) -> void: pass)  # load-time hint only
+	# GameLogic (SheepAPI_GameLogic.cpp)
+	r.call("GetScore", func() -> int: return progress.get_score())
+	r.call("IncreaseScore", func(points: int) -> void: progress.increase_score(points))
+	r.call("SetScore", func(score: int) -> void: progress.set_score(score))
+	r.call("ChangeScore", _change_score)
+	r.call("GetFlag", func(flag: String) -> int: return 1 if progress.get_flag(flag) else 0)
+	r.call("SetFlag", func(flag: String) -> void: progress.set_flag(flag))
+	r.call("ClearFlag", func(flag: String) -> void: progress.clear_flag(flag))
+	r.call("GetGameVariableInt", func(name: String) -> int: return progress.get_game_variable(name))
+	r.call("SetGameVariableInt", func(name: String, value: int) -> void: progress.set_game_variable(name, value))
+	r.call("IncGameVariableInt", func(name: String) -> void: progress.inc_game_variable(name))
+	r.call("GetNounVerbCount", func(noun: String, verb: String) -> int: return progress.get_noun_verb_count(noun, verb))
+	r.call("IncNounVerbCount", func(noun: String, verb: String) -> void: progress.inc_noun_verb_count(noun, verb))
+	r.call("SetNounVerbCount", func(noun: String, verb: String, count: int) -> void: progress.set_noun_verb_count(noun, verb, count))
+	r.call("IncNounVerbCountBoth", _inc_noun_verb_count_both)
+	r.call("SetNounVerbCountBoth", _set_noun_verb_count_both)
+	r.call("TriggerNounVerb", func(noun: String, verb: String) -> void: noun_verb_triggered.emit(noun, verb))
+	r.call("GetTopicCount", func(noun: String, topic: String) -> int: return progress.get_topic_count(noun, topic))
+	r.call("SetTopicCount", func(noun: String, topic: String, count: int) -> void: progress.set_topic_count(noun, topic, count))
+	r.call("GetChatCount", func(noun: String) -> int: return progress.get_chat_count(noun))
+	r.call("SetChatCount", func(noun: String, count: int) -> void: progress.set_chat_count(noun, count))
+	r.call("SetVerbModal", _set_verb_modal)
+	r.call("StartVerbCancel", func() -> void: _set_verb_cancel(true))
+	r.call("StopVerbCancel", func() -> void: _set_verb_cancel(false))
+	r.call("SetGameTimer", _set_game_timer)
+	r.call("SetTimerMs", func(ms: int) -> void: _set_wait_timer(ms * 0.001), true)
+	r.call("SetTimerSeconds", func(seconds: float) -> void: _set_wait_timer(seconds), true)
+	r.call("GetTimeMultiplier", func() -> float: return time_multiplier)
+	r.call("SetTimeMultiplier", func(m: float) -> void: time_multiplier = maxf(m, 0.0))
+	r.call("GetRandomInt", func(lo: int, hi: int) -> int: return rng.randi_range(mini(lo, hi), maxi(lo, hi)))  # inclusive
+	r.call("GetRandomFloat", func(lo: float, hi: float) -> float: return rng.randf_range(lo, hi))
+	# LocTime (SheepAPI_LocTime.cpp)
+	r.call("IsCurrentTime", func(tb: String) -> int: return _eq(progress.get_timeblock(), tb))
+	r.call("WasLastTime", func(tb: String) -> int: return _eq(progress.get_last_timeblock(), tb))
+	r.call("IsCurrentLocation", func(loc: String) -> int: return _eq(progress.get_location(), loc))
+	r.call("WasLastLocation", func(loc: String) -> int: return _eq(progress.get_last_location(), loc))
+	r.call("SetLocation", _set_location, true)
+	r.call("SetTime", _set_time, true)
+	r.call("SetLocationTime", _set_location_time, true)
+	r.call("GetEgoCurrentLocationCount", func() -> int: return progress.get_location_count(_ego(), progress.get_location()))
+	r.call("GetEgoLocationCount", func(loc: String) -> int: return progress.get_location_count(_ego(), loc))
+	r.call("SetEgoLocationCount", func(loc: String, count: int) -> void: progress.set_location_count(_ego(), loc, count))
+	r.call("WasEgoEverInLocation", func(loc: String) -> int: return 1 if progress.get_location_count_all_timeblocks(_ego(), loc) > 0 else 0)
+	r.call("IsActorAtLocation", func(actor: String, loc: String) -> int: return 1 if progress.is_actor_at_location(actor, loc) else 0)
+	r.call("IsActorOffstage", func(actor: String) -> int: return 0 if progress.is_actor_onstage(actor) else 1)
+	r.call("SetActorLocation", func(actor: String, loc: String) -> void: progress.set_actor_location(actor, loc))
+	r.call("SetActorOffstage", func(actor: String) -> void: progress.set_actor_offstage(actor))
+	# Scene / ego (SheepAPI_Scene.cpp)
+	r.call("SetEgo", func(actor: String) -> void: progress.set_ego(actor))
+	r.call("IsCurrentEgo", func(actor: String) -> int: return 1 if progress.is_ego(actor) else 0)
+	r.call("GetEgoName", func() -> String: return _ego())
+	r.call("CallSceneFunction", _call_scene_function, true)
+	# Inventory (SheepAPI_Inventory.cpp)
+	r.call("DoesEgoHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(_ego(), item) else 0)
+	r.call("DoesGabeHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(GABRIEL, item) else 0)
+	r.call("DoesGraceHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(GRACE, item) else 0)
+	r.call("IsActiveInvItem", func(item: String) -> int: return _eq(inventory.get_active_item_for(_ego()), item))
+	r.call("EgoTakeInvItem", _ego_take_inv_item)
+	r.call("SetEgoActiveInvItem", _set_ego_active_inv_item)
+	r.call("CombineInvItems", _combine_inv_items)
+	r.call("SetInvItemStatus", _set_inv_item_status)
+	r.call("ShowInventory", func() -> void: inventory_requested.emit(true))
+	r.call("HideInventory", func() -> void: inventory_requested.emit(false))
+	r.call("InventoryInspect", func(item: String) -> void: inventory_inspect_requested.emit(item))
+	r.call("InventoryUninspect", func() -> void: inventory_inspect_requested.emit(""))
+
+static func _eq(a: String, b: String) -> int:
+	return 1 if a.nocasecmp_to(b) == 0 else 0
+
+
+# ---- Sheep core ----
+
+func _with_dollar(function_name: String) -> String:
+	# GK3 data is inconsistent about the '$' suffix (gengine CallSheep; GK3.exe FUN_004abf91).
+	return function_name if function_name.is_empty() or function_name.ends_with("$") else function_name + "$"
+
+func _get_current_sheep_name() -> String:
+	var script := vm.get_current_script()
+	return script.script_name.get_basename() if script != null else ""
+
+func _call(function_name: String) -> void:
+	var script := vm.get_current_script()
+	if script != null:
+		vm.execute(script, _with_dollar(function_name), vm.add_wait(), vm.get_current_tag())
+
+func _call_global(function_name: String) -> void:
+	var script := vm.get_current_script()
+	if script != null:
+		vm.execute(script, _with_dollar(function_name), vm.add_wait(), GLOBAL_TAG)
+
+func _call_sheep(file_name: String, function_name: String) -> void:
+	var script := load_script(file_name)
+	if script == null:
+		push_error("SheepAPI: unable to find sheep file '%s'" % file_name)
+		vm.flag_execution_error()
+		return
+	vm.execute(script, _with_dollar(function_name), vm.add_wait(), vm.get_current_tag())
+
+func _call_global_sheep(file_name: String, function_name: String) -> void:
+	var script := load_script(file_name)
+	if script == null:
+		vm.flag_execution_error()
+		return
+	vm.execute(script, _with_dollar(function_name), vm.add_wait(), GLOBAL_TAG)
+
+func _call_default_sheep(file_name: String) -> void:
+	var script := load_script(file_name)
+	if script != null:
+		vm.execute(script, "", vm.add_wait(), vm.get_current_tag())
+
+
+# ---- GameLogic ----
+
+func _change_score(label: String) -> void:
+	progress.change_score(label)
+
+func _inc_noun_verb_count_both(noun: String, verb: String) -> void:
+	progress.inc_noun_verb_count(noun, verb, GABRIEL)
+	progress.inc_noun_verb_count(noun, verb, GRACE)
+
+func _set_noun_verb_count_both(noun: String, verb: String, count: int) -> void:
+	progress.set_noun_verb_count(noun, verb, count, GABRIEL)
+	progress.set_noun_verb_count(noun, verb, count, GRACE)
+
+func _set_verb_modal(modal_state: int) -> void:
+	verb_modal = modal_state != 0
+	verb_modal_changed.emit(verb_modal)
+
+func _set_verb_cancel(allowed: bool) -> void:
+	verb_cancel_allowed = allowed
+	verb_cancel_changed.emit(allowed)
+
+# A timer that triggers a noun-verb action later (gengine GameTimers).
+func _set_game_timer(noun: String, verb: String, milliseconds: int) -> void:
+	_add_timer(milliseconds * 0.001, func() -> void: game_timer_fired.emit(noun, verb))
+
+# SetTimerMs/SetTimerSeconds: only meaningful inside a wait block.
+func _set_wait_timer(seconds: float) -> void:
+	if not vm.is_in_wait_block():
+		push_warning("SheepAPI: timer of %.3fs requested outside a wait block; ignored" % seconds)
+		vm.flag_execution_error()
+		return
+	_add_timer(seconds, vm.add_wait())
+
+
+# ---- LocTime ----
+
+func _set_location(location: String) -> void:
+	var done := vm.add_wait()
+	if location_change_requested.get_connections().is_empty():
+		progress.set_location(location)
+		_complete(done)
+	else:
+		location_change_requested.emit(location, done)
+
+func _set_time(timeblock: String) -> void:
+	# Already in that timeblock: nothing to do (gengine SetTime).
+	if progress.get_timeblock().nocasecmp_to(timeblock) == 0:
+		return
+	var done := vm.add_wait()
+	if timeblock_change_requested.get_connections().is_empty():
+		progress.set_timeblock(timeblock.to_upper())
+		_complete(done)
+	else:
+		timeblock_change_requested.emit(timeblock, done)
+
+# Sets the location without loading it; the timeblock change then loads it.
+func _set_location_time(location: String, timeblock: String) -> void:
+	progress.set_location(location)
+	_set_time(timeblock)
+
+
+# ---- Scene ----
+
+# Hard-coded per-scene C++ helpers in the original (gengine SceneFunctions).
+func _call_scene_function(function_name: String) -> void:
+	var done := vm.add_wait()
+	if scene_function_requested.get_connections().is_empty():
+		push_warning("SheepAPI: no handler for scene function '%s'" % function_name)
+		_complete(done)
+	else:
+		scene_function_requested.emit(function_name, done)
+
+
+# ---- Inventory ----
+
+func _require_valid_item(item: String) -> bool:
+	if inventory.is_valid_item(item):
+		return true
+	push_error("SheepAPI: '%s' is not a valid inventory item name" % item)
+	return false
+
+func _ego_take_inv_item(item: String) -> void:
+	if not _require_valid_item(item):
+		return
+	inventory.add_item_for(_ego(), item)
+	inventory.set_active_item_for(_ego(), item)
+
+func _set_ego_active_inv_item(item: String) -> void:
+	if not _require_valid_item(item):
+		return
+	# InventoryManager warns (but allows it) if the ego doesn't have the item.
+	inventory.set_active_item_for(_ego(), item)
+
+# Doesn't check possession: removes the inputs, adds the result, makes it active.
+func _combine_inv_items(first: String, second: String, combined: String) -> void:
+	var ok := _require_valid_item(first)
+	ok = _require_valid_item(second) and ok
+	ok = _require_valid_item(combined) and ok
+	if not ok:
+		return
+	inventory.remove_item_for(_ego(), first)
+	inventory.remove_item_for(_ego(), second)
+	inventory.add_item_for(_ego(), combined)
+	inventory.set_active_item_for(_ego(), combined)
+
+func _set_inv_item_status(item: String, status: String) -> void:
+	var ok := _require_valid_item(item)
+	var s := status.to_lower()
+	if not INV_STATUSES.has(s):
+		push_error("SheepAPI: '%s' is not a valid inventory status" % status)
+		ok = false
+	if not ok:
+		return
+	match s:
+		"notplaced", "placed", "used":
+			inventory.remove_item_for(GABRIEL, item)
+			inventory.remove_item_for(GRACE, item)
+		"gracehas":
+			inventory.add_item_for(GRACE, item)
+			inventory.remove_item_for(GABRIEL, item)
+		"gabehas":
+			inventory.add_item_for(GABRIEL, item)
+			inventory.remove_item_for(GRACE, item)
+		"bothhave":
+			inventory.add_item_for(GABRIEL, item)
+			inventory.add_item_for(GRACE, item)
