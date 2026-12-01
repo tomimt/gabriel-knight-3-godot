@@ -16,8 +16,24 @@ uniform float lightmap_multiplier = 2.0;
 // Applied after the lightmap; 1.0 = original look.
 uniform float brightness = 1.0;
 uniform float alpha_scissor = 0.1;
+// BSP object visibility: one texel per object id (id = COLOR.r*255 + COLOR.g*255*256),
+// red > 0.5 = hidden. Hidden SIF models, hit tests and Sheep HideModel use this.
+uniform sampler2D object_hidden_mask : filter_nearest, repeat_disable;
+uniform bool use_object_mask = false;
+varying flat int object_id;
+
+void vertex() {
+	object_id = int(round(COLOR.r * 255.0)) + int(round(COLOR.g * 255.0)) * 256;
+}
 
 void fragment() {
+	if (use_object_mask) {
+		ivec2 mask_size = textureSize(object_hidden_mask, 0);
+		ivec2 texel = ivec2(object_id % mask_size.x, object_id / mask_size.x);
+		if (texelFetch(object_hidden_mask, texel, 0).r > 0.5) {
+			discard;
+		}
+	}
 	vec4 base = has_albedo_texture ? texture(albedo_texture, UV) : fallback_color;
 	// GK3 alpha-test transparency (magenta texels decode to alpha 0).
 	if (base.a < alpha_scissor) {

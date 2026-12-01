@@ -44,6 +44,68 @@ static func load_score_table(exe_path: String) -> Dictionary:
 		table[label.to_lower()] = points
 	return table
 
+# SysFunc registration records (evidence: analysis doc, "SysFunc registration
+# records"): 300 records in .data between VA 0x6f1294 and 0x6f5754. Each starts
+# with a name pointer and a signature pointer, e.g. "CallSheep" +
+# "CallSheep(string sheepFileName, string functionName)"; non-void signatures
+# start with the return type ("int GetScore()"). The dword at +12 has bit 0 set
+# exactly for the functions gengine marks WAITABLE (hypothesis, checked on a
+# sample: CallSheep/WalkTo/StartAnimation/StartVoiceOver/SetTimerSeconds/Call
+# set; SetFlag/CutToCameraAngle/GetScore/IsCurrentTime clear).
+const SYSFUNC_RECORDS_START_VA := 0x6f1200
+const SYSFUNC_RECORDS_END_VA := 0x6f5800
+
+# Returns { name(lowercase): { name, return_type, arg_types: Array[int], waitable } }
+# with types 0=void 1=int 2=float 3=string, or {} if the exe can't be read.
+static func load_sysfunc_signatures(exe_path: String) -> Dictionary:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	var pe := _parse_pe(exe) if not exe.is_empty() else {}
+	if pe.is_empty():
+		push_warning("GK3ExeTables: can't read %s" % exe_path)
+		return {}
+	var start := _va_to_offset(pe, SYSFUNC_RECORDS_START_VA)
+	var end := _va_to_offset(pe, SYSFUNC_RECORDS_END_VA)
+	if start < 0 or end < 0:
+		return {}
+	var type_ids := { "void": 0, "int": 1, "float": 2, "string": 3 }
+	# Type words are matched case-insensitively and the space after them is
+	# optional: the exe has "CallSceneFunction(String parameter)" and
+	# "SetBoundaryMap(..., float offsetX, floatOffsetY)".
+	var sig_re := RegEx.create_from_string("^(?:((?i:int|float|string)) )?([A-Za-z][A-Za-z0-9_]*)\\(((?:(?i:int|float|string) ?[A-Za-z0-9_]+(?:, )?)*)\\)$")
+	var table := {}
+	var o := start
+	while o + 16 <= end:
+		var name := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(o)), 64)
+		if name.is_empty() or not name.is_valid_ascii_identifier():
+			o += 4
+			continue
+		var signature := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(o + 4)), 200)
+		var m := sig_re.search(signature)
+		if m == null or m.get_string(2) != name:
+			o += 4
+			continue
+		var arg_types := []
+		for arg in m.get_string(3).split(", ", false):
+			var lower := arg.to_lower()
+			for type_word in ["string", "float", "int"]:
+				if lower.begins_with(type_word):
+					arg_types.append(type_ids[type_word])
+					break
+		var return_type: int = type_ids[m.get_string(1).to_lower()] if m.get_string(1) != "" else 0
+		table[name.to_lower()] = {
+			"name": name,
+			"return_type": SYSFUNC_RETURN_OVERRIDES.get(name.to_lower(), return_type),
+			"arg_types": arg_types,
+			"waitable": (exe.decode_u32(o + 12) & 1) != 0,
+		}
+		o += 4
+	return table
+
+# Records whose exe signature says void although shipped data uses the result.
+# IsActiveInvItem: CHU_ALL.NVC [LOGIC] compares it with == 0; gengine registers
+# it as int (SheepAPI_Inventory.cpp).
+const SYSFUNC_RETURN_OVERRIDES := { "isactiveinvitem": 1 }
+
 # GK3.exe sits next to the Data folder in the GOG install.
 static func exe_path_for_data_dir(data_dir: String) -> String:
 	return data_dir.trim_suffix("/").trim_suffix("\\").get_base_dir().path_join("GK3.exe")

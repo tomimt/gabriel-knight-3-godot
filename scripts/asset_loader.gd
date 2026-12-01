@@ -344,21 +344,44 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 	result["ok"] = true
 	return result
 
+# Evaluates SIF section conditions ("{IsCurrentTime(\"110a\")}") -> bool. Set by
+# the scene logic once the Sheep runtime is up; without it every section counts
+# as active.
+var sif_condition_evaluator := Callable()
+
+# Sections may be conditional: [MODELS={IsCurrentTime("202p")}]. Lines in a section
+# whose condition is false are skipped, so later met [GENERAL] blocks override
+# earlier ones (e.g. scene=r25_m at 110A). [ACTIONS] lines list NVC files.
 func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "default_room_camera": ""}
+	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "default_room_camera": "", "actions": []}
 	if data.is_empty():
 		return result
 
 	var text = _byte_array_to_safe_ascii(data)
 	var lines = text.split("\n")
 	var section = ""
+	var section_active = true
 
 	for raw_line in lines:
-		var line = raw_line.strip_edges()
+		var line = _strip_sif_comment(raw_line).strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
 		if line.begins_with("[") and line.ends_with("]"):
-			section = _canonical_sif_section_name(line.substr(1, line.length() - 2))
+			var header = line.substr(1, line.length() - 2)
+			var condition = ""
+			var condition_at = header.find("={")
+			if condition_at >= 0:
+				condition = header.substr(condition_at + 1).strip_edges()
+				header = header.substr(0, condition_at)
+			section = _canonical_sif_section_name(header)
+			section_active = condition == "" or not sif_condition_evaluator.is_valid() or bool(sif_condition_evaluator.call(condition))
+			continue
+		if not section_active:
+			continue
+		if section == "actions":
+			var nvc_name = line.split(",", false)[0].strip_edges()
+			if nvc_name != "" and not result["actions"].has(nvc_name.to_upper()):
+				result["actions"].append(nvc_name.to_upper())
 			continue
 
 		var separator = line.find("=")
@@ -439,6 +462,15 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 
 	result["ok"] = true
 	return result
+
+static func _strip_sif_comment(line: String) -> String:
+	var in_string = false
+	for i in range(line.length() - 1):
+		if line[i] == "\"":
+			in_string = not in_string
+		elif not in_string and line[i] == "/" and line[i + 1] == "/":
+			return line.substr(0, i)
+	return line
 
 func _canonical_sif_section_name(raw_section: String) -> String:
 	var section_name = raw_section.strip_edges().to_lower()
@@ -737,15 +769,27 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	if name_count > 100000 or vertex_count > 1000000 or uv_count > 1000000 or vertex_index_count > 3000000 or polygon_count > 1000000:
 		return result
 
-	cursor += name_count * 32
+	# Object names (32 bytes each): BSP objects are what SIF "scene"/"HitTest" models
+	# refer to (e.g. r25bed01, gabeswindow_hittest); each surface names its object.
+	var object_names = PackedStringArray()
+	for name_index in range(name_count):
+		if cursor + 32 > data.size():
+			return result
+		var raw_object_name = data.slice(cursor, cursor + 32)
+		var object_null = raw_object_name.find(0)
+		if object_null >= 0:
+			raw_object_name = raw_object_name.slice(0, object_null)
+		object_names.append(raw_object_name.get_string_from_ascii().strip_edges())
+		cursor += 32
 	var surface_names = []
 	# Per surface (gengine BSP::ParseFromData): object index, 32-byte texture name,
 	# lightmap UV offset (vec2), lightmap UV scale (vec2), unknown float, flags.
 	var surface_lightmaps = []
 	for surface_index in range(surface_count):
-		cursor += 4
-		if cursor + 32 + 24 > data.size():
+		if cursor + 4 + 32 + 24 > data.size():
 			return result
+		var surface_object = _read_u32_le(data, cursor)
+		cursor += 4
 		var raw_surface_name = data.slice(cursor, cursor + 32)
 		var null_index = raw_surface_name.find(0)
 		if null_index >= 0:
@@ -756,6 +800,7 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 			"offset": Vector2(data.decode_float(cursor), data.decode_float(cursor + 4)),
 			"scale": Vector2(data.decode_float(cursor + 8), data.decode_float(cursor + 12)),
 			"flags": _read_u32_le(data, cursor + 20),
+			"object": surface_object,
 		})
 		cursor += 8 + 8 + 4 + 4
 	cursor += node_count * 16
@@ -876,6 +921,7 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	result["surface_indices"] = surface_indices
 	result["surface_names"] = surface_names
 	result["surface_lightmaps"] = surface_lightmaps
+	result["object_names"] = object_names
 	result["light_count"] = result["lights"].size()
 	result["polygon_count"] = polygon_count
 	return result
@@ -913,9 +959,10 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 		return result
 	var mul_name = lightmap_asset_name.get_basename() + ".MUL" if lightmap_asset_name != "" else ""
 
-	# v2: meshes carry lightmap UV2s and the scene's lightmap atlas.
+	# v3: meshes carry lightmap UV2s, the lightmap atlas, and BSP object ids in
+	# vertex COLOR (r + g*256, see _build_mesh_from_geometry).
 	var cache_key = bsp_asset_name + ("__" + mul_name if mul_name != "" else "")
-	var cache_path = _cache_file_path("meshes_v2", cache_key)
+	var cache_path = _cache_file_path("meshes_v3", cache_key)
 	var cached = _load_cached_resource(cache_path)
 	if cached != null and cached.mesh != null:
 		return {
@@ -924,6 +971,7 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 			"surface_texture_names": Array(cached.surface_texture_names),
 			"lights": _lights_from_cache(cached),
 			"lightmap_atlas": cached.lightmap_atlas,
+			"object_names": cached.object_names,
 			"polygon_count": cached.polygon_count,
 			"vertex_count": cached.vertex_count,
 			"triangle_count": cached.triangle_count,
@@ -950,6 +998,7 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 		"surface_texture_names": built["surface_texture_names"],
 		"lights": geometry.get("lights", []),
 		"lightmap_atlas": atlas.get("image", null),
+		"object_names": geometry.get("object_names", PackedStringArray()),
 		"polygon_count": geometry.get("polygon_count", 0),
 		"vertex_count": geometry.get("vertices", PackedVector3Array()).size(),
 		"triangle_count": geometry.get("indices", PackedInt32Array()).size() / 3,
@@ -1066,6 +1115,7 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 		var out_uvs = PackedVector2Array()
 		var out_uv2s = PackedVector2Array()
 		var out_normals = PackedVector3Array()
+		var out_colors = PackedColorArray()
 		var out_indices = PackedInt32Array()
 		for source_surface_index in group["surfaces"]:
 			var lm = lightmap_info[source_surface_index] if source_surface_index < lightmap_info.size() else {}
@@ -1076,6 +1126,8 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 				rect = rects[source_surface_index]
 			var offset: Vector2 = lm.get("offset", Vector2.ZERO)
 			var scale: Vector2 = lm.get("scale", Vector2.ONE)
+			var object_index = int(lm.get("object", 0))
+			var object_color = Color((object_index & 255) / 255.0, ((object_index >> 8) & 255) / 255.0, 0.0, 1.0)
 			var remap = {}
 			for index in geometry["surface_indices"][source_surface_index]:
 				if not remap.has(index):
@@ -1085,6 +1137,7 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 					out_uvs.append(uv)
 					if has_normals:
 						out_normals.append(normals[index])
+					out_colors.append(object_color)
 					if atlas_image != null:
 						var local = Vector2(0.5, 0.5)
 						if use_lightmap:
@@ -1099,6 +1152,7 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 			surface_arrays[Mesh.ARRAY_TEX_UV2] = out_uv2s
 		if has_normals:
 			surface_arrays[Mesh.ARRAY_NORMAL] = out_normals
+		surface_arrays[Mesh.ARRAY_COLOR] = out_colors
 		surface_arrays[Mesh.ARRAY_INDEX] = out_indices
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
 		surface_texture_names.append(group.get("texture_name", ""))
@@ -1138,6 +1192,7 @@ func _store_scene_mesh_cache(cache_path: String, result: Dictionary) -> void:
 	cache_resource.vertex_count = int(result.get("vertex_count", 0))
 	cache_resource.triangle_count = int(result.get("triangle_count", 0))
 	cache_resource.lightmap_atlas = result.get("lightmap_atlas", null)
+	cache_resource.object_names = PackedStringArray(result.get("object_names", PackedStringArray()))
 	_store_cached_resource(cache_path, cache_resource)
 
 # Decodes a GK3 .MOD character/prop model: one or more mesh blocks, each with

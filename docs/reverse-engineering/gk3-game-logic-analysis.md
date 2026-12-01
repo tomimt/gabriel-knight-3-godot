@@ -75,6 +75,34 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
   - `SetFlag` (0x50be6a) -> `FUN_004acd46`: name -> index via `FUN_004af8da`, then
     `FUN_00492b1f(index)` sets the bit; returns true if the flag name is unknown.
   - `CallSheep` (0x50b867) -> `FUN_004abf91(file, func, arg, wait?, 0)`.
+- **Full table (2026-12-01):** 302 records between VA 0x6f1294 and 0x6f5754, found by
+  scanning for (name ptr, signature ptr) pairs whose signature parses and names the
+  same function. Observed fields: +8 impl ptr, +12 flags, +20 return type
+  (0 void, 1 int), +24 arg count, +28.. arg types (1 int, 2 float, 3 string).
+  - Signature strings omit the return type for void functions
+    (`CallSheep(string sheepFileName, string functionName)` vs `int GetScore()`).
+  - Quirks: `CallSceneFunction(String parameter)` (capital S),
+    `SetBoundaryMap(..., float offsetX, floatOffsetY)` (missing space),
+    `IsActiveInvItem(string itemName)` registered void although CHU_ALL.NVC
+    [LOGIC] compares its result (gengine treats it as int; the port follows).
+  - Flags +12 bit 0 is set exactly for functions gengine marks WAITABLE on the
+    sample checked (CallSheep, Call, WalkTo, StartAnimation, StartVoiceOver,
+    SetTimerSeconds set; SetFlag, CutToCameraAngle, GetScore, IsCurrentTime clear):
+    59 of 302 are waitable by this reading. Hypothesis — confirm in Ghidra.
+  - Every sysfunc imported by the shipped .shp files is in the table.
+  - Read at runtime by `scripts/gk3_exe_tables.gd` for the Sheep compiler.
+
+### Original Sheep compiler conventions (from shipped bytecode)
+
+- Int arguments for float parameters are converted after all arguments are pushed
+  and before the argument count, deepest first: `SetTimerSeconds(2)` ->
+  `PushI 2; IToF 0; PushI 1; CallSysV`; `LookitPoint(s,f,f,f,s,f)` with int literals
+  -> `IToF 4; IToF 3; IToF 2; IToF 0`. (464 IToF in shipped code, all of this form;
+  gengine's builder emits none for arguments.)
+- No shipped script does int/float arithmetic, so the original's conversion slot
+  for binary operators is unknown (gengine's looks reversed).
+- Functions end with an implicit ReturnV plus four SitnSpin.
+- NVC/SIF Sheep fragments use `yield;` (DIN106P.NVC), a statement gengine's lexer lacks.
 
 ### Flag system (FlagSet)
 
@@ -123,6 +151,21 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
   verified by parsing all 224 compiled scripts with consistent field alignment.
 - `GK3.SHP` in core.brn is uncompiled Sheep source (Sierra's barn-layout build
   script), not bytecode; the game doesn't run it.
+
+### Scene data conventions (verified in the port, 2026-12-01)
+
+- BSP: after the header, `nameCount` x 32-byte object names (e.g. `r25bed01`,
+  `gabeswindow_hittest`); each surface record starts with a u32 object index into
+  that list. SIF `type=scene`/`HitTest` models refer to these names.
+- Lightmaps are per scene asset, not per BSP: `R25_A.SCN` -> `R25_A.MUL`
+  (_A/_E/_M/_N = times of day); the SIF picks the scene asset with conditional
+  `[GENERAL={...}] scene=...` blocks.
+- Headings: 0 faces +Z (LBY `FR_RC1` heading 0 walks into the lobby, `TO_RC1`
+  heading 180 faces the RC1 door). Actor models face -Z in model space.
+- Camera `angle={yaw, pitch}`: yaw 0 looks along +Z; positive pitch looks down
+  (left-handed). R25 `START` (-46.97, 0.90) frames Gabriel at position START.
+- Props' .MOD geometry is in world space; unpositioned actors' .MOD poses are
+  too (LBY Emilio's model at the origin sits in his lobby chair).
 
 ### Score event table (static data, found 2026-12-01)
 

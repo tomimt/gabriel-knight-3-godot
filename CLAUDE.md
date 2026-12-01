@@ -65,10 +65,13 @@ in `D:\tools\work\batch-NNN.json` → `out-NNN.json`). Ghidra cold start is ~5 m
 queries aggressively. Raw evidence files are listed in the analysis doc.
 
 ## Current focus
-Phase 2 (Sheep) is done: `sheep_script.gd` → `sheep_vm.gd` → `sheep_api.gd`. Next is Phase 3,
-running a location's Sheep on scene load in the interpreter. Shipped scripts import 139
-sysfuncs; 47 are implemented, and the rest (animation, camera, dialogue, walking) need the
-scene runtime. `tests/test_sheep_api_real.gd` prints which unimplemented ones are called most.
+Phases 2 and 3 core are done: Sheep parse/VM/API, plus `sheep_compiler.gd` (runtime Sheep
+source in NVC/SIF), `action_manager.gd` (NVC actions) and `scene_logic.gd` (SIF conditions,
+action sets, SCENE:ENTER, Sheep-driven location/time changes), wired into `interpreter.gd`.
+Open Phase 3 items are in the roadmap (approaches, hiding SIF-hidden BSP objects, timeblock
+screen). The biggest remaining gap is the ~92 unimplemented sysfuncs (animation, camera,
+dialogue, walking); scene scripts already call them. `tests/test_sheep_api_real.gd` prints
+which are called most.
 
 Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime
 from the user's exe (`gk3_exe_tables.gd`); don't commit extracted game data.

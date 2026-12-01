@@ -14,3 +14,5 @@ class_name GK3SceneMeshCache
 # Scene lightmaps packed into one atlas; the mesh's UV2 indexes into it. Null if
 # the scene has no .MUL lightmap file.
 @export var lightmap_atlas: Image
+# BSP object names, indexed by the object id stored in vertex COLOR (r + g*256).
+@export var object_names: PackedStringArray = PackedStringArray()

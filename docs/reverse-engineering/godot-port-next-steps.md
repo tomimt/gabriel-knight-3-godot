@@ -112,13 +112,83 @@ Variables, Functions, Code, line numbers).
 
 ## Phase 3 — Scene logic integration
 
-- [ ] Run a location's init Sheep on scene load: R25 day-1 uses `r25.shp` etc.
-  The port already loads `R25` / `110A`; locate the matching .shp via the BRN index
-  (`asset_loader.find_asset`).
-- [ ] Noun/verb interaction: click on an entity proxy -> look up its noun -> run the
-  noun's Sheep `verb$` handlers; fall back to default responses on miss.
-- [ ] Timeblock transitions: when scripts complete the required actions, advance
-  `game_progress.current_timeblock` and reload the scene with the new timeblock SIF.
+Finding: scene logic is not "run r25.shp on load". NVC action scripts, NVC
+[LOGIC] cases and SIF section conditions are Sheep *source* that GK3 compiles at
+runtime, so a Sheep compiler was the prerequisite.
+
+- [x] `scripts/sheep_compiler.gd` — Sheep source -> SheepScript (`class_name SheepCompiler`)
+  - Grammar/codegen from gengine sheep.l/sheep.yy/SheepScriptBuilder; argument
+    conversion matches the original compiler's shipped output (IToF after all args
+    are pushed, deepest first); `yield;` statement (used by DIN106P.NVC, missing
+    from gengine's lexer); eval husk for conditions (n$/v$).
+  - Signatures: all 302 SysFunc records read from GK3.exe at runtime
+    (`GK3ExeTables.load_sysfunc_signatures`), see analysis doc.
+  - Tested: `tests/test_sheep_compiler.gd` — 36 checks, 0 failures.
+  - Integration: `tests/test_sheep_compiler_real.gd` — every runtime fragment in
+    the game compiles: 6,042 NVC scripts, 1,286 [LOGIC] cases, 981 SIF conditions.
+- [x] `scripts/action_manager.gd` — NVC action sets (`class_name GK3ActionManager`)
+  - NVC parsing (commas inside scripts, missing '}' repair), timeblock ranges from
+    names (HAL_ALL / HAL_12ALL / HAL110A04P / HAL106P), built-in cases (ALL,
+    GABE_ALL, 1ST_TIME, OTR_TIME, TIME_BLOCK(_OVERRIDE), DIALOGUE_TOPICS_LEFT...),
+    custom [LOGIC] cases, gengine's priority order and custom-case tie-breaks,
+    one action at a time, topic/chat counts on finish.
+  - Tested: `tests/test_action_manager.gd` — 34 checks, 0 failures.
+- [x] SIF conditions: `asset_loader.decode_gk3_sif` parses `[SECTION={cond}]`
+  headers and skips blocks whose condition is false (it used to mangle them and
+  drop every conditional block); collects [ACTIONS].
+  - The scene variant now comes from the SIF: R25 at 110A loads `R25_M.SCN`
+    (morning lightmaps) instead of the guessed `R25_A`. R25 shows 58 models at
+    110A instead of 37.
+- [x] Scene enter (`scripts/scene_logic.gd`, `class_name GK3SceneLogic`): sets time and
+  location before SIFs are read, loads action sets in gengine order (inventory ->
+  general SIF if for timeblock -> timeblock SIF -> global), bumps the ego's
+  location count, runs SCENE:ENTER. R25 110A plays `TIME_BLOCK_START`
+  (`wait CallSheep("r25_all", "DoYawnScene$")`) on the first visit.
+- [x] Noun/verb interaction (minimal): clicking an entity proxy opens a verb menu with
+  the verbs that have a valid action now; choosing one runs it (e.g. DRESSER:OPEN
+  -> case DRESSER_CLOSED -> `R25_ALL:OpenCloset$`).
+- [x] Location/timeblock changes from Sheep: `SetLocation`/`SetTime` stop the scene's
+  threads, reload the scene and release the caller (R25 -> HAL via HALL_DOOR:OPEN;
+  `SetTime("102P")` reloads HAL with the 102P action sets).
+- [ ] Approaches (walk to `target` before an action runs), verb icons/action bar
+  layout, topic bar and `talkTo` chaining.
+- [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
+  - BSP object names and each surface's object index are parsed; the object id is
+    baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
+    discards hidden objects via a mask texture — no mesh split needed.
+  - SIF models: `type=scene` = visible/clickable BSP object, `hidden` = neither;
+    `type=HitTest` = never drawn, clickable unless hidden (gengine
+    Scene::CreateSceneModel). Walk collision is rebuilt from visible non-hit-test
+    geometry. Fixes the light-blue box above R25's wardrobe; R25 at 110A shows
+    the made bed and hides the sheet-only/unmade variants.
+  - Clicking: a CPU ray pick over clickable objects (BSP triangles and prop/actor
+    triangles) opens the verb menu; floor clicks still walk.
+  - Tested: `tests/test_scene_objects.gd` — 17 checks, 0 failures.
+- [x] Actors and props at their GK3 locations
+  - Props/gas props render their own .MOD, which is authored in world space
+    (gengine GKProp sets no position). Actors stand at their SIF `pos=` position
+    with its heading; actors without a position keep their authored world-space
+    pose (LBY Emilio seated in his chair). World-space nodes are children of
+    BSPPreview, so GK3 coordinates/headings apply directly.
+  - Conventions verified in R25/LBY renders: heading 0 = +Z (LBY FR_RC1 = 0 enters
+    the lobby, TO_RC1 = 180 faces the door); models face -Z in model space (gengine:
+    "actors face +Z, but their models face -Z"), so placed actor meshes turn 180°.
+  - Sysfuncs: InitEgoPosition (also cuts to the position's camera), SetActorPosition,
+    ShowModel/HideModel, ShowSceneModel/HideSceneModel, Enable/DisableHitTestModel,
+    DoesSceneModelExist, IsSceneModelVisible. R25 110A: PlaceEgo$ puts Gabriel at
+    START framed by the START camera; LBY from R25: Gabriel at FR_RC1, Jean behind
+    the front desk, Emilio seated.
+  - Fixed along the way: floor snapping cast from far above and put Gabriel on the
+    ceiling/roof (now casts from just above the position, also per frame); the
+    player capsule was half sunk into the floor; SIF camera yaw was off by 180°
+    (GK3 yaw 0 looks along +Z; Godot yaw = PI - yaw after the X mirror).
+- [ ] Animations: `initanim=` on props (e.g. r25chair `gabR25sit` puts the chair in
+  place), idle/walk GAS fidgets, StartAnimation; actors currently show their static
+  .MOD pose.
+- [ ] Timeblock screen and end-of-timeblock flow (gengine EndCurrentTimeblock /
+  StartTimeblock); currently SetTime switches directly.
+- [ ] The 84 unimplemented sysfuncs (animation, camera, dialogue, walking, sound)
+  — scripts already reach them, e.g. StartAnimation, CutToCameraAngle, WalkTo.
 
 ## Phase 4 — Dialogue + cinematics hooks
 

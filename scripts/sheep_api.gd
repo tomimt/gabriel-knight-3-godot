@@ -38,6 +38,10 @@ signal verb_modal_changed(is_modal: bool)
 signal verb_cancel_changed(allowed: bool)
 signal inventory_requested(show: bool)
 signal inventory_inspect_requested(item: String)  # "" = uninspect
+# Scene objects (handled by the interpreter): ego/actor placement and model visibility.
+signal actor_position_requested(actor: String, position: String, init_ego: bool)
+signal model_visibility_requested(model: String, visible: bool)
+signal hit_test_enable_requested(model: String, enabled: bool)
 
 # gengine tags threads with layer names; scene changes stop the top layer's threads.
 const GLOBAL_TAG := "Global"
@@ -53,6 +57,10 @@ var top_layer_tag := "Scene"
 var time_multiplier := 1.0
 var verb_modal := false
 var verb_cancel_allowed := false
+# Set by the UI while the inventory (or inventory inspect) screen is on top.
+var inventory_showing := false
+# (query: "exists" | "visible", model name) -> bool, answered by the scene.
+var scene_model_query := Callable()
 
 # name -> SheepScript. Override script_loader to load from somewhere else.
 var script_loader := Callable()
@@ -210,6 +218,16 @@ func _register_all() -> void:
 	r.call("IsCurrentEgo", func(actor: String) -> int: return 1 if progress.is_ego(actor) else 0)
 	r.call("GetEgoName", func() -> String: return _ego())
 	r.call("CallSceneFunction", _call_scene_function, true)
+	r.call("InitEgoPosition", func(position: String) -> void: actor_position_requested.emit("", position, true))
+	r.call("SetActorPosition", func(actor: String, position: String) -> void: actor_position_requested.emit(actor, position, false))
+	r.call("ShowModel", func(model: String) -> void: model_visibility_requested.emit(model, true))
+	r.call("HideModel", func(model: String) -> void: model_visibility_requested.emit(model, false))
+	r.call("ShowSceneModel", func(model: String) -> void: model_visibility_requested.emit(model, true))
+	r.call("HideSceneModel", func(model: String) -> void: model_visibility_requested.emit(model, false))
+	r.call("EnableHitTestModel", func(model: String) -> void: hit_test_enable_requested.emit(model, true))
+	r.call("DisableHitTestModel", func(model: String) -> void: hit_test_enable_requested.emit(model, false))
+	r.call("DoesSceneModelExist", func(model: String) -> int: return 1 if _query_scene("exists", model) else 0)
+	r.call("IsSceneModelVisible", func(model: String) -> int: return 1 if _query_scene("visible", model) else 0)
 	# Inventory (SheepAPI_Inventory.cpp)
 	r.call("DoesEgoHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(_ego(), item) else 0)
 	r.call("DoesGabeHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(GABRIEL, item) else 0)
@@ -223,6 +241,7 @@ func _register_all() -> void:
 	r.call("HideInventory", func() -> void: inventory_requested.emit(false))
 	r.call("InventoryInspect", func(item: String) -> void: inventory_inspect_requested.emit(item))
 	r.call("InventoryUninspect", func() -> void: inventory_inspect_requested.emit(""))
+	r.call("IsTopLayerInventory", func() -> int: return 1 if inventory_showing else 0)
 
 static func _eq(a: String, b: String) -> int:
 	return 1 if a.nocasecmp_to(b) == 0 else 0
@@ -233,6 +252,9 @@ static func _eq(a: String, b: String) -> int:
 func _with_dollar(function_name: String) -> String:
 	# GK3 data is inconsistent about the '$' suffix (gengine CallSheep; GK3.exe FUN_004abf91).
 	return function_name if function_name.is_empty() or function_name.ends_with("$") else function_name + "$"
+
+func _query_scene(what: String, model: String) -> bool:
+	return bool(scene_model_query.call(what, model)) if scene_model_query.is_valid() else false
 
 func _get_current_sheep_name() -> String:
 	var script := vm.get_current_script()

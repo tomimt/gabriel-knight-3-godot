@@ -54,6 +54,18 @@ var current_scene_is_interior = false
 var cached_mul_textures = []
 var cached_mul_asset_name = ""
 var current_lightmap_asset_name = ""
+var current_data_dir = ""
+# Sheep runtime for SIF conditions, NVC actions and scene enter (scene_logic.gd).
+var scene_logic: GK3SceneLogic = null
+# BSP objects + props/actors of the current scene (visibility, picking, collision).
+var scene_objects: GK3SceneObjects = null
+# SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
+var scene_positions = {}
+# Non-ego actors by UPPER noun -> Node3D under BSPPreview (GK3 world space).
+var scene_actor_nodes = {}
+var ego_noun = ""
+# SIF cameras of the current scene by UPPER name (positions refer to them).
+var scene_cameras_by_name = {}
 var cached_surface_light_colors = {}
 var unresolved_position_labels = {}
 var proxy_rotation_pivot = Vector3.ZERO
@@ -135,6 +147,7 @@ func _ready():
 		if data_dir.ends_with("/"):
 			data_dir = data_dir.substr(0, data_dir.length() - 1)
 		print("Loading game data from normalized: %s" % data_dir)
+		current_data_dir = data_dir
 		result_data = await load_game_folder_incremental(data_dir)
 		_print_data_summary(result_data)
 	if result_data.get("ok", false):
@@ -166,6 +179,7 @@ func _ready():
 		data_dir = data_dir.substr(0, data_dir.length() - 1)
 
 	print("Loading game data from normalized: %s" % data_dir)
+	current_data_dir = data_dir
 	result_data = await load_game_folder_incremental(data_dir)
 	_print_data_summary(result_data)
 	current_result_data = result_data
@@ -235,11 +249,30 @@ func _handle_scene_left_click() -> void:
 	query.collision_mask = 1
 	query.exclude = [player_body.get_rid()]
 	var result = space_state.intersect_ray(query)
+	# Objects first (GK3: click an object -> verb bar, click the floor -> walk).
+	var picked = _pick_scene_object(ray_origin, ray_end - ray_origin, result)
+	if not picked.is_empty():
+		print("Picked %s (noun %s)" % [picked.name, picked.noun])
+		_show_verb_menu(str(picked.noun))
+		return
 	if result.is_empty():
 		return
 	var target: Vector3 = result.get("position", Vector3.ZERO)
 	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(target))
 	player_body.walk_to(target)
+
+# Ray (preview space, parametric over `ray`) -> nearest clickable scene object,
+# not hidden behind the first solid hit. GK3SceneObjects works in world space.
+func _pick_scene_object(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary) -> Dictionary:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if scene_objects == null or bsp_node == null:
+		return {}
+	var max_t = INF
+	if not solid_hit.is_empty():
+		# Small tolerance: a visible object is both the solid hit and the pick.
+		max_t = (solid_hit.position - ray_origin).dot(ray) / ray.length_squared() + 0.01
+	var to_world = bsp_node.global_transform.affine_inverse()
+	return scene_objects.pick(to_world * ray_origin, to_world.basis * ray, max_t)
 
 func _ingame_menu_visible() -> bool:
 	var menu = get_node_or_null("IngameMenu") as Control
@@ -375,7 +408,13 @@ func _ground_player_body() -> void:
 	if scene_floor_faces.is_empty():
 		return
 	var world_xz = _preview_to_world_xz(player_body.position)
-	var floor_y_world = _raycast_floor_height(world_xz.x, world_xz.y)
+	# Cast from just above the feet: from far above it would land on the ceiling/roof.
+	var from_y = 100000.0
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node != null:
+		var feet_world = bsp_node.transform.affine_inverse() * (player_body.position - Vector3(0.0, player_body.ground_offset, 0.0))
+		from_y = feet_world.y + FLOOR_SNAP_ABOVE
+	var floor_y_world = _raycast_floor_height(world_xz.x, world_xz.y, from_y)
 	if floor_y_world == null:
 		return
 	var floor_y_preview = _world_floor_height_to_preview(floor_y_world)
@@ -573,6 +612,17 @@ func _find_scene_key_for_start_location(scene_keys: Array) -> String:
 	return ""
 
 func _resolve_scene_asset_name(result_data: Dictionary, scene_key: String) -> String:
+	# The SIFs choose the scene variant (and so its lightmaps): R25 at 110A is
+	# scene=r25_m. The timeblock SIF overrides the general one.
+	var location_key = _resolve_state_location_for_scene(result_data, scene_key)
+	for sif_name in [location_key + start_timeblock + ".SIF", location_key + ".SIF"]:
+		if asset_loader.find_asset(result_data, sif_name).is_empty():
+			continue
+		var sif_scene = str(asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, sif_name)).get("scene", "")).strip_edges()
+		if sif_scene != "":
+			var sif_scene_asset = sif_scene.get_basename().to_upper() + ".SCN"
+			if not asset_loader.find_asset(result_data, sif_scene_asset).is_empty():
+				return sif_scene_asset
 	var candidates = [scene_key + ".SCN", scene_key + "_A.SCN", scene_key + "_B.SCN"]
 	for candidate in candidates:
 		if not asset_loader.find_asset(result_data, candidate).is_empty():
@@ -631,6 +681,10 @@ func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
 	_clear_scene_preview_nodes()
 	current_scene_is_interior = false
 	var active_location_key = _resolve_state_location_for_scene(result_data, current_scene_key)
+	# Time and location must be set before SIFs are read: their conditions query them.
+	_ensure_scene_logic(result_data)
+	if scene_logic != null:
+		scene_logic.begin_scene(active_location_key, start_timeblock)
 	var selected_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
 	var scene_entry = asset_loader.find_asset(result_data, selected_scene_asset)
 	if not scene_entry.is_empty():
@@ -644,12 +698,14 @@ func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
 			_show_scene_playable_state(result_data, report, current_scene_key)
 			_show_scene_skybox(result_data, report, selected_scene_asset)
 			_show_scene_audio(result_data, report, active_location_key)
+			_enter_scene_logic(result_data, report, active_location_key)
 			return
 	_apply_scene_lighting_profile({})
 	_show_first_bsp(result_data, report, current_scene_key, _resolve_scene_asset_name(result_data, current_scene_key))
 	_show_scene_playable_state(result_data, report, current_scene_key)
 	_show_scene_skybox(result_data, report, _resolve_scene_asset_name(result_data, current_scene_key))
 	_show_scene_audio(result_data, report, active_location_key)
+	_enter_scene_logic(result_data, report, active_location_key)
 
 func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene_asset_name: String) -> void:
 	var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
@@ -693,6 +749,9 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 
 	current_lightmap_asset_name = scene_asset_name.get_basename() + ".MUL" if scene_asset_name != "" else ""
 	var mesh: ArrayMesh = mesh_bundle["mesh"]
+	# Named BSP objects (beds, doors, hit tests): visibility mask + picking.
+	scene_objects = GK3SceneObjects.new()
+	scene_objects.setup(mesh, mesh_bundle.get("object_names", PackedStringArray()))
 	var surface_texture_names: Array = mesh_bundle["surface_texture_names"]
 	scene_floor_faces = mesh.get_faces()
 	var surface_materials = []
@@ -711,7 +770,10 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 		if material.albedo_texture != null:
 			textured_surface_count += 1
 		if lightmap_texture != null:
-			surface_materials.append(_create_lightmapped_material(material.albedo_texture, lightmap_texture))
+			var lightmapped = _create_lightmapped_material(material.albedo_texture, lightmap_texture)
+			lightmapped.set_shader_parameter("object_hidden_mask", scene_objects.mask_texture)
+			lightmapped.set_shader_parameter("use_object_mask", true)
+			surface_materials.append(lightmapped)
 		else:
 			surface_materials.append(material)
 	var instance = MeshInstance3D.new()
@@ -777,7 +839,7 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 	var location_key = _resolve_state_location_for_scene(result_data, scene_key)
 	var general_sif = asset_loader.find_asset(result_data, location_key + ".SIF")
 	var timeblock_sif = asset_loader.find_asset(result_data, location_key + start_timeblock + ".SIF")
-	var scene_asset_name = location_key + "_A.SCN"
+	var scene_asset_name = _resolve_scene_asset_name(result_data, location_key)
 	var scene_asset = asset_loader.find_asset(result_data, scene_asset_name)
 	var general_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
 	var timeblock_info = {"actors": [], "models": [], "positions": {}, "cameras": []}
@@ -809,6 +871,7 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
 		var selected_room_camera = _select_initial_room_camera(general_info, timeblock_info)
 		proxy_rotation_pivot = _transform_to_preview_space(selected_room_camera.get("pos", Vector3.ZERO))
+		_apply_scene_object_states(general_info, timeblock_info)
 		_instantiate_sif_entities(general_info, timeblock_info)
 		_apply_initial_scene_camera(general_info, timeblock_info)
 		var parsed_room_cameras = general_info.get("room_cameras", []) + timeblock_info.get("room_cameras", [])
@@ -893,82 +956,224 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 				material.normal_texture = normal_texture
 	return material
 
+# Spawns the scene's actors and props where GK3 puts them (gengine Scene::Load,
+# GKActor::Init, GKProp):
+#   - actors stand at their SIF pos= position with its heading; the ego is the
+#     physics-driven player, other actors are meshes in GK3 world space,
+#   - props/gas props render their own .MOD geometry, which is authored in world
+#     space (no position needed),
+#   - scene/HitTest models are BSP objects (see _apply_scene_object_states), so
+#     they get no proxy: clicks on them are resolved by GK3SceneObjects.pick().
+# World-space nodes are children of BSPPreview, whose transform maps GK3 world
+# coordinates to preview space (offset, scale, X mirror).
 func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	var old_entities = get_node_or_null("SIFProxyRoot")
 	if old_entities:
 		old_entities.queue_free()
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node != null:
+		var old_world = bsp_node.get_node_or_null("SceneEntities")
+		if old_world != null:
+			old_world.free()
 	player_body = null
+	scene_actor_nodes.clear()
+	ego_noun = ""
 	var entity_root = Node3D.new()
 	entity_root.name = "SIFProxyRoot"
 	add_child(entity_root)
-	var gabriel_proxy: Node3D = null
-	var dresser_proxy: Node3D = null
-	var bed_proxy: Node3D = null
+	var world_root = Node3D.new()
+	world_root.name = "SceneEntities"
+	if bsp_node != null:
+		bsp_node.add_child(world_root)
 
 	var positions = general_info.get("positions", {}).duplicate()
 	positions.merge(timeblock_info.get("positions", {}), true)
+	scene_positions.clear()
+	for label in positions:
+		scene_positions[_normalize_position_label(label)] = positions[label]
+	scene_cameras_by_name.clear()
+	for camera_entry in general_info.get("cameras", []) + general_info.get("room_cameras", []) + timeblock_info.get("cameras", []) + timeblock_info.get("room_cameras", []):
+		scene_cameras_by_name[str(camera_entry.get("name", "")).to_upper()] = camera_entry
 	var positions_lookup = _build_position_lookup(positions)
 
-	var actor_index = 0
 	var ego_spawned = false
-	# Timeblock actors are the current-state override; process them first so
-	# a stale/default ego entry from the general SIF can't clobber Gabriel's
-	# real position (or spawn a second, unpositioned player body).
+	var spawned_actors = 0
+	# Timeblock actors are the current-state override; process them first.
 	for actor in timeblock_info.get("actors", []) + general_info.get("actors", []):
-		if actor.get("hidden", false):
-			continue
 		var is_ego = actor.get("ego", false)
-		if is_ego and ego_spawned:
-			actor_index += 1
-			continue
-		var fallback_position = Vector3(actor_index * 80.0, 30.0, 0.0)
-		var entity_position = _resolve_sif_position(positions, positions_lookup, actor, fallback_position)
-		var label = actor.get("noun", actor.get("model", actor.get("label", "Actor")))
-		var style = _build_proxy_style(actor, true)
-		var proxy_name = "Player" if is_ego else "Actor_%d" % actor_index
-		var actor_proxy: Node3D
+		var noun = str(actor.get("noun", actor.get("model", "Actor")))
 		if is_ego:
-			actor_proxy = _create_player_character(entity_root, label, entity_position, style, str(actor.get("model", "")))
-			player_body = actor_proxy
+			if ego_spawned:
+				continue
 			ego_spawned = true
-		else:
-			actor_proxy = _create_entity_proxy(entity_root, proxy_name, label, entity_position, style)
-		print("[MovementDebug] SIF actor '%s' (ego=%s) placed at preview=%s" % [label, is_ego, _format_vec3(entity_position)])
-		if gabriel_proxy == null and str(label).to_upper().find("GABRIEL") >= 0:
-			gabriel_proxy = actor_proxy
-		actor_index += 1
+			ego_noun = noun.to_upper()
+			var fallback_position = scene_preview_bounds_center
+			var entity_position = _resolve_sif_position(positions, positions_lookup, actor, fallback_position)
+			player_body = _create_player_character(entity_root, noun, entity_position, _build_proxy_style(actor, true), str(actor.get("model", "")))
+			var ego_position = scene_positions.get(_normalize_position_label(actor.get("pos", "")), {})
+			if not ego_position.is_empty():
+				_set_player_heading(_parse_heading(ego_position.get("heading", "")))
+			continue
+		if scene_actor_nodes.has(noun.to_upper()):
+			continue
+		var node = _spawn_world_model(world_root, str(actor.get("model", "")), "Actor_" + noun, noun, "", not actor.get("hidden", false), true)
+		if node == null:
+			continue
+		scene_actor_nodes[noun.to_upper()] = node
+		var actor_position = scene_positions.get(_normalize_position_label(actor.get("pos", "")), {})
+		if not actor_position.is_empty():
+			_place_world_actor(node, actor_position)
+		spawned_actors += 1
 
-	var model_index = 0
-	var skipped_model_proxy_count = 0
+	var spawned_props = 0
+	var missing_props = []
 	for model in general_info.get("models", []) + timeblock_info.get("models", []):
 		var model_type = str(model.get("type", "scene")).to_lower()
-		if not _should_show_model_proxy(model, model_type):
+		if model_type != "prop" and model_type != "gasprop":
 			continue
-		var model_pos = _try_resolve_model_proxy_position(positions, positions_lookup, model)
-		if model_pos == null:
-			skipped_model_proxy_count += 1
+		var model_name = str(model.get("model", ""))
+		if world_root.get_node_or_null("Prop_" + model_name) != null:
+			# A later SIF record for the same prop overrides its visibility.
+			scene_objects.set_model_visible(model_name, not model.get("hidden", false))
 			continue
-		var entity_position: Vector3 = model_pos
-		var label = model.get("noun", model.get("model", model.get("label", "Prop")))
-		if label == "":
-			label = model.get("name", "Prop")
-		var style = _build_proxy_style(model, false)
-		var model_proxy = _create_entity_proxy(entity_root, "Prop_%d" % model_index, label, entity_position, style)
-		print("[MovementDebug] SIF model '%s' placed at preview=%s" % [label, _format_vec3(entity_position)])
-		if dresser_proxy == null and str(label).to_upper().find("DRESSER") >= 0:
-			dresser_proxy = model_proxy
-		if bed_proxy == null and str(label).to_upper().find("BED") >= 0:
-			bed_proxy = model_proxy
-		model_index += 1
-	if skipped_model_proxy_count > 0:
-		print("Skipped model proxies without resolvable positions: %d" % skipped_model_proxy_count)
-	#if bed_proxy != null:
-	#	if dresser_proxy != null:
-	#		dresser_proxy.position = bed_proxy.position + DRESSER_CORNER_OFFSET_FROM_BED
-	#		print("Placed DRESSER to corner anchor: %s" % dresser_proxy.position)
-	#	if gabriel_proxy != null:
-	#		gabriel_proxy.position = bed_proxy.position + GABRIEL_BED_LEFT_OFFSET
-	#		print("Placed GABRIEL to bed-left anchor: %s" % gabriel_proxy.position)
+		var node = _spawn_world_model(world_root, model_name, "Prop_" + model_name, str(model.get("noun", "")), str(model.get("verb", "")), not model.get("hidden", false), false)
+		if node == null:
+			missing_props.append(model_name)
+			continue
+		spawned_props += 1
+	print("Scene entities: ego=%s actors=%d props=%d (missing models: %s)" % [ego_noun, spawned_actors, spawned_props, ", ".join(missing_props)])
+
+# Builds a .MOD mesh as a child of the world-space root and registers it with
+# GK3SceneObjects for ShowModel/HideModel and picking. Actors get their mesh
+# lifted so its lowest point sits on the actor's floor position.
+func _spawn_world_model(world_root: Node3D, model_name: String, node_name: String, noun: String, verb: String, visible: bool, is_actor: bool) -> Node3D:
+	var resolved = _resolve_model_asset_name(current_result_data, model_name)
+	if resolved == "":
+		return null
+	var bundle = asset_loader.get_or_build_actor_mesh(current_result_data, resolved)
+	if not bundle.get("ok", false):
+		return null
+	var mesh: ArrayMesh = bundle["mesh"]
+	var node = Node3D.new()
+	node.name = node_name
+	node.set_meta("model_name", model_name)
+	world_root.add_child(node)
+	var mesh_instance = MeshInstance3D.new()
+	mesh_instance.name = "Mesh"
+	mesh_instance.mesh = mesh
+	mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var attempted = {}
+	var texture_cache = {}
+	var normal_cache = {}
+	var surface_names: Array = bundle["surface_texture_names"]
+	for i in range(surface_names.size()):
+		mesh_instance.set_surface_override_material(i, _create_surface_material(current_result_data, surface_names[i], attempted, texture_cache, normal_cache))
+	node.add_child(mesh_instance)
+	node.visible = visible
+	if scene_objects != null:
+		scene_objects.register_box(model_name, node, _world_aabb(mesh_instance), noun, verb, visible, _world_faces(mesh_instance))
+	return node
+
+func _world_faces(mesh_instance: MeshInstance3D) -> PackedVector3Array:
+	var to_world = mesh_instance.get_parent().transform * mesh_instance.transform
+	var faces = mesh_instance.mesh.get_faces()
+	for i in range(faces.size()):
+		faces[i] = to_world * faces[i]
+	return faces
+
+func _world_aabb(mesh_instance: MeshInstance3D) -> AABB:
+	# Transform relative to BSPPreview (= GK3 world space).
+	var to_world = mesh_instance.get_parent().transform * mesh_instance.transform
+	return to_world * mesh_instance.mesh.get_aabb()
+
+static func _parse_heading(raw: Variant) -> float:
+	var text = str(raw).replace("{", "").replace("}", "").strip_edges()
+	return text.to_float() if text.is_valid_float() else 0.0
+
+# Puts an actor at a SIF position: node at the floor point with the GK3 heading
+# (inside the mirrored world root). An actor without a position keeps its .MOD
+# pose as authored, which is already in world space (e.g. LBY Emilio seated in
+# his lobby chair); only placed actors get the model-frame correction below.
+func _place_world_actor(node: Node3D, position_entry: Dictionary) -> void:
+	node.position = position_entry.get("pos", Vector3.ZERO)
+	node.rotation = Vector3(0.0, deg_to_rad(_parse_heading(position_entry.get("heading", ""))), 0.0)
+	var mesh_instance = node.get_node_or_null("Mesh") as MeshInstance3D
+	if mesh_instance != null:
+		# Feet on the floor point; GK3 models face -Z while heading 0 is +Z
+		# (gengine GKActor: "actors face +Z, but their models face -Z").
+		mesh_instance.position = Vector3(0.0, -mesh_instance.mesh.get_aabb().position.y, 0.0)
+		mesh_instance.rotation.y = PI
+	if scene_objects != null and mesh_instance != null:
+		for key in scene_actor_nodes:
+			if scene_actor_nodes[key] == node:
+				scene_objects.set_box_geometry(_model_name_of(node), _world_aabb(mesh_instance), _world_faces(mesh_instance))
+
+func _model_name_of(node: Node3D) -> String:
+	return str(node.get_meta("model_name", ""))
+
+# The player lives in (unmirrored) preview space, so a world heading h is yaw -h.
+func _set_player_heading(heading_degrees: float) -> void:
+	if player_body != null and is_instance_valid(player_body):
+		player_body.rotation.y = -deg_to_rad(heading_degrees)
+
+# Applies SIF [MODELS] to the BSP objects (visibility, nouns, hit tests) and
+# rebuilds the walk collision from what is now solid.
+func _apply_scene_object_states(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+	if scene_objects == null:
+		return
+	scene_objects.apply_sif_models(general_info.get("models", []) + timeblock_info.get("models", []))
+	_rebuild_bsp_collision()
+
+func _rebuild_bsp_collision() -> void:
+	var collision_body = get_node_or_null("BSPPreview/BSPCollision")
+	if collision_body == null or collision_body.get_child_count() == 0 or scene_objects == null:
+		return
+	var collider = collision_body.get_child(0) as CollisionShape3D
+	var faces = scene_objects.solid_faces()
+	var shape = ConcavePolygonShape3D.new()
+	shape.backface_collision = true
+	shape.set_faces(faces)
+	collider.shape = shape
+	scene_floor_faces = faces
+
+# Sheep InitEgoPosition / SetActorPosition (gengine Scene::InitEgoPosition).
+func _on_sheep_actor_position(actor_noun: String, position_name: String, init_ego: bool) -> void:
+	var entry = scene_positions.get(_normalize_position_label(position_name), {})
+	if entry.is_empty():
+		push_warning("Sheep position '%s' not found in this scene" % position_name)
+		return
+	var noun = actor_noun.to_upper()
+	if init_ego or noun == ego_noun or (scene_logic != null and scene_logic.progress.is_ego(actor_noun)):
+		if player_body == null or not is_instance_valid(player_body):
+			return
+		var ground = float(player_body.get("ground_offset")) if player_body.get("ground_offset") != null else 0.0
+		player_body.position = _transform_entity_to_preview_space(entry.get("pos", Vector3.ZERO)) + Vector3(0.0, ground, 0.0)
+		if player_body.has_method("stop_walking"):
+			player_body.stop_walking()
+		_set_player_heading(_parse_heading(entry.get("heading", "")))
+		# InitEgoPosition also cuts to the position's camera (gengine Scene::InitEgoPosition).
+		var camera_name = str(entry.get("camera", "")).to_upper()
+		var camera_node = get_node_or_null("Camera3D") as Camera3D
+		if init_ego and camera_name != "" and scene_cameras_by_name.has(camera_name) and camera_node != null:
+			_apply_room_camera_view(camera_node, scene_cameras_by_name[camera_name])
+		print("Ego placed at %s (heading %s, camera %s)" % [position_name, entry.get("heading", ""), camera_name])
+		return
+	var node = scene_actor_nodes.get(noun)
+	if node != null and is_instance_valid(node):
+		_place_world_actor(node, entry)
+
+func _query_scene_model(what: String, model_name: String) -> bool:
+	if scene_objects == null:
+		return false
+	if what == "exists":
+		return scene_objects.has_object(model_name)
+	return scene_objects.is_visible(model_name)
+
+# Sheep ShowModel/HideModel/ShowSceneModel/HideSceneModel.
+func _on_sheep_model_visibility(model_name: String, visible: bool) -> void:
+	if scene_objects != null and scene_objects.set_model_visible(model_name, visible):
+		if scene_objects.has_object(model_name):
+			_rebuild_bsp_collision()
 
 func _build_position_lookup(positions: Dictionary) -> Dictionary:
 	var lookup = {}
@@ -1132,13 +1337,13 @@ func _apply_room_camera_view(camera: Camera3D, room_camera: Dictionary) -> void:
 	if camera_angle != "" and camera_angle.find(",") >= 0:
 		var angle_parts = camera_angle.split(",")
 		if angle_parts.size() >= 2:
-			var yaw = -deg_to_rad(float(angle_parts[0].strip_edges()))
-			var pitch = deg_to_rad(float(angle_parts[1].strip_edges()))
-			var direction = Vector3(cos(pitch) * sin(yaw), sin(pitch), cos(pitch) * cos(yaw))
-			camera_yaw = yaw
-			camera_pitch = pitch
+			# GK3 angle = {yaw, pitch} in degrees; yaw 0 looks along +Z and positive
+			# pitch looks down (left-handed). With the X mirror into preview space the
+			# view direction (sin y, cos y) becomes (-sin y, cos y), which a Godot
+			# camera (forward -Z) reaches with rotation.y = PI - y.
+			camera_yaw = PI - deg_to_rad(float(angle_parts[0].strip_edges()))
+			camera_pitch = -deg_to_rad(float(angle_parts[1].strip_edges()))
 			_apply_camera_rotation()
-			camera.look_at(camera.position + direction * 32.0, Vector3.UP)
 			return
 	camera_yaw = 0.0
 	camera_pitch = -0.35
@@ -1194,26 +1399,31 @@ func _transform_entity_to_preview_space(world_position: Vector3) -> Vector3:
 	var local = preview_position - proxy_rotation_pivot
 	return proxy_rotation_pivot + local.rotated(Vector3.UP, deg_to_rad(SIF_PROXY_YAW_DEGREES))
 
+# GK3 positions carry the floor height, so look for the first surface just below
+# the position (starting a little above it). Casting from far above would land
+# on the ceiling or roof of interiors.
+const FLOOR_SNAP_ABOVE = 60.0
+
 func _snap_world_position_to_floor(world_position: Vector3) -> Vector3:
 	if scene_floor_faces.is_empty():
 		return world_position
-	var floor_y = _raycast_floor_height(world_position.x, world_position.z)
+	var floor_y = _raycast_floor_height(world_position.x, world_position.z, world_position.y + FLOOR_SNAP_ABOVE)
 	if floor_y != null:
 		return Vector3(world_position.x, floor_y, world_position.z)
 	# No floor under this X/Z at all means the resolved SIF position isn't
 	# actually inside this room (stale/mismatched data); fall back to the
 	# room's own center instead of leaving an entity stranded outside it.
-	var center_floor_y = _raycast_floor_height(scene_preview_bounds_center.x, scene_preview_bounds_center.z)
+	var center_floor_y = _raycast_floor_height(scene_preview_bounds_center.x, scene_preview_bounds_center.z, world_position.y + FLOOR_SNAP_ABOVE)
 	if center_floor_y != null:
 		print("[MovementDebug] SIF position %s has no floor in this room; using room center instead" % _format_vec3(world_position))
 		return Vector3(scene_preview_bounds_center.x, center_floor_y, scene_preview_bounds_center.z)
 	return world_position
 
-func _raycast_floor_height(x: float, z: float) -> Variant:
-	# Walks the room's raw BSP triangles to find the actual floor height under
-	# (x, z); the parsed SIF Y coordinate is unreliable across scenes.
+func _raycast_floor_height(x: float, z: float, from_y: float = 100000.0) -> Variant:
+	# Walks the room's raw BSP triangles to find the highest surface under
+	# (x, from_y, z), i.e. the first floor below from_y.
 	var best_y = null
-	var origin = Vector3(x, 100000.0, z)
+	var origin = Vector3(x, from_y, z)
 	var direction = Vector3.DOWN
 	var faces = scene_floor_faces
 	var i = 0
@@ -1379,8 +1589,12 @@ func _create_player_character(parent: Node3D, label: String, proxy_position: Vec
 		var mesh_instance = MeshInstance3D.new()
 		mesh_instance.name = "Body"
 		mesh_instance.mesh = real_mesh_info["mesh"]
-		mesh_instance.scale = Vector3.ONE * real_mesh_info["preview_scale"]
-		mesh_instance.position = Vector3(0.0, -ground_offset, 0.0)
+		# Mirrored like the BSP so GK3 headings map to yaw -h (see _set_player_heading).
+		var mesh_scale = real_mesh_info["preview_scale"]
+		mesh_instance.scale = Vector3(-mesh_scale if FLIP_SCENE_GEOMETRY_X else mesh_scale, mesh_scale, mesh_scale)
+		mesh_instance.position = Vector3(0.0, real_mesh_info["mesh_offset_y"], 0.0)
+		# GK3 models face -Z; turn the mesh so the body's +Z (walk direction) is its front.
+		mesh_instance.rotation.y = PI
 		mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		for surface_index in range(real_mesh_info["materials"].size()):
 			mesh_instance.set_surface_override_material(surface_index, real_mesh_info["materials"][surface_index])
@@ -1427,7 +1641,10 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 	var scaled_size = model_aabb.size * preview_scale
 	if scaled_size.y <= 0.001:
 		return null
-	var ground_offset = -model_aabb.position.y * preview_scale
+	# The body origin is the capsule centre, half the model's height above the
+	# floor; the mesh is shifted down so its lowest point touches the floor.
+	var ground_offset = scaled_size.y * 0.5
+	var mesh_offset_y = -ground_offset - model_aabb.position.y * preview_scale
 
 	var attempted_texture_names = {}
 	var texture_cache = {}
@@ -1442,7 +1659,8 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 		"preview_scale": preview_scale,
 		"radius": max(max(scaled_size.x, scaled_size.z) * 0.5, 0.08),
 		"height": max(scaled_size.y, 0.2),
-		"ground_offset": max(ground_offset, 0.05),
+		"ground_offset": ground_offset,
+		"mesh_offset_y": mesh_offset_y,
 	}
 
 func _resolve_model_asset_name(result_data: Dictionary, model_name: String) -> String:
@@ -1476,8 +1694,58 @@ func _on_interactable_input_event(_camera: Camera3D, event: InputEvent, _positio
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		print("Interactable clicked: %s" % noun_label)
 		_update_camera_debug("Interact: %s" % noun_label)
+		_show_verb_menu(noun_label)
+
+# Minimal verb bar: lists the verbs with a valid NVC action for this noun right
+# now; picking one runs it (gengine ActionManager::ShowActionBar, without icons).
+func _show_verb_menu(noun: String) -> void:
+	if scene_logic == null or not scene_logic.is_ready():
 		if game_hud != null:
-			game_hud.show_interaction_prompt("Look at: %s" % noun_label)
+			game_hud.show_interaction_prompt("Look at: %s" % noun)
+		return
+	var verbs = scene_logic.actions.get_verbs_for_noun(noun)
+	if verbs.is_empty():
+		if game_hud != null:
+			game_hud.show_interaction_prompt("%s: nothing to do" % noun)
+		return
+	if scene_logic.actions.is_action_playing():
+		if game_hud != null:
+			game_hud.show_interaction_prompt("%s: busy (%s)" % [noun, GK3ActionManager.describe(scene_logic.actions.current_action)])
+		return
+	var menu = get_node_or_null("VerbMenu") as PopupMenu
+	if menu == null:
+		menu = PopupMenu.new()
+		menu.name = "VerbMenu"
+		add_child(menu)
+		menu.id_pressed.connect(_on_verb_chosen)
+	menu.clear()
+	for i in range(verbs.size()):
+		menu.add_item(verbs[i], i)
+	menu.set_meta("noun", noun)
+	menu.set_meta("verbs", verbs)
+	# The camera captures the mouse; release it so the menu can be used.
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	menu.position = Vector2i(get_viewport().get_mouse_position())
+	menu.popup()
+	if game_hud != null:
+		game_hud.show_interaction_prompt("%s: choose a verb" % noun)
+
+func _on_verb_chosen(id: int) -> void:
+	var menu = get_node_or_null("VerbMenu") as PopupMenu
+	if menu == null or scene_logic == null:
+		return
+	var noun = str(menu.get_meta("noun", ""))
+	var verbs: PackedStringArray = menu.get_meta("verbs", PackedStringArray())
+	if id < 0 or id >= verbs.size():
+		return
+	var verb = verbs[id]
+	var action = scene_logic.actions.get_action(noun, verb)
+	print("Verb chosen: %s:%s -> %s" % [noun, verb, GK3ActionManager.describe(action)])
+	if game_hud != null:
+		game_hud.show_interaction_prompt("%s: %s" % [noun, verb])
+	scene_logic.actions.execute(action, func(_finished: Dictionary) -> void:
+		if game_hud != null:
+			game_hud.clear_interaction_prompt())
 
 func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
@@ -1774,3 +2042,66 @@ func _rotate_image_counterclockwise(source: Image) -> Image:
 		for x in range(source.get_width()):
 			rotated.set_pixel(y, source.get_width() - 1 - x, source.get_pixel(x, y))
 	return rotated
+
+
+# ---- Scene logic (Sheep) ----
+
+func _ensure_scene_logic(result_data: Dictionary) -> void:
+	if scene_logic != null or result_data.is_empty() or current_data_dir == "":
+		return
+	scene_logic = GK3SceneLogic.new()
+	scene_logic.name = "SceneLogic"
+	add_child(scene_logic)
+	scene_logic.setup(asset_loader, result_data, current_data_dir)
+	asset_loader.sif_condition_evaluator = scene_logic.evaluate_condition
+	scene_logic.api.location_change_requested.connect(_on_sheep_location_change)
+	scene_logic.api.timeblock_change_requested.connect(_on_sheep_timeblock_change)
+	scene_logic.api.actor_position_requested.connect(_on_sheep_actor_position)
+	scene_logic.api.model_visibility_requested.connect(_on_sheep_model_visibility)
+	scene_logic.api.hit_test_enable_requested.connect(func(model: String, enabled: bool) -> void:
+		if scene_objects != null:
+			scene_objects.set_hit_test_enabled(model, enabled))
+	scene_logic.api.scene_model_query = _query_scene_model
+
+# Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
+# script yields control (deferred), then release its wait.
+func _on_sheep_location_change(location: String, done: Callable) -> void:
+	call_deferred("_change_scene", location.to_upper(), start_timeblock, done)
+
+func _on_sheep_timeblock_change(timeblock: String, done: Callable) -> void:
+	var location = scene_logic.progress.get_location() if scene_logic.progress != null else current_scene_key
+	call_deferred("_change_scene", str(location).to_upper(), timeblock.to_upper(), done)
+
+func _change_scene(location: String, timeblock: String, done: Callable) -> void:
+	print("Scene change requested by Sheep: %s / %s" % [location, timeblock])
+	# Scene-layer threads end with the scene (gengine stops the layer's Sheep).
+	scene_logic.api.vm.stop_execution(scene_logic.api.top_layer_tag)
+	start_timeblock = timeblock
+	current_scene_key = location
+	if scene_selector != null:
+		var index = available_scenes.find(location)
+		if index >= 0:
+			scene_selector.select(index)
+	_show_selected_scene(current_result_data, current_report_label)
+	if done.is_valid():
+		done.call()
+
+# Loads the scene's NVC action sets and runs SCENE:ENTER (gengine Scene::Enter).
+func _enter_scene_logic(result_data: Dictionary, report: Label, location_key: String) -> void:
+	if scene_logic == null:
+		return
+	var general_actions = []
+	var timeblock_actions = []
+	var general_sif = location_key + ".SIF"
+	var timeblock_sif = location_key + start_timeblock + ".SIF"
+	if not asset_loader.find_asset(result_data, general_sif).is_empty():
+		general_actions = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, general_sif)).get("actions", [])
+	if not asset_loader.find_asset(result_data, timeblock_sif).is_empty():
+		timeblock_actions = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, timeblock_sif)).get("actions", [])
+	scene_logic.load_actions(general_actions, timeblock_actions, start_timeblock)
+	var loaded_sets = scene_logic.actions.get_loaded_action_sets()
+	var enter = scene_logic.enter_scene(location_key)
+	var enter_text = GK3ActionManager.describe(enter) if not enter.is_empty() else "none"
+	print("Scene actions: %d NVC sets (%s); SCENE:ENTER -> %s" % [loaded_sets.size(), ", ".join(loaded_sets), enter_text])
+	report.text += "
+Scene actions: %d NVC sets; enter: %s" % [loaded_sets.size(), enter_text]
