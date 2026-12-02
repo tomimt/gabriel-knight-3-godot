@@ -14,23 +14,12 @@ func _ready():
 	await _run_launch_sequence()
 	await _run_title_menu()
 
+# Native-resolution 3D with a scaled 2D UI: set up by the GameSettings
+# autoload (window mode + content scale), so it applies to every scene.
 func _configure_dynamic_resolution() -> void:
-	var root_window := get_tree().root
-	root_window.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
-	root_window.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE
-	root_window.content_scale_factor = 1.0
-	_sync_render_resolution_to_window_size()
-	if not root_window.is_connected("size_changed", Callable(self, "_on_root_window_size_changed")):
-		root_window.size_changed.connect(_on_root_window_size_changed)
-
-func _on_root_window_size_changed() -> void:
-	_sync_render_resolution_to_window_size()
-
-func _sync_render_resolution_to_window_size() -> void:
-	var root_window := get_tree().root
-	var size := root_window.size
-	if size.x > 0 and size.y > 0:
-		root_window.content_scale_size = size
+	var settings := get_node_or_null("/root/GameSettings")
+	if settings != null:
+		settings.sync_content_scale()
 
 func _run_launch_sequence() -> void:
 	var launch_packed_scene = ResourceLoader.load(LAUNCH_SEQUENCE_SCENE)

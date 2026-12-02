@@ -470,6 +470,12 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var separator2 = line.find("=")
 			if separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "scene":
 				result["scene"] = _strip_gk3_sif_quotes(line.substr(separator2 + 1).strip_edges())
+			elif line.to_lower().begins_with("globallight"):
+				# globalLight, pos={x, y, z}: the point light actors are shaded
+				# toward (gengine SceneInitFile -> uLightPos).
+				var light_record = _parse_gk3_sif_record(line)
+				if light_record.has("pos"):
+					result["global_light"] = _parse_gk3_sif_vector3_text(str(light_record.pos))
 			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "camerabounds":
 				# cameraBounds=<model>[, type=...]: geometry the player camera can't pass
 				# (gengine SceneInitFile [GENERAL] "cameraBounds"; several allowed).
@@ -1321,7 +1327,12 @@ func decode_gk3_model(data: PackedByteArray) -> Dictionary:
 				raw_texture_name = raw_texture_name.slice(0, null_index)
 			var texture_name = raw_texture_name.get_string_from_ascii().strip_edges()
 			cursor += 32
-			cursor += 4 # color (0xAABBGGRR); vertex textures already carry color
+			# Submesh color (0xAABBGGRR): the diffuse color multiplied with the
+			# texture, and the whole color of untextured submeshes (gengine
+			# Model::ParseFromData + MeshRenderer: white texture * color).
+			var color_int = _read_u32_le(data, cursor)
+			var submesh_color = Color8(color_int & 0xFF, (color_int >> 8) & 0xFF, (color_int >> 16) & 0xFF)
+			cursor += 4
 			cursor += 4 # unknown
 			var vertex_count = _read_u32_le(data, cursor)
 			cursor += 4
@@ -1384,6 +1395,7 @@ func decode_gk3_model(data: PackedByteArray) -> Dictionary:
 
 			submeshes.append({
 				"texture_name": texture_name,
+				"color": submesh_color,
 				"vertices": vertices,
 				"normals": normals,
 				"uvs": uvs,

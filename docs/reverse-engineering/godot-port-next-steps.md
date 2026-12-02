@@ -391,7 +391,11 @@ runtime, so a Sheep compiler was the prerequisite.
     in 102P; 202aend.bik converts and plays.
   - Tested: `tests/test_timeblock_screen.gd` — 9 checks, 0 failures.
   - New game (main menu Play) shows the 110A card first, continuing by itself after 5 s
-    (gengine GEngine::StartGame).
+    (gengine GEngine::StartGame). On that timed card the buttons are hidden, as in
+    gengine TimeblockScreen::Show (they used to be shown disabled, so they looked
+    clickable but did nothing).
+  - Verified with real clicks (window coordinates, 2x UI): Save on the 102P card opens
+    the save screen, Continue proceeds. `tests/test_timeblock_screen.gd` now 14 checks.
 - [x] The remaining sysfuncs: every sysfunc the shipped .shp scripts import is
   registered (139/139; `test_sheep_api_real.gd`), plus the ones only NVC/SIF
   fragments use (GetNounVerbCountInt/GetTopicCountInt via the action manager's
@@ -601,6 +605,132 @@ runtime, so a Sheep compiler was the prerequisite.
   - Debug option (Options → "Debug: free camera", GameSettings `[debug] free_camera`):
     camera movement ignores bounds and floor following. Verified: on → W leaves R25;
     off → it stays inside. `tests/test_fonts.gd` now 44 checks.
+
+- [x] Resolution and UI scaling (GameSettings `[display]`; Options rows "Display",
+  "UI size").
+  - Display: the window runs at native pixels, either maximized ("windowed") or
+    borderless fullscreen at the desktop resolution. F11 or Alt+Enter toggles.
+  - Rendering: the root window uses `canvas_items` stretch with base size = window
+    size. The 3D view renders at the native resolution, and all 2D (verb bar, topic
+    bar, HUD, screens, menus) is scaled by the UI scale. Custom .CUR cursors scale
+    too.
+  - UI scale: Auto follows gengine UI::GetScaleFactor, floor(height / 480) in whole
+    steps so the 640x480 art stays pixel-exact, without gengine's 1280 px minimum
+    height (so 1080p gets 2x). 1x/1.5x/2x/3x/4x are manual.
+  - Text auto-scaling uses the scaled visible size, so text keeps the same on-screen
+    size relative to the window.
+  - Set up by the GameSettings autoload (`sync_content_scale`), so it applies to
+    every scene.
+  - Verified on a 1920x1080 screen:
+    - windowed is 1920x991 (maximized), fullscreen 1920x1080
+    - the UI factor is 2, and verb icons draw at 64 px
+    - mouse picking stays exact (the click ray lands within 0.03 units of the
+      target)
+  - `tests/test_fonts.gd` now 49 checks.
+
+- [x] Walking facing (gengine GKActor mModelFacingHelper / GetModelFacingDirection
+  scenario A, Scene: DOR_<model> per actor).
+  - Each actor gets its invisible DOR_<model>.MOD facing helper, which the walk anims
+    already animate (DOR_ acts run first).
+  - While the helper plays, the anchored walk faces the actor's heading using the
+    helper's arrow every frame. The tip is vertex 0, or vertex 2 for MOS/DEM.
+  - Before, the facing came from the hip/shoe triangle at the anim's first frame,
+    which is skewed mid-stride. Gabriel walked about 20° off his path on average
+    (measured over a straight R25 walk); with the helper it's about −5°, which is
+    hip sway in that metric.
+  - Tested: `tests/test_animation.gd` now 48 checks.
+
+- [x] Model name resolution: a bare SIF model name now resolves to `<name>.MOD` first.
+  - find_asset's extension fallback tries .BMP/.ACT/.ANM/.GAS/... before .MOD, so a
+    model whose name matches another asset was never spawned. For example, Mosely
+    (`mos` → MOS.BMP) was missing from the dining room on day 1, 10 AM, leaving
+    only his newspaper.
+  - Survey of all 572 SIFs: 49 models were affected, including Madeline `mad` (27
+    SIFs), Mosely `mos` (35), Larry `lar` (19), Montreaux `mon`, Wilkes `wil`, the
+    cat and dog, candy, talisman, spray bottle and clipboard. Failed actor spawns
+    are now logged.
+  - Verified: DIN 110A shows Mosely seated at his table with the paper
+    (MOS_MOSDINPAPERFIG).
+
+- [x] Camera lock during cutscenes (gengine GameCamera::SceneUpdateMovement).
+  - No player camera control (WASD/Space/Ctrl, arrow keys, mouse look motion) while an
+    action plays, in forced cinematic mode (Sheep SetForcedCameraCuts) or during the
+    timeblock flow. This holds even with the debug free camera on.
+  - Script cuts set the camera as authored, whatever the player did before: Sheep
+    Cut/GlideToCameraAngle, ANM CAMERA nodes, InitEgoPosition cameras and
+    conversation cameras. Mouse look stays on but ignores motion until the action ends.
+  - Verified (R25): free-moved camera, then a CutToCameraAngle action with W held and
+    the mouse moving. The camera stays exactly on the cut for the whole action and
+    moves again afterwards.
+
+- [x] NPC idle GAS and GAS walks (Jean in LBY).
+  - Actors with an init anim now start their idle GAS too, deferred one frame
+    (gengine GKActor::OnLateUpdate). Jean (initAnim=JeaLbyDeskFig1) used to stand
+    frozen.
+  - GAS WALKTO/CHOOSEWALK walk NPCs to the position and turn them to its heading
+    (gengine WalkToGas); before, only ego could. Walk anims of a GAS walk are
+    autoscript anims, so they don't stop that GAS.
+  - Verified in LBY 110A:
+    - Desk mode: talk/listen GAS anims and lip sync play during GABEJEAN0.
+    - After the FRONT_DESK trigger: jeaResWalkIdle walks Jean to the landscape,
+      window and desk with start/walk/stop anims.
+    - The window/flower topics use StartDialogueNoFidgets, as in the original.
+- [x] Submesh colors and clothes.
+  - MOD submesh colors (0xAABBGGRR) are applied: texture × color, and the full color
+    of untextured submeshes (gengine MeshRenderer). They used to get a light-blue
+    placeholder.
+  - CHARACTERS.TXT Clothes<tb>/ClothesDefault anims (MTEXTURES) are applied per actor
+    at scene start: the latest entry at or before the current timeblock (gengine
+    GKActor::Init). For example, Mosely's MOS_SHRT is a 2x2 white placeholder;
+    MOSCLOTHES110A gives him MOS_RED and MOS_PANT.
+- [x] Off-screen walk skip (gengine Walker::SkipPathNodesOutsideFrustum).
+  - When ego starts off-screen, he warps to the path node right before the first
+    visible one (facing along the path), or to the destination if none is visible.
+    The walk-start anim is skipped.
+  - Visibility is a floor-to-head line (walker height + shoe thickness) against the
+    camera frustum. Not for ego's own GAS walks.
+  - Verified in R25: from z=58 (off-screen) to z=295, then walked the visible part
+    in 3.2 s.
+- `tests/test_animation.gd` now 56 checks (clothes selection, timeblock order).
+
+- [x] Face animation on split faces.
+  - Every surface using `<face>_FACE` (or FACES.TXT "Face Name") now shares the
+    composited face texture, as in gengine, where the face is one Texture.
+  - Jean's face spans 2 surfaces and Buthane's 3. Only the first got the mouth,
+    eyelid and forehead layers, so lip sync and blinks didn't show where they're
+    drawn.
+- [x] Actor lighting without flicker (gengine Scene::ApplyAmbientLightColorToActors,
+  BSP::CalculateAmbientLightColor, Uber.glsl).
+  - The problem: GL Compatibility picks at most 8 lights per object. Walking past
+    clusters of BSP Omni lights changed the chosen set, so the models flickered.
+  - Actors now use unshaded materials with GK3ModelRig baking each vertex's color:
+    ambient + 0.6 × max(0, N·L) toward the SIF `globalLight`.
+  - Ambient is the sum over all BSP surface lights (not just the 64 turned into
+    Godot lights) whose sphere contains the floor point, each fading linearly to
+    black at its radius, saturating at 1.
+  - Updated per frame; the mesh is rebuilt only when the lighting changes.
+    SetModelLighting on actors = fixed ambient, no direct light.
+  - Verified: R25/DIN/LBY look evenly lit. Walking through DIN, ambient ranges
+    0.52–1.0 with at most 0.01 change per frame.
+  - `tests/test_animation.gd` now 59 checks.
+
+- [x] Experimental options (Options panel, GameSettings `[graphics]`; both off by default).
+  - **Modern character lighting:** actors switch to per-pixel StandardMaterial lighting
+    from the scene's Godot lights plus a 0.6 grey key light from the SIF globalLight.
+    This is not the original look, and the 8-lights-per-object limit can flicker again.
+  - **Real-time character shadows:**
+    - A directional `CharacterShadowLight` aimed from the globalLight toward ego (at
+      least ~35° down), orthogonal shadow map, with the BSP not casting.
+    - The BSP swaps to `shaders/gk3_lightmapped_shadowed.gdshader`: lit, but the
+      light's own contribution is ignored, and only its shadow attenuation darkens the
+      lightmapped texel (strength 0.6). Unshadowed surfaces look unchanged.
+  - Layers: BSP = 4, characters = 2, the rest = 1. Scene Omni lights and the sun are
+    culled off the BSP layer.
+  - Switching is live: the shaders, materials and light are swapped in place.
+  - Verified: a test box and Gabriel cast shadows onto the BSP (difference images);
+    switching back restores the original shader and baked lighting.
+  - FPS in the automated run: 52 with shadows, 38 with modern lighting as well.
+  - `tests/test_fonts.gd` now 53 checks (settings + panel).
 
 ## Still open from Phases 1-3
 - GK3 UI subsystems: the driving map (DrivingScreen; needed to travel on days 1-3)

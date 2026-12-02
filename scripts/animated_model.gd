@@ -46,6 +46,12 @@ var _stop_callback := Callable()
 # anim's root motion is replaced by the walker's own movement.
 var _anchored := false
 var _anchor_facing := 0.0
+# The actor's DOR_<model> facing helper (gengine GKActor mModelFacingHelper):
+# walk anims animate it alongside the body, and while it plays its arrow gives
+# the model's walking direction. Without it, the facing comes from the
+# hip/shoe triangle at the anim's first frame, which is skewed mid-stride.
+var facing_helper: GK3AnimatedModel = null
+var facing_helper_reversed := false   # Mosely/Demon arrows point the other way
 var _from_autoscript := false
 # Parent model (e.g. a newspaper carried by Emilio): this model follows the
 # parent's transform every frame (gengine VertexAnimator::OnLateUpdate).
@@ -133,8 +139,17 @@ func _anchored_transform() -> Transform3D:
 	if floor_local == null or not actor_state.is_valid():
 		return model_world
 	var state: Dictionary = actor_state.call()
-	var basis := Basis(Vector3.UP, deg_to_rad(float(state.get("heading", 0.0))) - _anchor_facing)
+	var basis := Basis(Vector3.UP, deg_to_rad(float(state.get("heading", 0.0))) - _current_facing_angle())
 	return Transform3D(basis, (state.get("pos", Vector3.ZERO) as Vector3) - basis * (floor_local as Vector3))
+
+# Model-local facing angle for anchored playback: the facing helper's arrow
+# while it animates (scenario A, every frame), else the start frame's.
+func _current_facing_angle() -> float:
+	if facing_helper != null and facing_helper.is_playing():
+		var dir: Variant = facing_helper.rig.dor_facing(facing_helper_reversed)
+		if dir != null:
+			return atan2((dir as Vector3).x, (dir as Vector3).z)
+	return _anchor_facing
 
 func _sample_at_timer() -> void:
 	var frame := clampi(int(_timer * _fps), 0, maxi(_anim.frame_count - 1, 0))

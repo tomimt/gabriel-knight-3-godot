@@ -90,6 +90,10 @@ func show_timeblock(timeblock: String, loading_save := false, timer := 0.0) -> v
 	_save.disabled = not save_available or timer > 0.0
 	_timer = timer
 	_continue.disabled = timer > 0.0
+	# gengine TimeblockScreen::Show: on a timer (the new-game card) the buttons are
+	# hidden, not just disabled; the card continues by itself.
+	_continue.visible = timer <= 0.0
+	_save.visible = timer <= 0.0
 	if not loading_save and play_sound.is_valid():
 		play_sound.call("CLOCKTIMEBLOCK.WAV")
 	visible = true

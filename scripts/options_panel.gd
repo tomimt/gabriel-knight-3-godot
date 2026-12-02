@@ -22,6 +22,10 @@ var _move_speed: HSlider
 var _look_value: Label
 var _move_value: Label
 var _free_camera: CheckBox
+var _modern_lighting: CheckBox
+var _modern_shadows: CheckBox
+var _window: OptionButton
+var _ui_scale: OptionButton
 
 
 func _init() -> void:
@@ -65,6 +69,26 @@ func _init() -> void:
 		_scale.add_item(t)
 	_scale.item_selected.connect(_on_scale_selected)
 	grid.add_child(_scale)
+	var window_label := Label.new()
+	window_label.text = "Display (F11)"
+	grid.add_child(window_label)
+	_window = OptionButton.new()
+	_window.add_item("Windowed")
+	_window.add_item("Fullscreen")
+	_window.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_window_mode("windowed" if i == 0 else "fullscreen"))
+	grid.add_child(_window)
+	var ui_label := Label.new()
+	ui_label.text = "UI size (icons, screens)"
+	grid.add_child(ui_label)
+	_ui_scale = OptionButton.new()
+	for t in ["Auto (window size)", "1x (original)", "1.5x", "2x", "3x", "4x"]:
+		_ui_scale.add_item(t)
+	_ui_scale.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_ui_scale(float(GameSettingsScales.values()[i])))
+	grid.add_child(_ui_scale)
 	_look_speed = _add_speed_row(grid, "Mouse look speed")
 	_look_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
 	_look_speed.value_changed.connect(func(v: float) -> void:
@@ -77,6 +101,19 @@ func _init() -> void:
 		_move_value.text = "%.1fx" % v
 		if settings != null:
 			settings.set_camera_move_speed(v))
+	_modern_lighting = CheckBox.new()
+	_modern_lighting.text = "Experimental: modern character lighting"
+	_modern_lighting.tooltip_text = "Characters are lit by real-time lights instead of the original lighting."
+	_modern_lighting.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_modern_lighting(on))
+	box.add_child(_modern_lighting)
+	_modern_shadows = CheckBox.new()
+	_modern_shadows.text = "Experimental: real-time character shadows"
+	_modern_shadows.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_modern_shadows(on))
+	box.add_child(_modern_shadows)
 	_free_camera = CheckBox.new()
 	_free_camera.text = "Debug: free camera (ignore camera bounds)"
 	_free_camera.toggled.connect(func(on: bool) -> void:
@@ -130,6 +167,14 @@ func open() -> void:
 		_look_value.text = "%.1fx" % float(settings.mouse_look_speed)
 		_move_value.text = "%.1fx" % float(settings.camera_move_speed)
 		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
+		_modern_lighting.set_pressed_no_signal(bool(settings.modern_lighting))
+		_modern_shadows.set_pressed_no_signal(bool(settings.modern_shadows))
+		_window.select(1 if str(settings.window_mode) == "fullscreen" else 0)
+		var ui_index := 0
+		for i in GameSettingsScales.values().size():
+			if is_equal_approx(float(GameSettingsScales.values()[i]), float(settings.ui_scale)):
+				ui_index = i
+		_ui_scale.select(ui_index)
 		_font.select(0 if settings.is_original_font() else 1)
 		var index := 0
 		for i in GameSettingsScales.values().size():

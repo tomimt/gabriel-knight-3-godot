@@ -74,7 +74,10 @@ var camera_bounds_enabled = true   # Sheep Enable/DisableCameraBoundaries (reset
 var _camera_has_bounds_model = false
 var _camera_collider: CharacterBody3D = null
 var _camera_block_models = {}       # CameraBoundaryBlockModel names (lower)
-var mouse_look = false   # M / middle click: the mouse turns the camera instead of interacting
+var _ambient_lights = []          # [{ pos (world), radius, color }] BSP lights for actor ambient
+var _global_light_world = Vector3(0, 1000, 0)   # SIF globalLight
+var mouse_look = false
+var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
 var _topic_choice_callback = Callable()   # a screen picks from a topic bar (fingerprint glasses)
 var _binocs = {}                  # binocular view state while it is up (see show_binocs)
@@ -588,6 +591,175 @@ func _set_camera_block_model(model_name: String, blocked: bool) -> void:
 		_camera_block_models[model_name.to_lower()] = true
 	_ensure_camera_collider()
 
+# gengine GameCamera::SceneUpdateMovement: no player camera movement (WASD,
+# arrows, mouse look) while an action/cutscene plays or in forced cinematic
+# mode (Sheep SetForcedCameraCuts), so the shots the scripts cut/glide to stay
+# as authored. The debug free-camera option doesn't override this.
+func is_camera_locked() -> bool:
+	if forced_camera_cuts or changing_timeblock:
+		return true
+	return scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing()
+
+# ---- Actor lighting (gengine Scene::ApplyAmbientLightColorToActors, Uber.glsl) ----
+# Actors aren't lit by Godot lights: the GL Compatibility renderer picks at
+# most 8 lights per object, and as an actor walked past clusters of BSP lights
+# the chosen set kept changing, so the model flickered. Instead, like gengine:
+#   ambient = sum of BSP lights whose sphere contains the floor point, each
+#             fading linearly to black at its radius (BSP::CalculateAmbientLightColor)
+#   direct  = 0.6 grey * max(0, N.L) toward the SIF globalLight position
+# baked per vertex by GK3ModelRig into an unshaded, vertex-colored material.
+
+const ACTOR_LIGHT_COLOR = Color(0.6, 0.6, 0.6)   # gengine uLightColor default
+
+func _ambient_light_at(world_pos: Vector3) -> Color:
+	var color = Color(0, 0, 0)
+	for light in _ambient_lights:
+		var dist_sq = world_pos.distance_squared_to(light.pos)
+		var radius_sq = float(light.radius) * float(light.radius)
+		if dist_sq <= radius_sq:
+			var c: Color = (light.color as Color).lerp(Color.BLACK, dist_sq / radius_sq)
+			color = Color(minf(color.r + c.r, 1.0), minf(color.g + c.g, 1.0), minf(color.b + c.b, 1.0))   # Color32 += saturates
+	return color
+
+# Switches an actor model to baked lighting (unshaded, vertex colors as albedo).
+func _enable_actor_lighting(model: GK3AnimatedModel) -> void:
+	for material in model.rig.materials:
+		if material is StandardMaterial3D:
+			material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			material.vertex_color_use_as_albedo = true
+	model.rig.lighting = true
+	model.rig.light_color = ACTOR_LIGHT_COLOR
+	model.rig.dirty = true
+
+func _update_actor_lighting() -> void:
+	_aim_character_light()
+	if animator == null:
+		return
+	for key in animator._models:
+		var model = animator._models[key]
+		if model == null or model.kind != GK3AnimatedModel.KIND_ACTOR or not model.rig.lighting or model.has_meta("fixed_lighting"):
+			continue
+		var floor_local = model.rig.floor_point(model.config) if not model.config.is_empty() else null
+		var floor_world: Vector3 = model.model_world * (floor_local as Vector3) if floor_local != null else model.model_world.origin
+		var ambient = _ambient_light_at(floor_world)
+		var light_local = model.model_world.affine_inverse() * _global_light_world
+		if not ambient.is_equal_approx(model.rig.ambient) or light_local.distance_to(model.rig.light_local) > 1.0:
+			model.rig.ambient = ambient
+			model.rig.light_local = light_local
+			model.rig.dirty = true
+			if model.apply_mesh.is_valid():
+				model.apply_mesh.call(model.rig.build_mesh())
+
+# ---- Experimental modern lighting / shadows (Options; GameSettings [graphics]) ----
+# Visual layers: BSP = 4 (bit 3), characters = 2 (bit 2), the rest = 1.
+#  - modern lighting: actor materials are per-pixel lit by the scene's Godot
+#    lights (+ the key light below) instead of the baked original lighting.
+#  - modern shadows: a directional "CharacterShadowLight" aimed from the SIF
+#    globalLight casts the characters' shadows. The BSP switches to
+#    gk3_lightmapped_shadowed (lit, but only that light's shadow darkens it),
+#    and scene point lights and the sun stay off the BSP layer.
+
+const LAYER_DEFAULT = 1
+const LAYER_ACTORS = 2
+const LAYER_BSP = 4
+const LIGHTMAPPED_SHADOWED_SHADER = preload("res://shaders/gk3_lightmapped_shadowed.gdshader")
+
+func _graphics_setting(name: String) -> bool:
+	var settings = _settings()
+	return settings != null and bool(settings.get(name))
+
+func _apply_graphics_settings() -> void:
+	var modern_lighting = _graphics_setting("modern_lighting")
+	var shadows = _graphics_setting("modern_shadows")
+	var bsp = get_node_or_null("BSPPreview") as MeshInstance3D
+	if bsp != null:
+		bsp.layers = LAYER_BSP
+		# Only characters cast real-time shadows; the room's own are in its lightmaps.
+		bsp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		var shader = LIGHTMAPPED_SHADOWED_SHADER if shadows else LIGHTMAPPED_SHADER
+		for i in bsp.get_surface_override_material_count():
+			var material = bsp.get_surface_override_material(i) as ShaderMaterial
+			if material != null and material.shader != shader:
+				material.shader = shader
+	# Characters on their own layer; scene lights and the sun never touch the BSP.
+	for mesh in _character_meshes():
+		mesh.layers = LAYER_ACTORS
+		mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	for child in get_children():
+		if child is Light3D:
+			(child as Light3D).light_cull_mask = 0xFFFFF & ~LAYER_BSP
+	if animator != null:
+		for key in animator._models:
+			var model = animator._models[key]
+			if model != null and model.kind == GK3AnimatedModel.KIND_ACTOR:
+				_set_actor_lighting_mode(model, modern_lighting)
+	var light = get_node_or_null("CharacterShadowLight") as DirectionalLight3D
+	if (shadows or modern_lighting) and light == null:
+		light = DirectionalLight3D.new()
+		light.name = "CharacterShadowLight"
+		add_child(light)
+	if light != null:
+		light.visible = shadows or modern_lighting
+		light.shadow_enabled = shadows
+		light.light_cull_mask = LAYER_BSP | LAYER_ACTORS if shadows else LAYER_ACTORS
+		light.light_color = ACTOR_LIGHT_COLOR
+		light.light_energy = 1.0 if modern_lighting else 0.0001   # shadow only with the original lighting
+		light.light_specular = 0.0
+		light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+		light.directional_shadow_max_distance = maxf(scene_preview_size.length() * 1.5, 4.0)
+		light.shadow_blur = 1.0
+		_aim_character_light()
+
+func _character_meshes() -> Array:
+	var meshes = []
+	if player_body != null and is_instance_valid(player_body):
+		var body = player_body.get_node_or_null("Body") as MeshInstance3D
+		if body != null:
+			meshes.append(body)
+	for node in scene_actor_nodes.values():
+		if node != null and is_instance_valid(node):
+			var mesh = node.get_node_or_null("Mesh") as MeshInstance3D
+			if mesh != null:
+				meshes.append(mesh)
+	return meshes
+
+# Original baked lighting (unshaded + vertex colors) or modern per-pixel lighting.
+func _set_actor_lighting_mode(model: GK3AnimatedModel, modern: bool) -> void:
+	if modern == not model.rig.lighting and not model.rig.dirty:
+		return
+	if modern:
+		for material in model.rig.materials:
+			if material is StandardMaterial3D:
+				material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
+				material.vertex_color_use_as_albedo = false
+		model.rig.lighting = false
+		model.rig.dirty = true
+		if model.apply_mesh.is_valid():
+			model.apply_mesh.call(model.rig.build_mesh())
+	elif not model.rig.lighting:
+		_enable_actor_lighting(model)
+		model.rig.ambient = Color(-1, -1, -1)   # force the next lighting update to rebuild
+
+# The key/shadow light shines from the SIF globalLight toward ego (gengine
+# uLightPos is a point light; one directional light approximates it).
+func _aim_character_light() -> void:
+	var light = get_node_or_null("CharacterShadowLight") as DirectionalLight3D
+	var bsp = get_node_or_null("BSPPreview") as Node3D
+	if light == null or not light.visible or bsp == null:
+		return
+	var target_world = _player_world_feet() if player_body != null and is_instance_valid(player_body) else scene_preview_bounds_center
+	var from_preview = bsp.global_transform * _global_light_world
+	var to_preview = bsp.global_transform * target_world
+	var direction = (to_preview - from_preview)
+	if direction.length_squared() < 0.000001:
+		return
+	# Keep it from grazing the floor: at least ~35 degrees down.
+	direction = direction.normalized()
+	if direction.y > -0.57:
+		direction.y = -0.57
+		direction = direction.normalized()
+	light.global_transform = Transform3D(Basis.looking_at(direction, Vector3.UP if absf(direction.y) < 0.99 else Vector3.FORWARD), to_preview)
+
 # ---- Mouse look (M / middle mouse button) ----
 # Two mouse modes: the default point-and-click interaction, and mouse look,
 # where the captured mouse turns the camera (yaw/pitch, like the arrow keys).
@@ -613,8 +785,8 @@ func set_mouse_look(enabled: bool) -> void:
 			game_hud.clear_interaction_prompt()
 
 func _mouse_look_rotate(relative: Vector2) -> void:
-	# Scripted camera glides own the camera while they run.
-	if not _glide.is_empty():
+	# Scripted camera glides and cutscenes own the camera while they run.
+	if not _glide.is_empty() or is_camera_locked():
 		return
 	var settings = _settings()
 	var sensitivity = MOUSE_LOOK_SENSITIVITY * (float(settings.mouse_look_speed) if settings != null else 1.0)
@@ -708,6 +880,7 @@ func _process(delta: float) -> void:
 		_update_ego_walk_animation()
 	_update_fidgets(delta)
 	_update_npc_walks(delta)
+	_update_actor_lighting()
 	# Something else took over the mouse (menu, screen, action bar, timeblock).
 	if mouse_look and not _can_mouse_look():
 		set_mouse_look(false)
@@ -751,7 +924,7 @@ func _process(delta: float) -> void:
 				print("[MovementDebug] player @ %s" % _format_vec3(player_body.global_position))
 			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
 
-	if _ui_screen_showing():
+	if _ui_screen_showing() or is_camera_locked():
 		return
 	# The camera is always free-fly via WASD/arrows; it is never locked to
 	# or auto-oriented behind the player character.
@@ -1231,6 +1404,8 @@ func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, obje
 			textured_surface_count += 1
 		if lightmap_texture != null:
 			var lightmapped = _create_lightmapped_material(material.albedo_texture, lightmap_texture)
+			if _graphics_setting("modern_shadows"):
+				lightmapped.shader = LIGHTMAPPED_SHADOWED_SHADER
 			lightmapped.set_shader_parameter("object_hidden_mask", objects.mask_texture)
 			lightmapped.set_shader_parameter("use_object_mask", true)
 			surface_materials.append(lightmapped)
@@ -1468,6 +1643,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	scene_inspect_cameras = general_info.get("inspect_cameras", []) + timeblock_info.get("inspect_cameras", [])
 	_load_walker_boundary(general_info, timeblock_info)
 	_load_camera_bounds(general_info, timeblock_info)
+	_global_light_world = timeblock_info.get("global_light", general_info.get("global_light", scene_preview_bounds_center + Vector3(0, 1000, 0)))
 	inspect_noun = ""
 	_inspect_start = {}
 	_glide = {}
@@ -1509,6 +1685,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 			continue
 		var node = _spawn_world_model(world_root, str(actor.get("model", "")), "Actor_" + noun, noun, "", not actor.get("hidden", false), true)
 		if node == null:
+			push_warning("Actor %s: model %s could not be loaded" % [noun, actor.get("model", "")])
 			continue
 		scene_actor_nodes[noun.to_upper()] = node
 		var actor_position = scene_positions.get(_normalize_position_label(actor.get("pos", "")), {})
@@ -1534,8 +1711,69 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		spawned_props += 1
 	print("Scene entities: ego=%s actors=%d props=%d (missing models: %s)" % [ego_noun, spawned_actors, spawned_props, ", ".join(missing_props)])
 	_apply_init_anims(general_info, timeblock_info)
+	_apply_clothes()
 	_setup_scene_fidgets(general_info, timeblock_info)
+	call_deferred("_apply_graphics_settings")
 	_blink_timers.clear()
+
+# gengine GKActor::Init: each actor wears the CHARACTERS.TXT "Clothes<tb>" anim
+# (MTEXTURES swapping shirt/trousers textures) of the latest timeblock at or
+# before the current one, else "ClothesDefault". E.g. Mosely's MOS_SHRT is a
+# 2x2 white placeholder that MOSCLOTHES110A turns into MOS_RED.
+func _apply_clothes() -> void:
+	var models = []
+	if ego_model_name != "":
+		models.append(ego_model_name)
+	for node in scene_actor_nodes.values():
+		if node != null and is_instance_valid(node):
+			models.append(_model_name_of(node))
+	var now = _timeblock_order(start_timeblock)
+	for model_name in models:
+		var anim = _clothes_anim_for(_character_config(model_name).get("clothes", []), now)
+		if anim != "":
+			_get_animator().start(anim, {})
+
+# Pick from [[timeblock or "Default", anim], ...] (gengine: later entries win).
+static func _clothes_anim_for(clothes: Array, now: int) -> String:
+	var chosen = ""
+	for entry in clothes:
+		var when = str(entry[0])
+		if when.nocasecmp_to("Default") == 0:
+			if chosen == "":
+				chosen = str(entry[1])
+		elif now >= _timeblock_order(when):
+			chosen = str(entry[1])
+	return chosen
+
+# "110A" -> sortable (day, 24h hour): day*100 + hour; 12P is noon, 12A midnight.
+static func _timeblock_order(timeblock: String) -> int:
+	var tb = timeblock.strip_edges().to_upper()
+	if tb.length() < 4:
+		return 0
+	var day = tb.substr(0, 1).to_int()
+	var hour = tb.substr(1, 2).to_int() % 12
+	if tb.substr(3, 1) == "P":
+		hour += 12
+	return day * 100 + hour
+
+# Submesh colors of a .MOD in surface order (submeshes with geometry, like
+# get_or_build_actor_mesh / GK3ModelRig). gengine MeshRenderer: each submesh
+# material is its texture (or white) times this color.
+func _model_surface_colors(model_asset: String) -> Array:
+	var colors = []
+	var decoded = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, model_asset))
+	for mesh_block in decoded.get("meshes", []):
+		for sub in mesh_block.get("submeshes", []):
+			if (sub.vertices as PackedVector3Array).is_empty() or (sub.indices as PackedInt32Array).is_empty():
+				continue
+			colors.append(sub.get("color", Color.WHITE))
+	return colors
+
+# Applies a submesh color: untextured submeshes show it, textured ones are tinted by it.
+static func _apply_submesh_color(material: StandardMaterial3D, color: Color) -> void:
+	if material == null:
+		return
+	material.albedo_color = color
 
 # Builds a .MOD mesh as a child of the world-space root and registers it with
 # GK3SceneObjects for ShowModel/HideModel and picking. Actors get their mesh
@@ -1560,8 +1798,12 @@ func _spawn_world_model(world_root: Node3D, model_name: String, node_name: Strin
 	var texture_cache = {}
 	var normal_cache = {}
 	var surface_names: Array = bundle["surface_texture_names"]
+	var colors = _model_surface_colors(resolved)
 	for i in range(surface_names.size()):
-		mesh_instance.set_surface_override_material(i, _create_surface_material(current_result_data, surface_names[i], attempted, texture_cache, normal_cache))
+		var material = _create_surface_material(current_result_data, surface_names[i], attempted, texture_cache, normal_cache)
+		if i < colors.size():
+			_apply_submesh_color(material, colors[i])
+		mesh_instance.set_surface_override_material(i, material)
 	node.add_child(mesh_instance)
 	node.visible = visible
 	if scene_objects != null:
@@ -2198,8 +2440,12 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 	var texture_cache = {}
 	var normal_texture_cache = {}
 	var materials = []
+	var colors = _model_surface_colors(resolved_name)
 	for texture_name in mesh_bundle["surface_texture_names"]:
-		materials.append(_create_surface_material(current_result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache))
+		var material = _create_surface_material(current_result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
+		if materials.size() < colors.size():
+			_apply_submesh_color(material, colors[materials.size()])
+		materials.append(material)
 
 	return {
 		"mesh": mesh,
@@ -2218,13 +2464,15 @@ func _resolve_model_asset_name(result_data: Dictionary, model_name: String) -> S
 	var candidate = model_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
 	if candidate == "":
 		return ""
+	# A bare name means a .MOD: look that up first. find_asset's extension
+	# fallback would otherwise match another asset with the same base name
+	# (e.g. "mos" -> MOS.BMP, so Mosely was never spawned).
+	if candidate.get_extension() == "":
+		var with_extension = candidate + ".MOD"
+		if not asset_loader.find_asset(result_data, with_extension).is_empty():
+			return with_extension
 	if not asset_loader.find_asset(result_data, candidate).is_empty():
 		return candidate
-	if not candidate.contains("."):
-		for extension in [".MOD", ".mod"]:
-			var with_extension = candidate + extension
-			if not asset_loader.find_asset(result_data, with_extension).is_empty():
-				return with_extension
 	return ""
 
 func _build_proxy_mesh(shape: String, size: Vector3) -> Mesh:
@@ -2654,30 +2902,84 @@ func _load_walker_boundary(general_info: Dictionary, timeblock_info: Dictionary)
 
 # Walks ego to a GK3 world position along the walker boundary (straight if the
 # scene has none). Same options as player_character.walk_path.
-func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable()) -> void:
+# `allow_skip`: off-screen path skipping (false for walks from ego's own GAS).
+func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable(), allow_skip := true) -> void:
 	if player_body == null or not is_instance_valid(player_body):
 		return
-	var points = []
+	# World-space nodes after the start (where ego already stands).
+	var nodes = []
 	if walker_boundary != null:
 		var path = walker_boundary.find_path(_player_world_feet(), world_target, _walker_obstacles(ego_noun))
 		var world_points: PackedVector3Array = path.points
-		# The first node is where ego already stands.
 		for i in range(1, world_points.size()):
-			points.append(_world_to_player_space(Vector3(world_points[i].x, world_target.y, world_points[i].z)))
+			nodes.append(Vector3(world_points[i].x, world_target.y, world_points[i].z))
 		if exact:
 			# Exact walks always end on the requested spot, even off the walkable
 			# map (gengine WalkToInternal mustReachDestination appends it): anim
 			# start poses often stand right against furniture.
-			var exact_point = _world_to_player_space(world_target)
-			if path.reached and not points.is_empty():
-				points[points.size() - 1] = exact_point
+			if path.reached and not nodes.is_empty():
+				nodes[nodes.size() - 1] = world_target
 			else:
-				points.append(exact_point)
+				nodes.append(world_target)
 		if not path.reached:
 			print("Walker boundary: no full path to %s, walking as close as possible" % _format_vec3(world_target))
 	else:
-		points.append(_world_to_player_space(world_target))
+		nodes.append(world_target)
+	if allow_skip:
+		nodes = _skip_offscreen_path(nodes, final_yaw)
+	var points = []
+	for node in nodes:
+		points.append(_world_to_player_space(node))
 	player_body.walk_path(points, finish, final_yaw, exact, stop_check)
+
+# gengine Walker::SkipPathNodesOutsideFrustum: when ego starts off-screen, he
+# skips the part of the path the camera can't see. He warps to the node right
+# before the first visible one (facing along the path), or straight to the
+# destination when no node is visible, so a click doesn't mean a long walk in
+# from off-screen. A node counts as visible if any point from the floor to the
+# head (CHARACTERS.TXT walker height + shoe thickness) is in the view frustum.
+# The walk-start anim is skipped too. Returns the remaining world nodes.
+func _skip_offscreen_path(nodes: Array, final_yaw: float) -> Array:
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if camera == null or bsp_node == null or nodes.is_empty():
+		return nodes
+	var cfg = _character_config(ego_model_name)
+	var height = float(cfg.get("walker_height", 70.0)) + float(cfg.get("shoe_thickness", 0.0))
+	var start = _player_world_feet()
+	var all_nodes = [start] + nodes
+	var visible = func(p: Vector3) -> bool:
+		for k in 5:
+			var point = p + Vector3(0.0, height * k / 4.0, 0.0)
+			if camera.is_position_in_frustum(bsp_node.global_transform * point):
+				return true
+		return false
+	var first_visible = -1
+	for i in all_nodes.size():
+		if visible.call(all_nodes[i]):
+			first_visible = i
+			break
+	if first_visible == 0:
+		return nodes   # ego is on screen: walk normally
+	var warp: Vector3
+	var heading: float
+	var remaining: Array
+	if first_visible == -1:
+		# Nothing visible: straight to the destination.
+		warp = all_nodes[all_nodes.size() - 1]
+		var from: Vector3 = all_nodes[all_nodes.size() - 2] if all_nodes.size() >= 2 else start
+		heading = rad_to_deg(-final_yaw) if not is_nan(final_yaw) else GK3ApproachPlanner.heading_from_direction(warp - from)
+		remaining = [warp]
+	else:
+		warp = all_nodes[first_visible - 1]
+		heading = GK3ApproachPlanner.heading_from_direction(all_nodes[first_visible] - warp)
+		remaining = all_nodes.slice(first_visible)
+	print("Walker: SkipToView from %s to %s (heading %.1f)" % [_format_vec3(start), _format_vec3(warp), heading])
+	player_body.position = _world_to_player_space(warp)
+	_set_player_heading(heading)
+	_notify_animated_actor_moved(ego_model_name)
+	_ego_skip_walk_start = true
+	return remaining
 
 # Sheep WalkerBoundaryBlockModel/UnblockModel/BlockRegion/UnblockRegion.
 func _on_sheep_walker_boundary(kind: String, model_name: String, region: int, boundary_region: int) -> void:
@@ -2875,21 +3177,28 @@ func _face_for(noun: String) -> Dictionary:
 	var config = _face_configs().get(face_id, {})
 	if mesh_instance != null and mesh_instance.mesh != null and not config.is_empty():
 		var offset_parts = str(config.get("mouth offset", "0,0")).split(",")
+		# Every surface using <face>_FACE shares the composited texture: faces are
+		# often split over several submeshes (Jean's has two), and gengine updates
+		# the one face Texture they all reference.
+		var face_materials = []
+		# FACES.TXT "Face Name" overrides <face>_FACE (gengine CharacterManager).
+		var face_texture = str(config.get("face name", face_id + "_FACE")).get_basename().to_upper()
 		for i in range(mesh_instance.mesh.get_surface_count()):
 			var material = mesh_instance.get_surface_override_material(i) if i < mesh_instance.get_surface_override_material_count() else null
 			if material == null:
 				material = mesh_instance.mesh.surface_get_material(i)
-			if material is StandardMaterial3D and str(material.get_meta("texture_name", "")).get_basename().to_upper() == face_id + "_FACE" and material.albedo_texture != null:
-				var base: Image = material.albedo_texture.get_image()
-				if base == null:
-					break
+			if material is StandardMaterial3D and str(material.get_meta("texture_name", "")).get_basename().to_upper() == face_texture and material.albedo_texture != null:
+				face_materials.append(material)
+		if not face_materials.is_empty():
+			var base: Image = face_materials[0].albedo_texture.get_image()
+			if base != null:
 				base = base.duplicate()
 				base.convert(Image.FORMAT_RGBA8)
 				var texture = ImageTexture.create_from_image(base)
-				material.albedo_texture = texture
-				state = { "material": material, "base": base, "texture": texture, "id": face_id,
+				for material in face_materials:
+					material.albedo_texture = texture
+				state = { "material": face_materials[0], "materials": face_materials, "base": base, "texture": texture, "id": face_id,
 					"offset": Vector2i(int(offset_parts[0].to_int()), int(offset_parts[1].to_int()) if offset_parts.size() > 1 else 0) }
-				break
 	_face_states[key] = state
 	return state
 
@@ -3175,30 +3484,32 @@ func _walk_start_anim(anims: Dictionary, position: Vector3, heading_degrees: flo
 	return anims.start
 
 # Plays start/turn anim then the walk loop (anchored) on an actor's model.
-func _begin_walk_anims(anims: Dictionary, start_anim: String, still_walking: Callable) -> void:
+# `from_gas`: a walk started by the actor's own GAS (WALKTO); its walk anims
+# count as autoscript anims, so they don't stop that GAS.
+func _begin_walk_anims(anims: Dictionary, start_anim: String, still_walking: Callable, from_gas := false) -> void:
 	var anim_player = _get_animator()
 	if anims.stop != "":
 		anim_player.stop(anims.stop)
 	var start_loop = func() -> void:
 		if still_walking.call() and anims.walk != "":
-			anim_player.start(anims.walk, { "loop": true, "anchor": true })
+			anim_player.start(anims.walk, { "loop": true, "anchor": true, "from_autoscript": from_gas })
 	if start_anim != "" and anim_player.load_animation(start_anim) != null:
-		anim_player.start(start_anim, { "anchor": true, "finish": start_loop })
+		anim_player.start(start_anim, { "anchor": true, "finish": start_loop, "from_autoscript": from_gas })
 	else:
 		start_loop.call()
 
-func _end_walk_anims(anims: Dictionary, finish := Callable()) -> void:
+func _end_walk_anims(anims: Dictionary, finish := Callable(), from_gas := false) -> void:
 	var anim_player = _get_animator()
 	for key in ["start", "turn_left", "turn_right", "walk"]:
 		if anims[key] != "":
 			anim_player.stop(anims[key])
 	if anims.stop != "" and anim_player.load_animation(anims.stop) != null:
-		anim_player.start(anims.stop, { "anchor": true, "finish": finish })
+		anim_player.start(anims.stop, { "anchor": true, "finish": finish, "from_autoscript": from_gas })
 	elif finish.is_valid():
 		finish.call()
 
 # Walks an actor (ego or NPC) to a GK3 world position along the boundary.
-func _walk_actor(noun: String, world_target: Vector3, done := Callable(), heading := NAN, exact := true) -> void:
+func _walk_actor(noun: String, world_target: Vector3, done := Callable(), heading := NAN, exact := true, from_gas := false) -> void:
 	var key = noun.to_upper()
 	if key == ego_noun:
 		_walk_ego(world_target, done, NAN if is_nan(heading) else _heading_to_player_yaw(heading), exact)
@@ -3225,12 +3536,12 @@ func _walk_actor(noun: String, world_target: Vector3, done := Callable(), headin
 		points.append(world_target)
 	var anims = _walk_anims_for(key, model_name)
 	var speed = _walk_stride_speed(anims.walk, model_name)
-	var walk = { "node": node, "points": points, "speed": speed if speed > 0.0 else 37.0, "done": done, "heading": heading, "anims": anims, "model": model_name }
+	var walk = { "node": node, "points": points, "speed": speed if speed > 0.0 else 37.0, "done": done, "heading": heading, "anims": anims, "model": model_name, "from_gas": from_gas }
 	var previous = _npc_walks.get(key)
 	_npc_walks[key] = walk   # a new walk replaces the old one (its callback is dropped)
 	if previous == null and not points.is_empty():
 		var goal: Vector3 = points[points.size() - 1]
-		_begin_walk_anims(anims, _walk_start_anim(anims, node.position, rad_to_deg(node.rotation.y), goal), func() -> bool: return _npc_walks.has(key))
+		_begin_walk_anims(anims, _walk_start_anim(anims, node.position, rad_to_deg(node.rotation.y), goal), func() -> bool: return _npc_walks.has(key), from_gas)
 
 func _update_npc_walks(delta: float) -> void:
 	for key in _npc_walks.keys():
@@ -3262,7 +3573,7 @@ func _update_npc_walks(delta: float) -> void:
 			_npc_walks.erase(key)
 			if not is_nan(float(walk.heading)):
 				node.rotation.y = deg_to_rad(float(walk.heading))
-			_end_walk_anims(walk.anims, func() -> void: call_deferred("_resume_idle_fidgets"))
+			_end_walk_anims(walk.anims, func() -> void: call_deferred("_resume_idle_fidgets"), bool(walk.get("from_gas", false)))
 			var done: Callable = walk.done
 			if done.is_valid():
 				done.call()
@@ -3525,6 +3836,14 @@ func _set_model_lighting(model_name: String, color: Color) -> void:
 	if mesh_instance == null or mesh_instance.mesh == null:
 		return
 	var model = animator._models.get(GK3Animator.model_key(model_name)) if animator != null else null
+	if model != null and model.rig.lighting:
+		model.set_meta("fixed_lighting", true)
+		model.rig.ambient = color
+		model.rig.light_color = Color.BLACK
+		model.rig.dirty = true
+		if model.apply_mesh.is_valid():
+			model.apply_mesh.call(model.rig.build_mesh())
+		return
 	for i in range(mesh_instance.mesh.get_surface_count()):
 		var material = mesh_instance.get_surface_override_material(i) if i < mesh_instance.get_surface_override_material_count() else null
 		if material == null:
@@ -4008,23 +4327,28 @@ func _set_game_cursor(cursor_name: String) -> void:
 	if cursor_name == "":
 		Input.set_custom_mouse_cursor(null)
 		return
-	var key = cursor_name.to_upper()
+	var ui_factor = maxi(1, int(round(get_tree().root.content_scale_factor)))
+	var key = "%s@%d" % [cursor_name.to_upper(), ui_factor]
 	if not _cursor_cache.has(key):
 		var entry = null
-		var cur_asset = key + ".CUR"
+		var cur_asset = cursor_name.to_upper() + ".CUR"
 		if not asset_loader.find_asset(current_result_data, cur_asset).is_empty():
 			var fields = {}
 			for line in asset_loader.read_asset(current_result_data, cur_asset).get_string_from_ascii().split("\n"):
 				var eq = line.find("=")
 				if eq > 0 and not line.strip_edges().begins_with(";"):
 					fields[line.substr(0, eq).strip_edges().to_lower()] = line.substr(eq + 1).strip_edges()
-			var image = _ui_image(str(fields.get("sprite name", key)).to_upper() + ".BMP")
+			var image = _ui_image(str(fields.get("sprite name", cursor_name)).to_upper() + ".BMP")
 			if image != null:
 				var frames = maxi(1, int(fields.get("frame count", "1")))
 				if frames > 1:
 					image = image.get_region(Rect2i(0, 0, image.get_width() / frames, image.get_height()))
 				var hotspot_parts = str(fields.get("hotspot", "0,0")).split(",")
 				var hotspot = Vector2(float(hotspot_parts[0]), float(hotspot_parts[1]) if hotspot_parts.size() > 1 else 0.0)
+				if ui_factor > 1 and image.get_width() * ui_factor <= 256 and image.get_height() * ui_factor <= 256:
+					image = image.duplicate()
+					image.resize(image.get_width() * ui_factor, image.get_height() * ui_factor, Image.INTERPOLATE_NEAREST)
+					hotspot *= ui_factor
 				entry = { "texture": ImageTexture.create_from_image(image), "hotspot": hotspot }
 		_cursor_cache[key] = entry
 	var cursor = _cursor_cache[key]
@@ -4051,6 +4375,8 @@ func _setup_ui_fonts(result_data: Dictionary) -> void:
 	var settings = _settings()
 	if settings != null:
 		settings.changed.connect(_apply_text_settings)
+		settings.display_changed.connect(func() -> void: call_deferred("_apply_text_settings"))
+		settings.graphics_changed.connect(_apply_graphics_settings)
 	get_viewport().size_changed.connect(_apply_text_settings)
 	get_tree().node_added.connect(_on_ui_node_added)
 	_apply_text_settings()
@@ -4726,16 +5052,23 @@ func _create_fidget_controller(noun: String, model_name: String) -> GK3FidgetCon
 			return false
 		return anim_player.start(anim, { "from_autoscript": true, "allow_move": moving, "finish": done })
 	player.walk_to = func(position_name: String, position: Vector3, done: Callable) -> bool:
-		# Only ego can walk so far (NPC walking is not implemented).
-		if controller.noun != ego_noun or player_body == null:
+		var is_ego = controller.noun == ego_noun
+		if (is_ego and player_body == null) or (not is_ego and not scene_actor_nodes.has(controller.noun)):
 			return false
 		var target = position
+		var heading = NAN
 		if position_name != "":
 			var entry = scene_positions.get(_normalize_position_label(position_name), {})
 			if entry.is_empty():
+				push_warning("GAS WALKTO %s: position %s not found" % [controller.noun, position_name])
 				return false
 			target = entry.pos
-		_walk_ego(target, done)
+			if str(entry.get("heading", "")) != "":
+				heading = _parse_heading(entry.get("heading", ""))
+		if is_ego:
+			_walk_ego(target, done, NAN, false, Callable(), false)
+		else:
+			_walk_actor(controller.noun, target, done, heading, true, true)
 		return true
 	player.distance = func(noun_a: String, noun_b: String) -> float:
 		var a = _noun_world_position(noun_a)
@@ -4800,8 +5133,13 @@ func _setup_scene_fidgets(general_info: Dictionary, timeblock_info: Dictionary) 
 		var controller = _create_fidget_controller(noun, str(actor.get("model", "")))
 		for slot in [GK3FidgetController.IDLE, GK3FidgetController.TALK, GK3FidgetController.LISTEN]:
 			controller.slots[slot] = str(actor.get(slot, ""))
-		if str(actor.get("initanim", "")) == "" and str(actor.get("model", "")).to_upper() != "JAM" and not actor.get("hidden", false):
-			controller.start(GK3FidgetController.IDLE)
+		if str(actor.get("model", "")).to_upper() != "JAM" and not actor.get("hidden", false):
+			if str(actor.get("initanim", "")) == "":
+				controller.start(GK3FidgetController.IDLE)
+			else:
+				# gengine GKActor::OnLateUpdate: the idle starts on the first update,
+				# after the init anim has posed the actor.
+				controller.call_deferred("start", GK3FidgetController.IDLE)
 	for model in general_info.get("models", []) + timeblock_info.get("models", []):
 		if str(model.get("type", "")).to_lower() != "gasprop" or str(model.get("gas", "")) == "":
 			continue
@@ -4918,6 +5256,8 @@ func _character_config(model_name: String) -> Dictionary:
 # Model name (from an .ACT) -> animated model bound to its scene node, created
 # on first use: the static mesh is replaced by a rig-built one from then on.
 func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
+	if model_name.to_upper().begins_with("DOR_"):
+		return _make_facing_helper(model_name)
 	var bsp_node = get_node_or_null("BSPPreview") as Node3D
 	var world_root = get_node_or_null("BSPPreview/SceneEntities") as Node3D
 	if bsp_node == null or world_root == null:
@@ -4954,6 +5294,14 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 	var is_actor = is_ego or (actor_node != null and actor_node.name.begins_with("Actor_"))
 	model.kind = GK3AnimatedModel.KIND_ACTOR if is_actor else GK3AnimatedModel.KIND_PROP
 	model.config = _character_config(model_name) if is_actor else {}
+	if is_actor:
+		_enable_actor_lighting(model)
+		if _graphics_setting("modern_lighting"):
+			_set_actor_lighting_mode(model, true)
+	if is_actor and animator != null:
+		# gengine Scene: DOR_<model> is loaded for each actor that has one.
+		model.facing_helper = animator._model("DOR_" + model_name)
+		model.facing_helper_reversed = model_name.to_upper() in ["MOS", "DEM"]
 	model.scripted_anim_started = func() -> void: _on_scripted_anim(model_name)
 	model.anim_stopped = func() -> void: call_deferred("_resume_idle_fidgets")
 	model.model_world = bsp_node.global_transform.affine_inverse() * mesh_instance.global_transform
@@ -4979,6 +5327,21 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 			scene_objects.set_box_geometry(model_name, _world_aabb(mesh_instance), _world_faces(mesh_instance))
 	print("Animated model ready: %s (%s%s)" % [model_name, model.kind, ", CHARACTERS.TXT axes" if not model.config.is_empty() else ""])
 	return model
+
+# An actor's facing helper DOR_<model>: an invisible model the walk anims
+# animate next to the body (gengine Scene creates it as a hidden GKProp).
+func _make_facing_helper(model_name: String) -> GK3AnimatedModel:
+	# Ask for the .MOD explicitly: the bare name would also match DOR_<model>.ACT files.
+	var resolved = model_name.to_upper().get_basename() + ".MOD"
+	if asset_loader.find_asset(current_result_data, resolved).is_empty():
+		return null
+	var decoded = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, resolved))
+	if not decoded.get("ok", false):
+		return null
+	var helper = GK3AnimatedModel.new()
+	helper.rig = GK3ModelRig.from_model(decoded, resolved)
+	helper.kind = GK3AnimatedModel.KIND_PROP
+	return helper
 
 # Ego walk cycle (gengine Walker: StartAnim/ContAnim/StopAnim from
 # CHARACTERS.TXT). Played anchored to the moving body, at a walk speed derived
@@ -5014,6 +5377,11 @@ func _update_ego_walk_animation() -> void:
 			ego_walk_speed = _walk_speed_from_anim(walk_anim, cfg)
 		var goal_preview = player_body._waypoints.back() if not player_body._waypoints.is_empty() else player_body._target_position
 		var start_anim = anims.start
+		if _ego_skip_walk_start:
+			# Warped on screen (SkipToView): no start anim (gengine skips it).
+			_ego_skip_walk_start = false
+			start_anim = ""
+			goal_preview = null
 		if goal_preview != null:
 			var bsp_node = get_node_or_null("BSPPreview") as Node3D
 			var goal_world = bsp_node.transform.affine_inverse() * (goal_preview as Vector3) if bsp_node != null else (goal_preview as Vector3)
@@ -5145,6 +5513,11 @@ func _anim_start_pose_for(model_name: String, anim_name: String) -> Dictionary:
 
 func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
+	# Actor ambient uses every BSP light (gengine BSP::CalculateAmbientLightColor),
+	# not just the ones turned into Godot lights below.
+	_ambient_lights.clear()
+	for light_data in lights:
+		_ambient_lights.append({ "pos": light_data["position"], "radius": float(light_data["radius"]), "color": _surface_light_color(mul_textures, int(light_data.get("surface", 0))) })
 	var range_multiplier = 1.05 if current_scene_is_interior else 0.65
 	var energy_scale = 3.0 if current_scene_is_interior else 2.0
 	var energy_bias = 1.0 if current_scene_is_interior else 0.6

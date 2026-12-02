@@ -16,6 +16,13 @@ var meshes := []            # [{ transform, submeshes: [{ positions, normals, uv
 var surface_count := 0
 var materials := []         # per surface
 var dirty := true
+# Actor lighting (gengine Uber.glsl FEATURE_LIGHTING): per vertex,
+# ambient + light_color * max(0, N.L) toward light_local (the scene's global
+# light, model space), baked into vertex colors for unshaded materials.
+var lighting := false
+var light_local := Vector3(0, 1000, 0)
+var light_color := Color(0.6, 0.6, 0.6)
+var ambient := Color(0.5, 0.5, 0.5)
 
 
 static func from_model(decoded: Dictionary, name: String) -> GK3ModelRig:
@@ -79,6 +86,19 @@ func get_local_point(mesh_index: int, submesh_index: int, vertex_index: int) -> 
 		return null
 	return (meshes[mesh_index].transform as Transform3D) * positions[vertex_index]
 
+# Facing of a DOR_<model> facing helper (gengine GetModelFacingDirection,
+# scenario A): its first triangle is an arrow whose tip is vertex 0 (vertex 2
+# for Mosely/Demon, `reversed`); model-local, flattened. null if unusable.
+func dor_facing(reversed := false) -> Variant:
+	var p0: Variant = get_local_point(0, 0, 0)
+	var p1: Variant = get_local_point(0, 0, 1)
+	var p2: Variant = get_local_point(0, 0, 2)
+	if p0 == null or p1 == null or p2 == null:
+		return null
+	var dir: Vector3 = ((p2 as Vector3) - ((p0 as Vector3) + (p1 as Vector3)) * 0.5) if reversed else ((p0 as Vector3) - ((p1 as Vector3) + (p2 as Vector3)) * 0.5)
+	dir.y = 0.0
+	return dir.normalized() if dir.length_squared() > 0.000001 else null
+
 func get_mesh_transform(mesh_index: int) -> Transform3D:
 	return meshes[mesh_index].transform if mesh_index >= 0 and mesh_index < meshes.size() else Transform3D.IDENTITY
 
@@ -106,6 +126,14 @@ func build_mesh() -> ArrayMesh:
 			arrays.resize(Mesh.ARRAY_MAX)
 			arrays[Mesh.ARRAY_VERTEX] = verts
 			arrays[Mesh.ARRAY_NORMAL] = normals
+			if lighting and normals.size() == verts.size():
+				var colors := PackedColorArray()
+				colors.resize(verts.size())
+				for i in verts.size():
+					var to_light := (light_local - verts[i]).normalized()
+					var d := maxf(normals[i].dot(to_light), 0.0)
+					colors[i] = Color(ambient.r + light_color.r * d, ambient.g + light_color.g * d, ambient.b + light_color.b * d, 1.0)
+				arrays[Mesh.ARRAY_COLOR] = colors
 			arrays[Mesh.ARRAY_TEX_UV] = sub.uvs
 			arrays[Mesh.ARRAY_INDEX] = sub.indices
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)

@@ -10,9 +10,20 @@ extends Node
 #   mouse_look_speed   multiplier for mouse-look turning (M / middle click)
 #   camera_move_speed  multiplier for WASD/Space/Ctrl camera movement
 #   debug_free_camera  debug: camera movement ignores the scene's camera bounds
+#   modern_lighting  experimental: characters lit by Godot's real-time lights
+#                    (per pixel) instead of the original baked ambient + key light
+#   modern_shadows   experimental: characters cast real-time shadows on the room
+#   window_mode  "windowed" (maximized, native pixels) or "fullscreen" (borderless at
+#                the desktop resolution); F11 / Alt+Enter toggles
+#   ui_scale     0 = auto, or a fixed factor for all 2D UI (verb icons, HUD,
+#                screens, menus) over the native-resolution 3D view. Auto follows
+#                gengine UI::GetScaleFactor: floor(window height / 480), so the
+#                640x480-authored art keeps its proportions and stays pixel-exact.
 
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
+signal display_changed    # window mode / UI scale
+signal graphics_changed   # modern lighting / shadows
 
 const PATH := "user://settings.cfg"
 const FONT_ORIGINAL := "original"
@@ -20,17 +31,53 @@ const FONT_MODERN := "modern"
 const TEXT_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
 const SPEED_MIN := 0.1
 const SPEED_MAX := 5.0
+const WINDOWED := "windowed"
+const FULLSCREEN := "fullscreen"
+const UI_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
 
 var font_style := FONT_ORIGINAL
 var text_scale := 0.0
 var mouse_look_speed := 1.0
 var camera_move_speed := 1.0
 var debug_free_camera := false
+var window_mode := WINDOWED
+var modern_lighting := false
+var modern_shadows := false
+var ui_scale := 0.0
 var path := PATH   # tests point this elsewhere
 
 
 func _ready() -> void:
 	load_settings()
+	var root_window := get_tree().root
+	# The 3D view renders at the window's native resolution; all 2D (CanvasItems:
+	# verb bar, HUD, screens, menus) is scaled by the UI scale (canvas_items
+	# stretch with base size = window size and factor = UI scale).
+	root_window.content_scale_mode = Window.CONTENT_SCALE_MODE_CANVAS_ITEMS
+	root_window.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE
+	root_window.size_changed.connect(sync_content_scale)
+	display_changed.connect(sync_content_scale)
+	sync_content_scale()
+	apply_window_mode.call_deferred()
+
+func sync_content_scale() -> void:
+	if not is_inside_tree():
+		return
+	var root_window := get_tree().root
+	var size := root_window.size
+	if size.x <= 0 or size.y <= 0:
+		return
+	root_window.content_scale_size = size
+	root_window.content_scale_factor = effective_ui_scale(size.y)
+
+# F11 / Alt+Enter toggle fullscreen anywhere.
+func _input(event: InputEvent) -> void:
+	var key := event as InputEventKey
+	if key == null or not key.pressed or key.echo:
+		return
+	if key.physical_keycode == KEY_F11 or (key.physical_keycode == KEY_ENTER and key.alt_pressed):
+		set_window_mode(WINDOWED if window_mode == FULLSCREEN else FULLSCREEN)
+		get_viewport().set_input_as_handled()
 
 func load_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -42,6 +89,11 @@ func load_settings() -> void:
 	mouse_look_speed = clampf(float(cfg.get_value("controls", "mouse_look_speed", 1.0)), SPEED_MIN, SPEED_MAX)
 	camera_move_speed = clampf(float(cfg.get_value("controls", "camera_move_speed", 1.0)), SPEED_MIN, SPEED_MAX)
 	debug_free_camera = bool(cfg.get_value("debug", "free_camera", false))
+	var mode := str(cfg.get_value("display", "window_mode", WINDOWED))
+	window_mode = mode if mode in [WINDOWED, FULLSCREEN] else WINDOWED
+	ui_scale = maxf(0.0, float(cfg.get_value("display", "ui_scale", 0.0)))
+	modern_lighting = bool(cfg.get_value("graphics", "modern_lighting", false))
+	modern_shadows = bool(cfg.get_value("graphics", "modern_shadows", false))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -51,6 +103,10 @@ func save_settings() -> void:
 	cfg.set_value("controls", "mouse_look_speed", mouse_look_speed)
 	cfg.set_value("controls", "camera_move_speed", camera_move_speed)
 	cfg.set_value("debug", "free_camera", debug_free_camera)
+	cfg.set_value("display", "window_mode", window_mode)
+	cfg.set_value("display", "ui_scale", ui_scale)
+	cfg.set_value("graphics", "modern_lighting", modern_lighting)
+	cfg.set_value("graphics", "modern_shadows", modern_shadows)
 	cfg.save(path)
 
 func set_font_style(style: String) -> void:
@@ -90,6 +146,52 @@ func set_debug_free_camera(enabled: bool) -> void:
 	debug_free_camera = enabled
 	save_settings()
 	controls_changed.emit()
+
+func set_modern_lighting(enabled: bool) -> void:
+	if enabled == modern_lighting:
+		return
+	modern_lighting = enabled
+	save_settings()
+	graphics_changed.emit()
+
+func set_modern_shadows(enabled: bool) -> void:
+	if enabled == modern_shadows:
+		return
+	modern_shadows = enabled
+	save_settings()
+	graphics_changed.emit()
+
+func set_window_mode(mode: String) -> void:
+	if mode == window_mode or not mode in [WINDOWED, FULLSCREEN]:
+		return
+	window_mode = mode
+	save_settings()
+	apply_window_mode()
+	display_changed.emit()
+
+func set_ui_scale(value: float) -> void:
+	value = maxf(0.0, value)
+	if is_equal_approx(value, ui_scale):
+		return
+	ui_scale = value
+	save_settings()
+	display_changed.emit()
+
+# The 2D UI scale for a window `window_height` pixels tall.
+func effective_ui_scale(window_height: float) -> float:
+	if ui_scale > 0.0:
+		return ui_scale
+	return maxf(1.0, floorf(window_height / 480.0))
+
+# Native pixels either way: a maximized window, or borderless fullscreen at the
+# desktop resolution (no exclusive mode switch).
+func apply_window_mode() -> void:
+	if DisplayServer.get_name() == "headless":
+		return
+	if window_mode == FULLSCREEN:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN)
+	else:
+		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MAXIMIZED)
 
 func is_original_font() -> bool:
 	return font_style == FONT_ORIGINAL
