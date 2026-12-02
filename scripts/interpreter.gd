@@ -3265,14 +3265,20 @@ func _update_ego_walk_animation() -> void:
 	var walk_anim = str(cfg.get("walk_anim", ""))
 	if walk_anim == "":
 		return
-	var moving = player_body.is_walking() and Vector2(player_body.velocity.x, player_body.velocity.z).length() > 0.05
+	# Walking = has a walk target (not velocity: it dips for a frame at every
+	# waypoint, which restarted the start/stop anims). Turning in place isn't walking.
+	var moving = player_body._target_position != null
 	var anims = _walk_anims_for(ego_noun, ego_model_name)
 	if moving and not _ego_walking_anim:
 		var model = animator._model(ego_model_name)
 		if model == null:
 			return
 		var own_anims = [anims.walk, anims.stop, anims.start, anims.turn_left, anims.turn_right]
-		var busy = model.is_playing()
+		# Only a scripted anim keeps the walk cycle off; an idle fidget (GAS) doesn't,
+		# and the walk anim then stops it (gengine GKActor::StartAnimation). Letting
+		# the fidget win pinned the model where each fidget anim started, so Gabriel
+		# popped from waypoint to waypoint.
+		var busy = model.is_playing() and not model._from_autoscript
 		for own in own_anims:
 			if own != "" and animator.is_playing(own):
 				busy = false

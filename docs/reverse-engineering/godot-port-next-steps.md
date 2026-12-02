@@ -368,6 +368,11 @@ runtime, so a Sheep compiler was the prerequisite.
     with her walk cycle.
   - Tested: `tests/test_dialogue.gd` — 11 checks; `tests/test_animation.gd` — 44 checks
     (interpolation, parenting).
+  - Fixed: Gabriel popped from waypoint to waypoint — a running idle fidget counted as
+    "busy" so the walk cycle never started, and each fidget anim pinned the model where
+    it began. Fidget (GAS) anims no longer block walk anims (the walk stops the fidget,
+    gengine GKActor::StartAnimation); walking is detected by the walk target, not
+    velocity, so waypoint switches don't restart the start/stop anims.
   - Not yet: eye/blink face animation, moods/expressions/glances, LookAt, soundtracks
     (STK/PlaySoundTrack), other walkers as path obstacles.
 - [x] Timeblock screen and end-of-timeblock flow (gengine GameProgress
