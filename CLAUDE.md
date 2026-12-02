@@ -68,8 +68,12 @@ queries aggressively. Raw evidence files are listed in the analysis doc.
 Phases 2 and 3 core are done: Sheep parse/VM/API, plus `sheep_compiler.gd` (runtime Sheep
 source in NVC/SIF), `action_manager.gd` (NVC actions) and `scene_logic.gd` (SIF conditions,
 action sets, SCENE:ENTER, Sheep-driven location/time changes), wired into `interpreter.gd`.
-Open Phase 3 items are in the roadmap (approaches, hiding SIF-hidden BSP objects, timeblock
-screen). The biggest remaining gap is the ~92 unimplemented sysfuncs (animation, camera,
+Also done: scene objects (`scene_objects.gd`), the VERBS.TXT action bar (`verb_manager.gd`,
+`action_bar.gd`), approaches (`approach_planner.gd`) and the animation core
+(`vertex_animation.gd` ACT, `gk3_animation.gd` ANM, `model_rig.gd`, `animated_model.gd`,
+`animator.gd`, `character_config.gd`). Open items are in the roadmap (GAS fidgets,
+dialogue, walker boundary, topic bar, timeblock screen). Debug overlays are hidden;
+P toggles them. The biggest remaining gap is the ~84 unimplemented sysfuncs (animation, camera,
 dialogue, walking); scene scripts already call them. `tests/test_sheep_api_real.gd` prints
 which are called most.
 

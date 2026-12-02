@@ -60,6 +60,33 @@ static func object_id_from_color(c: Color) -> int:
 func has_object(name: String) -> bool:
 	return _index_by_name.has(name.to_lower())
 
+# Model names (BSP objects, then props/actors) whose noun is `noun`, for inspect
+# cameras labelled by model (gengine Scene::GetSceneObjectByNoun).
+func names_for_noun(noun: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	for id: int in _states:
+		if str(_states[id].noun).nocasecmp_to(noun) == 0:
+			out.append(str(_states[id].name))
+	for key: String in _boxes:
+		if str(_boxes[key].noun).nocasecmp_to(noun) == 0:
+			out.append(key)
+	return out
+
+# World-space bounds of a prop/actor or BSP object by model name (approach
+# targets); an empty AABB if the name is unknown.
+func get_world_aabb(name: String) -> AABB:
+	var key := name.to_lower()
+	if _boxes.has(key):
+		return _boxes[key].aabb
+	var id: int = _index_by_name.get(key, -1)
+	if id < 0 or not _triangles.has(id):
+		return AABB()
+	var tris: PackedVector3Array = _triangles[id]
+	var box := AABB(tris[0], Vector3.ZERO)
+	for p in tris:
+		box = box.expand(p)
+	return box
+
 
 # ---- SIF models ----
 

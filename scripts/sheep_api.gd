@@ -42,6 +42,13 @@ signal inventory_inspect_requested(item: String)  # "" = uninspect
 signal actor_position_requested(actor: String, position: String, init_ego: bool)
 signal model_visibility_requested(model: String, visible: bool)
 signal hit_test_enable_requested(model: String, enabled: bool)
+# Camera inspect (SheepAPI_Camera.cpp). noun "" = the active (last clicked)
+# object; camera "" = the noun's inspect camera or a computed view.
+signal inspect_requested(noun: String, camera: String, done: Callable)
+signal uninspect_requested(done: Callable)
+# Animation (SheepAPI_Animation.cpp). mode: "start" (waits), "move" (waits; the
+# actor keeps its final position), "loop", "stop", "stop_all".
+signal animation_requested(anim: String, mode: String, done: Callable)
 
 # gengine tags threads with layer names; scene changes stop the top layer's threads.
 const GLOBAL_TAG := "Global"
@@ -228,6 +235,17 @@ func _register_all() -> void:
 	r.call("DisableHitTestModel", func(model: String) -> void: hit_test_enable_requested.emit(model, false))
 	r.call("DoesSceneModelExist", func(model: String) -> int: return 1 if _query_scene("exists", model) else 0)
 	r.call("IsSceneModelVisible", func(model: String) -> int: return 1 if _query_scene("visible", model) else 0)
+	# Camera inspect (SheepAPI_Camera.cpp)
+	r.call("InspectObject", func() -> void: _inspect("", ""), true)
+	r.call("DefaultInspect", func(noun: String) -> void: _inspect(noun, ""), true)
+	r.call("InspectModelUsingAngle", func(noun: String, camera: String) -> void: _inspect(noun, camera))
+	r.call("Uninspect", _uninspect, true)
+	# Animation (SheepAPI_Animation.cpp)
+	r.call("StartAnimation", func(anim: String) -> void: _animation(anim, "start"), true)
+	r.call("StartMoveAnimation", func(anim: String) -> void: _animation(anim, "move"), true)
+	r.call("LoopAnimation", func(anim: String) -> void: _animation(anim, "loop"))
+	r.call("StopAnimation", func(anim: String) -> void: _animation(anim, "stop"))
+	r.call("StopAllAnimations", func() -> void: _animation("", "stop_all"))
 	# Inventory (SheepAPI_Inventory.cpp)
 	r.call("DoesEgoHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(_ego(), item) else 0)
 	r.call("DoesGabeHaveInvItem", func(item: String) -> int: return 1 if inventory.has_item_for(GABRIEL, item) else 0)
@@ -362,6 +380,33 @@ func _call_scene_function(function_name: String) -> void:
 		_complete(done)
 	else:
 		scene_function_requested.emit(function_name, done)
+
+
+# ---- Camera inspect ----
+
+func _inspect(noun: String, camera: String) -> void:
+	var done := vm.add_wait()
+	if inspect_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		inspect_requested.emit(noun, camera, done)
+
+func _uninspect() -> void:
+	var done := vm.add_wait()
+	if uninspect_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		uninspect_requested.emit(done)
+
+
+# ---- Animation ----
+
+func _animation(anim: String, mode: String) -> void:
+	var done := vm.add_wait() if mode == "start" or mode == "move" else Callable()
+	if animation_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		animation_requested.emit(anim, mode, done)
 
 
 # ---- Inventory ----

@@ -17,6 +17,7 @@ var compiler: SheepCompiler
 var actions: GK3ActionManager
 var progress: Node
 var inventory: Node
+var verbs := GK3VerbManager.new()   # VERBS.TXT: verb/topic/inventory keywords + icons
 
 var _asset_loader: Node
 var _game_data := {}
@@ -43,8 +44,14 @@ func setup(asset_loader: Node, game_data: Dictionary, data_dir: String, progress
 	actions = GK3ActionManager.new(api, compiler, _read_text)
 	if inventory != null:
 		actions.is_inventory_item = func(verb: String) -> bool: return inventory.has_item_for(progress.get_ego(), verb)
+	verbs = GK3VerbManager.new()
+	verbs.parse(_read_text("VERBS.TXT"))
+	if verbs.get_counts()[GK3VerbManager.KIND_VERB] > 0:
+		# gengine AddActionsToMap only offers keywords VERBS.TXT declares for the bar.
+		actions.is_verb = verbs.is_verb
+		actions.is_topic = verbs.is_topic
 	_condition_cache.clear()
-	print("Scene logic ready: %d sysfunc signatures, %d score events" % [signatures.size(), progress.get_score_table_size() if progress != null else 0])
+	print("Scene logic ready: %d sysfunc signatures, %d score events, verbs %s" % [signatures.size(), progress.get_score_table_size() if progress != null else 0, verbs.get_counts()])
 
 func is_ready() -> bool:
 	return compiler != null and api != null

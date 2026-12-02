@@ -150,8 +150,57 @@ runtime, so a Sheep compiler was the prerequisite.
 - [x] Location/timeblock changes from Sheep: `SetLocation`/`SetTime` stop the scene's
   threads, reload the scene and release the caller (R25 -> HAL via HALL_DOOR:OPEN;
   `SetTime("102P")` reloads HAL with the 102P action sets).
-- [ ] Approaches (walk to `target` before an action runs), verb icons/action bar
-  layout, topic bar and `talkTo` chaining.
+- [x] Action bar (`scripts/action_bar.gd`, `class_name GK3ActionBar`; icons from
+  `scripts/verb_manager.gd`, `class_name GK3VerbManager`)
+  - VERBS.TXT parsed at runtime (88 verbs, 104 inventory items, 89 topics); entries
+    without textures (CLICK) are not bar verbs (gengine VerbManager).
+  - `GK3ActionManager.get_actions`: ANY_OBJECT actions overridden by the noun's own
+    and by GK3's hard-coded group nouns (EMILIO -> BRIDGE_PLAYERS, LSR_* -> LSR...),
+    Z_CHAT dropped when TALK is offered (gengine GetActions).
+  - Bar order [verbs A-Z][active inventory item][CANCEL], centered on the pointer;
+    PICKUP hidden while the inventory shows; custom NVC CANCEL actions; click outside,
+    right-click or any key cancels; hidden when a background action starts. A SIF
+    model's predefined `verb=` runs its action without the bar (gengine Scene::Interact).
+    Scene clicks are ignored while an action plays.
+  - Tested: `tests/test_action_bar.gd` — 37 checks (incl. INSPECT), 0 failures.
+- [x] Approaches (`scripts/approach_planner.gd`, `class_name GK3ApproachPlanner`;
+  carried out by `interpreter._execute_scene_action` and the walker in
+  `player_character.gd`), gengine Scene::ExecuteAction:
+  - WalkTo (exact, ends on the position's heading), NearModel (walk toward the
+    model; within 60 units just turn), TurnToModel, WalkToSee (turn if already in
+    view: within 200 units and a ray from the head reaches one of the AABB's face
+    centers; else walk until it comes into view). Near/Region/TurnTo run immediately.
+  - Walks take a finish callback; a new click drops the pending action. No walker
+    boundary yet: a blocked walk ends where it is and still runs the action.
+  - Anim approaches (every R25 open/close) walk to the anim's first-frame pose: hip
+    point + facing from the ego's ACT frame 0 (gengine WalkToAnimationStart); without
+    animation data they approach the clicked object like NearModel.
+  - Verified in R25: DRESSER:OPEN walks across the room to the armoire; BATHROOM_DOOR:
+    OPEN walks to TO_B25 (heading 47.2) and the script then enters B25; COUCH:SIT and
+    the nightstand turn in place; PLANT/BED:LOOK are already in view and turn.
+  - Tested: `tests/test_approach_planner.gd` — 18 checks, 0 failures.
+  - Fixed along the way: actor .MOD bounds included the undrawn hip/shoe "axes"
+    vertices (origin + 60-unit axis tips), so Gabriel measured 131 units instead of
+    ~75 and his collision capsule stuck in R25's 99-unit ceiling — he jittered while
+    idle and couldn't walk. Bounds now come from drawn triangles; the capsule is
+    sized from the body (radius = height / 8) and keeps its bottom 30% off the floor.
+- [x] INSPECT / INSPECT_UNDO (gengine Scene::Interact, Scene::InspectObject,
+  GameCamera::Inspect/Glide)
+  - Every bar gets INSPECT in front (INSPECT_UNDO while that noun is inspected; an
+    NVC-defined INSPECT is kept; never both). They run as custom actions
+    `wait InspectObject()` / `wait UnInspect()` (`GK3ActionManager.execute_custom_action`).
+  - Sysfuncs: InspectObject (active object), DefaultInspect(noun),
+    InspectModelUsingAngle(noun, camera), Uninspect — waitable until the glide ends.
+  - Camera: the SIF `[INSPECT_CAMERAS]` entry for the noun, then for the model names
+    carrying it (now parsed into their own list, labelled by `noun=`/`model=`; first
+    match wins, general SIF first); else a computed view (actors: 50 units in front of
+    the head; objects: along the current view line, distance = largest AABB side /
+    sin(fov)). 0.25 s glide there and back to the saved view.
+  - Verified in R25: DRESSER glides to its SIF camera (armoire framed), INSPECT_UNDO
+    glides back to the exact start view, BED (no camera) gets a computed view.
+  - Tested in `tests/test_action_bar.gd` (now 37 checks, 0 failures).
+- [ ] Topic bar and `talkTo` chaining, walker boundary (nearest walkable point,
+  pathfinding).
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
@@ -182,13 +231,47 @@ runtime, so a Sheep compiler was the prerequisite.
     ceiling/roof (now casts from just above the position, also per frame); the
     player capsule was half sunk into the floor; SIF camera yaw was off by 180°
     (GK3 yaw 0 looks along +Z; Godot yaw = PI - yaw after the X mirror).
-- [ ] Animations: `initanim=` on props (e.g. r25chair `gabR25sit` puts the chair in
-  place), idle/walk GAS fidgets, StartAnimation; actors currently show their static
-  .MOD pose.
+- [x] Animation core (gengine Animation/VertexAnimation/Animator/VertexAnimator)
+  - `scripts/vertex_animation.gd` (`GK3VertexAnimation`): .ACT parser — per frame and
+    mesh: submesh vertex poses (raw, or 1/2/4-byte deltas), mesh-to-local transforms,
+    bounds; closest-previous-pose sampling. ACTs are Barn zlib (type 1) assets:
+    `asset_loader._read_zlib_asset` (u32 size, 4 unused bytes, zlib stream).
+  - `scripts/gk3_animation.gd` (`GK3Animation`): .ANM parser — HEADER, ACTIONS
+    (absolute placement: worldToModel + rotY(heading) * modelToActor), S/MVISIBILITY,
+    S/MTEXTURES, SOUNDS, OPTIONS FRAMERATE, GK3 keywords (CAMERA used).
+  - `scripts/model_rig.gd` (`GK3ModelRig`): live .MOD pose (mesh transforms + mesh-space
+    vertices, from `decode_gk3_model`'s new `local_vertices`/`transform`); poses persist
+    after an anim ends. Floor point and facing from CHARACTERS.TXT hip/shoe axes.
+  - `scripts/animated_model.gd` (`GK3AnimatedModel`): one vertex anim at a time per
+    model; absolute anims place the model, relative ones start at the actor;
+    move/absolute anims sync the actor to the model's floor point and facing at the
+    end; "anchored" playback pins walk cycles to the moving body.
+  - `scripts/animator.gd` (`GK3Animator`): ANM playback (frame 0 at start, 1/fps per
+    frame, loops wrap one frame early, finish callbacks), Sample for init anims,
+    stop; visibility/camera nodes as signals. `scripts/character_config.gd` parses
+    CHARACTERS.TXT.
+  - Interpreter: models become animated on first use (prop, actor, or ego — the
+    player's mesh follows the model transform via its global transform); SIF
+    `initanim=` sampled at scene start; sysfuncs StartAnimation, StartMoveAnimation,
+    LoopAnimation, StopAnimation, StopAllAnimations; ANM CAMERA nodes cut/glide.
+  - Ego walk cycle: CHARACTERS.TXT ContAnim (Gabwalk) loops anchored while moving,
+    StopAnim on arrival; walk speed comes from the cycle's hip travel (49.9 units in
+    1.33 s ≈ 37 units/s — the old fixed speed was ~10x too fast).
+  - Verified in R25: init anims put the chair, dresser doors, drawer, window etc. in
+    place; SCENE:ENTER plays GabYawn; DRESSER:OPEN walks Gabriel to GabR25Arm1's start
+    pose facing the armoire, the doors swing open with his arms, and stay open.
+  - Tested: `tests/test_animation.gd` — 39 checks, 0 failures (synthetic ACT/ANM).
+    `tests/test_animation_real.gd`: 4063/4066 ANMs (3 shipped empty), 5796/5798 ACTs
+    (2 not ACT data) parse; 15 of 1618 ACTs checked against their MOD were authored
+    for another model revision (Grace "GRA_GRA R33GPS*"), which the rig skips per
+    submesh; VI2's CHARACTERS.TXT axes indices miss its model.
+- [ ] More animation: GAS autoscripts (idle fidgets), dialogue/lip sync (YAK, MOM),
+  sounds, MTEXTURES/STEXTURES, parenting (props carried by actors), DOR facing
+  helpers, frame interpolation, walk start/turn anims, NPC walking (WalkTo).
 - [ ] Timeblock screen and end-of-timeblock flow (gengine EndCurrentTimeblock /
   StartTimeblock); currently SetTime switches directly.
-- [ ] The 84 unimplemented sysfuncs (animation, camera, dialogue, walking, sound)
-  — scripts already reach them, e.g. StartAnimation, CutToCameraAngle, WalkTo.
+- [ ] The remaining unimplemented sysfuncs (camera, dialogue, walking, sound) —
+  scripts already reach them, e.g. CutToCameraAngle, WalkTo.
 
 ## Phase 4 — Dialogue + cinematics hooks
 

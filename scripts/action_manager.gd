@@ -16,8 +16,9 @@ class_name GK3ActionManager
 # Ties between custom cases: more specific NVC type wins (timeblock > range >
 # day > global), then GK3's alphabetical rule (digits < '_' < letters).
 #
-# Not yet: approaches (walking to targets before the script runs), topic bars,
-# talkTo chaining. Approach/target are parsed and passed along in the action.
+# Approaches (walking to `target` first) are run by the interpreter
+# (_execute_scene_action, gengine Scene::ExecuteAction); approach/target are parsed
+# here and passed along in the action. Not yet: topic bars, talkTo chaining.
 
 signal action_started(action: Dictionary)
 signal action_finished(action: Dictionary)
@@ -31,6 +32,9 @@ const INVENTORY_ACTION_SETS := ["INV_ALL.NVC", "INV_1ALL.NVC", "INV_23ALL.NVC", 
 	"INV102P.NVC", "INV104P.NVC", "INV202A.NVC", "INV207A.NVC", "INV210A.NVC", "INV212P.NVC", "INV202P.NVC",
 	"INV205P.NVC", "INV307A.NVC", "INV312P.NVC", "INV303P.NVC"]
 # Topics that may be discussed repeatedly (gengine IsCaseMet).
+const VERB_KIND_NORMAL := "normal"
+const VERB_KIND_TOPIC := "topic"
+const VERB_KIND_INVENTORY := "inventory"
 const REPEATABLE_TOPICS := ["T_HANDSHAKE_A", "T_HANDSHAKE_B", "T_HANDSHAKE_C", "T_HANDSHAKE_D", "T_HANDSHAKE_E", "T_DEAD_GUYS_X"]
 
 var api: SheepAPI
@@ -41,6 +45,8 @@ var text_reader := Callable()
 # inventory verbs are anything InventoryManager says is a valid item.
 var is_topic := func(verb: String) -> bool: return verb.to_upper().begins_with("T_")
 var is_inventory_item := func(_verb: String) -> bool: return false
+# Normal (action bar) verbs: VERBS.TXT type=Normal; default: anything not a topic.
+var is_verb := func(verb: String) -> bool: return not is_topic.call(verb)
 
 var current_action: Dictionary = {}
 var last_action: Dictionary = {}
@@ -184,11 +190,73 @@ func get_action(noun: String, verb: String) -> Dictionary:
 # All verbs with a valid action for this noun (for building a verb bar).
 func get_verbs_for_noun(noun: String) -> PackedStringArray:
 	var verbs := PackedStringArray()
+	for action: Dictionary in get_actions(noun):
+		verbs.append(action.verb)
+	return verbs
+
+# One valid action per verb of the given kind for this noun (gengine
+# ActionManager::GetActions): ANY_OBJECT actions first, overridden by the noun's
+# own and by the group nouns GK3 hard-codes (e.g. EMILIO also matches
+# BRIDGE_PLAYERS). Z_CHAT is dropped when TALK is offered.
+func get_actions(noun: String, kind := VERB_KIND_NORMAL) -> Array:
+	var by_verb := {}
+	_add_actions_to_map("ANY_OBJECT", kind, by_verb)
+	_add_actions_to_map(noun, kind, by_verb)
+	for group in group_nouns_for(noun):
+		_add_actions_to_map(group, kind, by_verb)
+	if by_verb.has("talk"):
+		by_verb.erase("z_chat")
+	return by_verb.values()
+
+func _add_actions_to_map(noun: String, kind: String, by_verb: Dictionary) -> void:
 	for verb: String in _actions.get(noun.to_lower(), {}):
+		if verb == "any_inv_item":
+			continue
+		var valid := false
+		match kind:
+			VERB_KIND_NORMAL:
+				valid = is_verb.call(verb)
+			VERB_KIND_TOPIC:
+				valid = is_topic.call(verb)
+			VERB_KIND_INVENTORY:
+				valid = is_inventory_item.call(verb)
+		if not valid:
+			continue
 		var action := get_highest_priority_action(noun, verb)
 		if not action.is_empty():
-			verbs.append(action.verb)
-	return verbs
+			by_verb[verb] = action
+
+# Nouns whose actions also apply to `noun` (hard-coded in GK3; gengine GetActions).
+static func group_nouns_for(noun: String) -> PackedStringArray:
+	var n := noun.to_upper()
+	var groups := PackedStringArray()
+	if n in ["LADY_HOWARD", "ESTELLE"]:
+		groups.append("LADY_H_ESTELLE")
+	if n in ["GRACE", "MOSELY"]:
+		groups.append("GRACE_N_MOSE")
+	if n in ["GABRIEL", "MOSELY"]:
+		groups.append("GABE_N_MOSE")
+	if n in ["WILKES", "BUCHELLI"]:
+		groups.append("WILKES_N_BUCHELLI")
+	if n in ["MALLORY", "MACDOUGALL"]:
+		groups.append("TWO_MEN")
+	if n in ["MOSELY", "BUTHANE", "BUCHELLI"]:
+		groups.append("BUTHANE_MOSE_BUCHELLI")
+	if n in ["DEAD_CLOTHES_HE1", "DEAD_CLOTHES_HE2"]:
+		groups.append("DEAD_CLOTHES")
+	if n in ["DEAD_THROAT_HE1", "DEAD_THROAT_HE2"]:
+		groups.append("DEAD_THROATS")
+	if n in ["DEAD_FACES_HE1", "DEAD_FACES_HE2"]:
+		groups.append("DEAD_FACES")
+	if n in ["FOUR_ANGELS1", "FOUR_ANGELS2", "FOUR_ANGELS3", "FOUR_ANGELS4"]:
+		groups.append("FOUR_ANGELS")
+	if n.begins_with("LSR_"):
+		groups.append("LSR")
+	if n.begins_with("BUTHANE"):
+		groups.append("MADELINE")
+	if n.begins_with("LADY_HOWARD") or n in ["ESTELLE", "EMILIO", "BUCHELLI"]:
+		groups.append("BRIDGE_PLAYERS")
+	return groups
 
 func get_highest_priority_action(noun: String, verb: String) -> Dictionary:
 	var cases: Dictionary = _actions.get(noun.to_lower(), {}).get(verb.to_lower(), {})
@@ -330,6 +398,18 @@ func execute(action: Dictionary, finish := Callable()) -> bool:
 	else:
 		_on_action_finished(finish)
 	return true
+
+# An action that isn't in any NVC, e.g. the action bar's INSPECT ("wait
+# InspectObject()"); runs through the normal action flow (gengine
+# ActionManager::ExecuteCustomAction).
+func execute_custom_action(noun: String, verb: String, case_label: String, script_text: String, finish := Callable()) -> bool:
+	var text := "{ %s }" % script_text
+	var action := {
+		"noun": noun, "verb": verb, "case": case_label, "approach": "", "target": "", "talk_to": "",
+		"script_text": text, "script": compiler.compile(text, "custom %s:%s" % [noun, verb]),
+		"type": ActionType.GLOBAL, "set": "",
+	}
+	return execute(action, finish)
 
 func _on_action_finished(finish: Callable) -> void:
 	last_action = current_action

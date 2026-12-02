@@ -26,6 +26,8 @@ const PLAYER_CHARACTER_SCRIPT = "res://scripts/player_character.gd"
 const GAME_HUD_SCENE = "res://scenes/game_hud.tscn"
 const PLAYER_WALK_SPEED = 1.8
 const PLAYER_RUN_SPEED = 3.6
+# Fraction of the player's height kept free of collision at the feet (steps/floor).
+const PLAYER_FLOOR_CLEARANCE = 0.3
 const CAMERA_KEY_LOOK_SPEED = 1.6
 const DEBUG_MOVEMENT_LOG_INTERVAL = 15
 # GABRIEL_BED_LEFT_OFFSET = Vector3(-0.96, 0.0, 0.20)
@@ -43,6 +45,11 @@ var scene_preview_center = Vector3.ZERO
 var scene_preview_size = Vector3.ONE
 var scene_preview_bounds_center = Vector3.ZERO
 var scene_floor_faces: PackedVector3Array = PackedVector3Array()
+# X/Z grid over scene_floor_faces (cell -> triangle start indices) so floor
+# queries test a handful of triangles instead of the whole room every frame.
+const FLOOR_GRID_CELL = 32.0
+var _floor_grid = {}
+var _floor_grid_faces_size = -1
 var _debug_movement_active := false
 var _debug_movement_frame_counter := 0
 var scene_selector = null
@@ -57,6 +64,19 @@ var current_lightmap_asset_name = ""
 var current_data_dir = ""
 # Sheep runtime for SIF conditions, NVC actions and scene enter (scene_logic.gd).
 var scene_logic: GK3SceneLogic = null
+var action_bar: GK3ActionBar = null
+var _verb_icon_cache = {}
+var _active_noun = ""            # last clicked object (gengine Scene::mActiveObject)
+var _active_model = ""
+var inspect_noun = ""            # noun being inspected ("" = none; gengine GameCamera)
+var _inspect_start = {}          # camera pos/yaw/pitch to glide back to
+var _glide = {}                  # running camera glide
+var scene_inspect_cameras = []   # SIF [INSPECT_CAMERAS], general SIF first
+var animator: GK3Animator = null
+var character_configs = {}       # CHARACTERS.TXT by 3-letter code
+var ego_model_name = ""          # ego's .MOD name (normalized, e.g. "gab")
+var _ego_walking_anim = false    # walk loop (CHARACTERS.TXT ContAnim) running on ego
+var ego_walk_speed = 0.0         # preview units/s from the walk anim's stride (0 = default)
 # BSP objects + props/actors of the current scene (visibility, picking, collision).
 var scene_objects: GK3SceneObjects = null
 # SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
@@ -69,6 +89,10 @@ var scene_cameras_by_name = {}
 var cached_surface_light_colors = {}
 var unresolved_position_labels = {}
 var proxy_rotation_pivot = Vector3.ZERO
+# Debug overlays (archive report, camera/scene labels, scene selector, 3D name
+# labels) are hidden by default; P toggles them.
+const DEBUG_OVERLAY_GROUP = "debug_overlay"
+var debug_overlay_visible = false
 
 func _ready():
 	print("Interpreter ready")
@@ -103,6 +127,8 @@ func _ready():
 		scene_selector.custom_minimum_size = Vector2(220, 32)
 		scene_selector.add_theme_font_size_override("font_size", 16)
 		ui_container.add_child(scene_selector)
+	for debug_node in [report, camera_debug_label, ui_container]:
+		_mark_debug_overlay(debug_node)
 	game_hud = get_node_or_null("GameHUD")
 	if game_hud == null:
 		var hud_scene = ResourceLoader.load(GAME_HUD_SCENE)
@@ -206,8 +232,16 @@ func load_game_folder_incremental(path: String) -> Dictionary:
 func replace_texture(model_path: String, texture_path: String) -> void:
 	texture_replacer.apply_texture(model_path, texture_path)
 
+# Keys here; mouse clicks in _unhandled_input, i.e. only after the GUI (action
+# bar, HUD) had its chance, so a click that opens the action bar isn't also seen
+# by the bar's own click-outside-to-cancel blocker.
 func _input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
+		if action_bar != null and action_bar.is_showing():
+			# Any key dismisses the action bar (gengine ActionBar::OnUpdate / GameCamera ESC).
+			action_bar.dismiss()
+			get_viewport().set_input_as_handled()
+			return
 		var keycode = event.keycode
 		var physical_keycode = event.physical_keycode
 		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
@@ -215,21 +249,21 @@ func _input(event: InputEvent) -> void:
 			return
 		if keycode == KEY_TAB or physical_keycode == KEY_TAB:
 			_cycle_sif_camera()
+		if physical_keycode == KEY_P:
+			_set_debug_overlay_visible(not debug_overlay_visible)
 		return
+
+func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton and event.pressed:
 		if _ingame_menu_visible():
 			return
 		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
-		if ui_control != null and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
+		if ui_control != null and ui_control.is_visible_in_tree() and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
 			return
 		if event.button_index == MOUSE_BUTTON_LEFT:
 			_handle_scene_left_click()
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			_toggle_ingame_menu()
-		return
-
-func _unhandled_input(event: InputEvent) -> void:
-	_input(event)
 
 # Raycasts the click into the room (floor/walls only, layer 1) and walks
 # Gabriel there; this is GK3's actual control scheme, not WASD.
@@ -249,16 +283,22 @@ func _handle_scene_left_click() -> void:
 	query.collision_mask = 1
 	query.exclude = [player_body.get_rid()]
 	var result = space_state.intersect_ray(query)
+	# No scene interaction while an action plays (gengine GameCamera::CanInteract).
+	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
+		if game_hud != null:
+			game_hud.show_interaction_prompt("Busy: %s" % GK3ActionManager.describe(scene_logic.actions.current_action))
+		return
 	# Objects first (GK3: click an object -> verb bar, click the floor -> walk).
 	var picked = _pick_scene_object(ray_origin, ray_end - ray_origin, result)
 	if not picked.is_empty():
-		print("Picked %s (noun %s)" % [picked.name, picked.noun])
-		_show_verb_menu(str(picked.noun))
+		print("Picked %s (noun %s, verb %s)" % [picked.name, picked.noun, picked.verb])
+		_interact_with_object(str(picked.noun), str(picked.verb), str(picked.name))
 		return
 	if result.is_empty():
 		return
 	var target: Vector3 = result.get("position", Vector3.ZERO)
 	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(target))
+	# A plain walk replaces any pending approach (its action no longer runs).
 	player_body.walk_to(target)
 
 # Ray (preview space, parametric over `ray`) -> nearest clickable scene object,
@@ -273,6 +313,20 @@ func _pick_scene_object(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary
 		max_t = (solid_hit.position - ray_origin).dot(ray) / ray.length_squared() + 0.01
 	var to_world = bsp_node.global_transform.affine_inverse()
 	return scene_objects.pick(to_world * ray_origin, to_world.basis * ray, max_t)
+
+func _mark_debug_overlay(node: Node) -> void:
+	if node == null:
+		return
+	node.add_to_group(DEBUG_OVERLAY_GROUP)
+	if node is CanvasItem or node is Node3D:
+		node.visible = debug_overlay_visible
+
+func _set_debug_overlay_visible(visible: bool) -> void:
+	debug_overlay_visible = visible
+	for node in get_tree().get_nodes_in_group(DEBUG_OVERLAY_GROUP):
+		if node is CanvasItem or node is Node3D:
+			node.visible = visible
+	print("Debug overlay %s (P)" % ("on" if visible else "off"))
 
 func _ingame_menu_visible() -> bool:
 	var menu = get_node_or_null("IngameMenu") as Control
@@ -342,6 +396,10 @@ func _get_or_create_ingame_menu() -> Control:
 func _process(delta: float) -> void:
 	if player_body != null and is_instance_valid(player_body):
 		_ground_player_body()
+		_update_ego_walk_animation()
+	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
+	if action_bar != null and action_bar.is_showing() and scene_logic != null and scene_logic.actions.is_action_playing():
+		action_bar.hide_bar(false)
 
 	if Input.is_key_pressed(KEY_TAB):
 		_cycle_sif_camera()
@@ -349,6 +407,8 @@ func _process(delta: float) -> void:
 
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if not camera:
+		return
+	if _update_camera_glide(camera, delta):
 		return
 
 	if player_body != null and is_instance_valid(player_body):
@@ -361,7 +421,8 @@ func _process(delta: float) -> void:
 			_debug_movement_active = false
 			print("[MovementDebug] Walk finished. player=%s camera=%s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
 			_debug_snapshot_sif_positions("after movement")
-		player_body.move_speed = PLAYER_RUN_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else PLAYER_WALK_SPEED
+		var walk_speed = ego_walk_speed if ego_walk_speed > 0.0 else PLAYER_WALK_SPEED
+		player_body.move_speed = walk_speed * (PLAYER_RUN_SPEED / PLAYER_WALK_SPEED) if Input.is_physical_key_pressed(KEY_SHIFT) else walk_speed
 		if is_moving:
 			_debug_movement_frame_counter += 1
 			if _debug_movement_frame_counter % DEBUG_MOVEMENT_LOG_INTERVAL == 0:
@@ -724,6 +785,7 @@ func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene
 	scene_label.add_theme_font_size_override("font_size", 14)
 	scene_label.modulate = Color(0.9, 0.9, 0.9)
 	add_child(scene_label)
+	_mark_debug_overlay(scene_label)
 
 # scene_asset_name (e.g. R25_A.SCN) selects the lightmap variant (R25_A.MUL).
 func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String = "", scene_asset_name: String = "") -> void:
@@ -754,6 +816,7 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	scene_objects.setup(mesh, mesh_bundle.get("object_names", PackedStringArray()))
 	var surface_texture_names: Array = mesh_bundle["surface_texture_names"]
 	scene_floor_faces = mesh.get_faces()
+	_floor_grid_faces_size = -1
 	var surface_materials = []
 	var textured_surface_count = 0
 	var attempted_texture_names = {}
@@ -992,6 +1055,15 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	for label in positions:
 		scene_positions[_normalize_position_label(label)] = positions[label]
 	scene_cameras_by_name.clear()
+	scene_inspect_cameras = general_info.get("inspect_cameras", []) + timeblock_info.get("inspect_cameras", [])
+	inspect_noun = ""
+	_inspect_start = {}
+	_glide = {}
+	_get_animator().reset()
+	ego_model_name = ""
+	_ego_walking_anim = false
+	_active_noun = ""
+	_active_model = ""
 	for camera_entry in general_info.get("cameras", []) + general_info.get("room_cameras", []) + timeblock_info.get("cameras", []) + timeblock_info.get("room_cameras", []):
 		scene_cameras_by_name[str(camera_entry.get("name", "")).to_upper()] = camera_entry
 	var positions_lookup = _build_position_lookup(positions)
@@ -1010,6 +1082,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 			var fallback_position = scene_preview_bounds_center
 			var entity_position = _resolve_sif_position(positions, positions_lookup, actor, fallback_position)
 			player_body = _create_player_character(entity_root, noun, entity_position, _build_proxy_style(actor, true), str(actor.get("model", "")))
+			ego_model_name = GK3Animator.model_key(str(actor.get("model", "")))
 			var ego_position = scene_positions.get(_normalize_position_label(actor.get("pos", "")), {})
 			if not ego_position.is_empty():
 				_set_player_heading(_parse_heading(ego_position.get("heading", "")))
@@ -1042,6 +1115,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 			continue
 		spawned_props += 1
 	print("Scene entities: ego=%s actors=%d props=%d (missing models: %s)" % [ego_noun, spawned_actors, spawned_props, ", ".join(missing_props)])
+	_apply_init_anims(general_info, timeblock_info)
 
 # Builds a .MOD mesh as a child of the world-space root and registers it with
 # GK3SceneObjects for ShowModel/HideModel and picking. Actors get their mesh
@@ -1081,10 +1155,27 @@ func _world_faces(mesh_instance: MeshInstance3D) -> PackedVector3Array:
 		faces[i] = to_world * faces[i]
 	return faces
 
+# Bounds of what a .MOD actually draws. Actor meshes carry a few vertices no
+# triangle uses (the origin and 60-unit axis tips of each mesh: the hip/shoe
+# "axes" points gengine's CharacterConfig indexes), and Mesh.get_aabb() includes
+# them: Gabriel measured 131 units tall instead of ~75, poking through R25's
+# 99-unit ceiling and wedging his collision capsule into it.
+func _drawn_aabb(mesh: Mesh) -> AABB:
+	if mesh.has_meta("drawn_aabb"):
+		return mesh.get_meta("drawn_aabb")
+	var faces = mesh.get_faces()
+	var box = mesh.get_aabb()
+	if not faces.is_empty():
+		box = AABB(faces[0], Vector3.ZERO)
+		for p in faces:
+			box = box.expand(p)
+	mesh.set_meta("drawn_aabb", box)
+	return box
+
 func _world_aabb(mesh_instance: MeshInstance3D) -> AABB:
 	# Transform relative to BSPPreview (= GK3 world space).
 	var to_world = mesh_instance.get_parent().transform * mesh_instance.transform
-	return to_world * mesh_instance.mesh.get_aabb()
+	return to_world * _drawn_aabb(mesh_instance.mesh)
 
 static func _parse_heading(raw: Variant) -> float:
 	var text = str(raw).replace("{", "").replace("}", "").strip_edges()
@@ -1101,7 +1192,7 @@ func _place_world_actor(node: Node3D, position_entry: Dictionary) -> void:
 	if mesh_instance != null:
 		# Feet on the floor point; GK3 models face -Z while heading 0 is +Z
 		# (gengine GKActor: "actors face +Z, but their models face -Z").
-		mesh_instance.position = Vector3(0.0, -mesh_instance.mesh.get_aabb().position.y, 0.0)
+		mesh_instance.position = Vector3(0.0, -_drawn_aabb(mesh_instance.mesh).position.y, 0.0)
 		mesh_instance.rotation.y = PI
 	if scene_objects != null and mesh_instance != null:
 		for key in scene_actor_nodes:
@@ -1111,10 +1202,9 @@ func _place_world_actor(node: Node3D, position_entry: Dictionary) -> void:
 func _model_name_of(node: Node3D) -> String:
 	return str(node.get_meta("model_name", ""))
 
-# The player lives in (unmirrored) preview space, so a world heading h is yaw -h.
 func _set_player_heading(heading_degrees: float) -> void:
 	if player_body != null and is_instance_valid(player_body):
-		player_body.rotation.y = -deg_to_rad(heading_degrees)
+		player_body.rotation.y = _heading_to_player_yaw(heading_degrees)
 
 # Applies SIF [MODELS] to the BSP objects (visibility, nouns, hit tests) and
 # rebuilds the walk collision from what is now solid.
@@ -1135,6 +1225,7 @@ func _rebuild_bsp_collision() -> void:
 	shape.set_faces(faces)
 	collider.shape = shape
 	scene_floor_faces = faces
+	_floor_grid_faces_size = -1
 
 # Sheep InitEgoPosition / SetActorPosition (gengine Scene::InitEgoPosition).
 func _on_sheep_actor_position(actor_noun: String, position_name: String, init_ego: bool) -> void:
@@ -1420,29 +1511,47 @@ func _snap_world_position_to_floor(world_position: Vector3) -> Vector3:
 	return world_position
 
 func _raycast_floor_height(x: float, z: float, from_y: float = 100000.0) -> Variant:
-	# Walks the room's raw BSP triangles to find the highest surface under
-	# (x, from_y, z), i.e. the first floor below from_y.
+	# Highest room triangle under (x, from_y, z), i.e. the first floor below from_y.
+	if _floor_grid_faces_size != scene_floor_faces.size():
+		_build_floor_grid()
 	var best_y = null
 	var origin = Vector3(x, from_y, z)
-	var direction = Vector3.DOWN
 	var faces = scene_floor_faces
-	var i = 0
-	var count = faces.size()
-	while i + 2 < count:
+	for i in _floor_grid.get(Vector2i(floori(x / FLOOR_GRID_CELL), floori(z / FLOOR_GRID_CELL)), PackedInt32Array()):
 		var a = faces[i]
 		var b = faces[i + 1]
 		var c = faces[i + 2]
-		i += 3
 		if x < min(a.x, min(b.x, c.x)) or x > max(a.x, max(b.x, c.x)):
 			continue
 		if z < min(a.z, min(b.z, c.z)) or z > max(a.z, max(b.z, c.z)):
 			continue
-		var hit = Geometry3D.ray_intersects_triangle(origin, direction, a, b, c)
+		var hit = Geometry3D.ray_intersects_triangle(origin, Vector3.DOWN, a, b, c)
 		if hit == null:
 			continue
 		if best_y == null or hit.y > best_y:
 			best_y = hit.y
 	return best_y
+
+func _build_floor_grid() -> void:
+	_floor_grid = {}
+	var faces = scene_floor_faces
+	var i = 0
+	while i + 2 < faces.size():
+		var a = faces[i]
+		var b = faces[i + 1]
+		var c = faces[i + 2]
+		var x0 = floori(min(a.x, min(b.x, c.x)) / FLOOR_GRID_CELL)
+		var x1 = floori(max(a.x, max(b.x, c.x)) / FLOOR_GRID_CELL)
+		var z0 = floori(min(a.z, min(b.z, c.z)) / FLOOR_GRID_CELL)
+		var z1 = floori(max(a.z, max(b.z, c.z)) / FLOOR_GRID_CELL)
+		for gx in range(x0, x1 + 1):
+			for gz in range(z0, z1 + 1):
+				var key = Vector2i(gx, gz)
+				if not _floor_grid.has(key):
+					_floor_grid[key] = PackedInt32Array()
+				_floor_grid[key].append(i)
+		i += 3
+	_floor_grid_faces_size = faces.size()
 
 func _should_show_model_proxy(model: Dictionary, model_type: String) -> bool:
 	if model.get("hidden", false):
@@ -1515,6 +1624,7 @@ func _create_entity_proxy(parent: Node3D, proxy_name: String, label: String, pro
 	name_label.font_size = 36
 	name_label.modulate = material.albedo_color
 	proxy_root.add_child(name_label)
+	_mark_debug_overlay(name_label)
 
 	if str(style.get("shape", "")) == "interactable":
 		var interact_body = StaticBody3D.new()
@@ -1581,8 +1691,15 @@ func _create_player_character(parent: Node3D, label: String, proxy_position: Vec
 	print("[MovementDebug] Player spawn: raw_pos=%s -> body_pos=%s ground_offset=%.2f real_model=%s" % [_format_vec3(proxy_position), _format_vec3(body.position), ground_offset, real_mesh_info != null])
 	parent.add_child(body)
 
+	# Height comes from _ground_player_body, so the capsule only has to stop
+	# walls. Keep its bottom clear of the floor (and low steps): touching the floor
+	# trimesh makes move_and_slide's depenetration shove the idle player sideways
+	# every frame.
+	var full_height: float = capsule_shape.height
+	capsule_shape.height = max(full_height * (1.0 - PLAYER_FLOOR_CLEARANCE), capsule_shape.radius * 2.0)
 	var collider = CollisionShape3D.new()
 	collider.shape = capsule_shape
+	collider.position.y = (full_height - capsule_shape.height) * 0.5
 	body.add_child(collider)
 
 	if real_mesh_info != null:
@@ -1622,6 +1739,7 @@ func _create_player_character(parent: Node3D, label: String, proxy_position: Vec
 	name_label.font_size = 36
 	name_label.modulate = Color(0.95, 0.68, 0.25) if real_mesh_info != null else style.get("color", Color(0.95, 0.68, 0.25))
 	body.add_child(name_label)
+	_mark_debug_overlay(name_label)
 
 	return body
 
@@ -1637,7 +1755,7 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 
 	var mesh: ArrayMesh = mesh_bundle["mesh"]
 	var preview_scale = _get_bsp_preview_scale()
-	var model_aabb = mesh.get_aabb()
+	var model_aabb = _drawn_aabb(mesh)
 	var scaled_size = model_aabb.size * preview_scale
 	if scaled_size.y <= 0.001:
 		return null
@@ -1657,7 +1775,10 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 		"mesh": mesh,
 		"materials": materials,
 		"preview_scale": preview_scale,
-		"radius": max(max(scaled_size.x, scaled_size.z) * 0.5, 0.08),
+		# Not the AABB width: bind poses hold the arms out, which made the capsule
+		# about as wide as the actor is tall and wedged it into nearby walls and
+		# furniture. A person's half shoulder width is ~1/8 of their height.
+		"radius": clamp(min(scaled_size.x, scaled_size.z) * 0.5, 0.04, scaled_size.y * 0.125),
 		"height": max(scaled_size.y, 0.2),
 		"ground_offset": ground_offset,
 		"mesh_offset_y": mesh_offset_y,
@@ -1694,58 +1815,553 @@ func _on_interactable_input_event(_camera: Camera3D, event: InputEvent, _positio
 	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
 		print("Interactable clicked: %s" % noun_label)
 		_update_camera_debug("Interact: %s" % noun_label)
-		_show_verb_menu(noun_label)
+		_interact_with_object(noun_label, "", "")
 
-# Minimal verb bar: lists the verbs with a valid NVC action for this noun right
-# now; picking one runs it (gengine ActionManager::ShowActionBar, without icons).
-func _show_verb_menu(noun: String) -> void:
+# ---- Interaction: action bar and approaches ----
+
+# Clicking an object (gengine Scene::Interact): a SIF model's predefined verb runs
+# its action straight away; otherwise the action bar offers the noun's verbs.
+func _interact_with_object(noun: String, verb: String, model_name: String) -> void:
+	_update_camera_debug("Interact: %s" % noun)
+	_active_noun = noun
+	_active_model = model_name
 	if scene_logic == null or not scene_logic.is_ready():
 		if game_hud != null:
 			game_hud.show_interaction_prompt("Look at: %s" % noun)
 		return
-	var verbs = scene_logic.actions.get_verbs_for_noun(noun)
-	if verbs.is_empty():
-		if game_hud != null:
-			game_hud.show_interaction_prompt("%s: nothing to do" % noun)
-		return
-	if scene_logic.actions.is_action_playing():
-		if game_hud != null:
-			game_hud.show_interaction_prompt("%s: busy (%s)" % [noun, GK3ActionManager.describe(scene_logic.actions.current_action)])
-		return
-	var menu = get_node_or_null("VerbMenu") as PopupMenu
-	if menu == null:
-		menu = PopupMenu.new()
-		menu.name = "VerbMenu"
-		add_child(menu)
-		menu.id_pressed.connect(_on_verb_chosen)
-	menu.clear()
-	for i in range(verbs.size()):
-		menu.add_item(verbs[i], i)
-	menu.set_meta("noun", noun)
-	menu.set_meta("verbs", verbs)
-	# The camera captures the mouse; release it so the menu can be used.
-	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-	menu.position = Vector2i(get_viewport().get_mouse_position())
-	menu.popup()
-	if game_hud != null:
-		game_hud.show_interaction_prompt("%s: choose a verb" % noun)
+	if verb != "":
+		var direct = scene_logic.actions.get_action(noun, verb)
+		if not direct.is_empty():
+			_execute_scene_action(direct, model_name)
+			return
+	_show_action_bar(noun, model_name)
 
-func _on_verb_chosen(id: int) -> void:
-	var menu = get_node_or_null("VerbMenu") as PopupMenu
-	if menu == null or scene_logic == null:
-		return
-	var noun = str(menu.get_meta("noun", ""))
-	var verbs: PackedStringArray = menu.get_meta("verbs", PackedStringArray())
-	if id < 0 or id >= verbs.size():
-		return
-	var verb = verbs[id]
-	var action = scene_logic.actions.get_action(noun, verb)
-	print("Verb chosen: %s:%s -> %s" % [noun, verb, GK3ActionManager.describe(action)])
+# gengine ActionManager::ShowActionBar + ActionBar::Show: one button per valid
+# verb, the active inventory item, and CANCEL; centered on the pointer, with
+# INSPECT (INSPECT_UNDO while this noun is inspected) in front.
+func _show_action_bar(noun: String, model_name: String) -> void:
+	var actions = scene_logic.actions.get_actions(noun)
+	var ego = str(scene_logic.progress.get_ego()) if scene_logic.progress != null else "GABRIEL"
+	var active_item = ""
+	if scene_logic.inventory != null:
+		active_item = str(scene_logic.inventory.get_active_item_for(ego))
+	var inventory_action = {}
+	if active_item != "":
+		inventory_action = scene_logic.actions.get_action(noun, GK3ActionBar.INVENTORY_VERB_OVERRIDES.get(active_item.to_upper(), active_item))
+	var entries = GK3ActionBar.build_entries(actions, noun, scene_logic.api.inventory_showing, active_item, inventory_action)
+	entries = GK3ActionBar.with_inspect(entries, inspect_noun != "" and inspect_noun.nocasecmp_to(noun) == 0)
+	var icons = []
+	for entry in entries:
+		if entry.kind == GK3ActionBar.KIND_INVENTORY:
+			icons.append(scene_logic.verbs.get_inventory_icon(entry.verb))
+		else:
+			icons.append(scene_logic.verbs.get_verb_icon(entry.verb))
+	var bar = _get_action_bar()
+	bar.set_meta("model_name", model_name)
+	# The camera captures the mouse; release it so the bar can be used.
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	bar.show_entries(entries, icons, get_viewport().get_mouse_position())
 	if game_hud != null:
-		game_hud.show_interaction_prompt("%s: %s" % [noun, verb])
-	scene_logic.actions.execute(action, func(_finished: Dictionary) -> void:
+		game_hud.show_interaction_prompt(noun.capitalize())
+
+func _get_action_bar() -> GK3ActionBar:
+	if action_bar != null and is_instance_valid(action_bar):
+		return action_bar
+	var layer = CanvasLayer.new()
+	layer.name = "ActionBarLayer"
+	layer.layer = 20
+	add_child(layer)
+	action_bar = GK3ActionBar.new()
+	action_bar.icon_loader = _load_verb_icon
+	layer.add_child(action_bar)
+	action_bar.entry_chosen.connect(_on_action_bar_entry)
+	action_bar.canceled.connect(func() -> void:
 		if game_hud != null:
 			game_hud.clear_interaction_prompt())
+	return action_bar
+
+func _on_action_bar_entry(entry: Dictionary) -> void:
+	if entry.kind == GK3ActionBar.KIND_INSPECT:
+		# Built-in buttons run as custom actions (gengine Scene::Interact).
+		var script_text = "wait UnInspect()" if entry.verb == "INSPECT_UNDO" else "wait InspectObject()"
+		scene_logic.actions.execute_custom_action(_active_noun, entry.verb, "ALL", script_text, func(_finished: Dictionary) -> void:
+			if game_hud != null:
+				game_hud.clear_interaction_prompt())
+		return
+	var action: Dictionary = entry.get("action", {})
+	if action.is_empty():
+		if game_hud != null:
+			game_hud.clear_interaction_prompt()
+		return
+	if entry.kind == GK3ActionBar.KIND_CANCEL:
+		# A custom CANCEL runs without an approach (gengine ActionBar::Show).
+		scene_logic.actions.execute(action)
+		return
+	_execute_scene_action(action, str(action_bar.get_meta("model_name", "")))
+
+# VERBS.TXT icon name (e.g. "i_look_std") -> texture, cached.
+func _load_verb_icon(texture_name: String) -> Texture2D:
+	var key = texture_name.to_upper()
+	if _verb_icon_cache.has(key):
+		return _verb_icon_cache[key]
+	var texture: Texture2D = null
+	for candidate in [key, key + ".BMP"]:
+		if asset_loader.find_asset(current_result_data, candidate).is_empty():
+			continue
+		var image = asset_loader.get_cached_texture_image(current_result_data, candidate)
+		if image != null:
+			texture = ImageTexture.create_from_image(image)
+			break
+	_verb_icon_cache[key] = texture
+	return texture
+
+# Runs an NVC action after its approach (gengine Scene::ExecuteAction): walk to a
+# SIF position, walk near / turn to a model, or walk until a model is in view.
+func _execute_scene_action(action: Dictionary, clicked_model := "") -> void:
+	if action.is_empty() or scene_logic == null:
+		return
+	var run = func() -> void:
+		# gengine: if another action bar was opened meanwhile, the action is dropped.
+		if action_bar != null and action_bar.is_showing():
+			return
+		print("Action: %s" % GK3ActionManager.describe(action))
+		scene_logic.actions.execute(action, func(_finished: Dictionary) -> void:
+			if game_hud != null:
+				game_hud.clear_interaction_prompt())
+	if game_hud != null:
+		game_hud.show_interaction_prompt("%s: %s" % [str(action.get("noun", "")).capitalize(), str(action.get("verb", "")).capitalize()])
+	if player_body == null or not is_instance_valid(player_body) or str(action.get("approach", "")) == "":
+		run.call()
+		return
+	var plan = GK3ApproachPlanner.plan(action, {
+		"ego_position": _player_world_feet(),
+		"position_lookup": func(position_name: String) -> Dictionary: return scene_positions.get(_normalize_position_label(position_name), {}),
+		"model_aabb": func(model: String) -> AABB: return scene_objects.get_world_aabb(model) if scene_objects != null else AABB(),
+		"clicked_model": clicked_model,
+		"anim_start_pose": _anim_start_pose,
+	})
+	print("Approach %s %s -> %s" % [action.get("approach", ""), action.get("target", ""), plan])
+	match str(plan.kind):
+		GK3ApproachPlanner.KIND_WALK:
+			var heading: float = plan.heading
+			var yaw = NAN if is_nan(heading) else _heading_to_player_yaw(heading)
+			player_body.walk_to(_world_to_player_space(plan.position), run, yaw, plan.exact)
+		GK3ApproachPlanner.KIND_TURN:
+			player_body.turn_to(_heading_to_player_yaw(plan.heading), run)
+		GK3ApproachPlanner.KIND_WALK_TO_SEE:
+			_walk_to_see(plan.aabb, run)
+		_:
+			run.call()
+
+# gengine Walker::WalkToSee: if the target is already in view just turn to it
+# (only when not roughly facing it); otherwise walk toward it and stop as soon as
+# it comes into view, then turn to face it.
+func _walk_to_see(aabb: AABB, run: Callable) -> void:
+	var center = aabb.get_center()
+	var face_then_run = func() -> void:
+		player_body.turn_to(_heading_to_player_yaw(GK3ApproachPlanner.heading_from_direction(center - _player_world_feet())), run)
+	var yaw = _walk_to_see_yaw(aabb)
+	if yaw != null:
+		var facing = Vector2(sin(player_body.rotation.y), cos(player_body.rotation.y))
+		var wanted = Vector2(sin(float(yaw)), cos(float(yaw)))
+		if facing.dot(wanted) < GK3ApproachPlanner.WALK_TO_SEE_TURN_DOT:
+			player_body.turn_to(float(yaw), run)
+		else:
+			player_body.stop_walking()
+			run.call()
+		return
+	var goal = Vector3(center.x, _player_world_feet().y, center.z)
+	player_body.walk_to(_world_to_player_space(goal), face_then_run, NAN, false, func() -> Variant: return _walk_to_see_yaw(aabb))
+
+# Player yaw that faces the target if it is visible from ego's head right now,
+# else null (gengine IsWalkToSeeTargetInView: within 200 units, and a ray from
+# the head reaches one of the AABB's face centers unobstructed).
+func _walk_to_see_yaw(aabb: AABB) -> Variant:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node == null or player_body == null:
+		return null
+	var feet = _player_world_feet()
+	var head = feet + Vector3(0.0, _player_world_height() * 0.9, 0.0)
+	var center = aabb.get_center()
+	if head.distance_to(center) > GK3ApproachPlanner.WALK_TO_SEE_MAX_DISTANCE:
+		return null
+	var space_state = get_world_3d().direct_space_state
+	var from = bsp_node.transform * head
+	for point in GK3ApproachPlanner.view_probe_points(aabb):
+		var to = bsp_node.transform * point
+		var query = PhysicsRayQueryParameters3D.create(from, to)
+		query.collision_mask = 1
+		query.exclude = [player_body.get_rid()]
+		var hit = space_state.intersect_ray(query)
+		if hit.is_empty() or from.distance_to(hit.position) >= from.distance_to(to) - 0.01:
+			return _heading_to_player_yaw(GK3ApproachPlanner.heading_from_direction(center - feet))
+	return null
+
+func _player_world_feet() -> Vector3:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	var feet = player_body.position - Vector3(0.0, player_body.ground_offset, 0.0)
+	return bsp_node.transform.affine_inverse() * feet if bsp_node != null else feet
+
+func _player_world_height() -> float:
+	var preview_scale = _get_bsp_preview_scale()
+	return player_body.ground_offset * 2.0 / preview_scale if preview_scale > 0.0001 else 0.0
+
+# GK3 world position -> player (preview) space, at the player's centre height.
+func _world_to_player_space(world_position: Vector3) -> Vector3:
+	return _transform_entity_to_preview_space(world_position) + Vector3(0.0, player_body.ground_offset, 0.0)
+
+# The player lives in (unmirrored) preview space, so a world heading h is yaw -h.
+func _heading_to_player_yaw(heading_degrees: float) -> float:
+	return -deg_to_rad(heading_degrees)
+
+# ---- Camera inspect (INSPECT / INSPECT_UNDO, Sheep InspectObject/Uninspect) ----
+
+const CAMERA_GLIDE_DURATION = 0.25        # gengine GameCamera kGlideDuration
+const INSPECT_ACTOR_DISTANCE = 50.0       # gengine Scene::InspectObject kInspectPositionDistance
+
+# gengine Scene::InspectObject: the noun's SIF inspect camera (by noun, then by
+# the model names carrying that noun), a named camera if one is given, else a
+# view computed on the fly (actors: 50 units in front of the face; objects: far
+# enough back along the current view line to fit the whole object).
+func _inspect_object(noun: String, camera_name: String, done: Callable) -> void:
+	if noun == "":
+		noun = _active_noun
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if noun == "" or camera_node == null:
+		_call_if_valid(done)
+		return
+	var camera_entry = {}
+	if camera_name != "":
+		camera_entry = scene_cameras_by_name.get(camera_name.to_upper(), {})
+	else:
+		camera_entry = _find_inspect_camera(noun)
+	var view = {}
+	if not camera_entry.is_empty():
+		var angle = _parse_sif_angle(camera_entry.get("angle", ""))
+		view = { "pos": camera_entry.get("pos", Vector3.ZERO), "yaw": angle.x, "pitch": angle.y }
+	else:
+		view = _computed_inspect_view(noun, camera_node)
+	if view.is_empty():
+		_call_if_valid(done)
+		return
+	print("Inspect %s -> %s" % [noun, view])
+	# Remember where we were, then glide (gengine GameCamera::Inspect).
+	_inspect_start = { "pos": camera_node.position, "yaw": camera_yaw, "pitch": camera_pitch }
+	_start_camera_glide(_transform_to_preview_space(view.pos), PI - view.yaw, -view.pitch, done)
+	inspect_noun = noun.to_upper()
+
+func _uninspect(done: Callable) -> void:
+	if inspect_noun == "" or _inspect_start.is_empty():
+		_call_if_valid(done)
+		return
+	inspect_noun = ""
+	_start_camera_glide(_inspect_start.pos, _inspect_start.yaw, _inspect_start.pitch, done)
+
+func _find_inspect_camera(noun: String) -> Dictionary:
+	var labels = [noun]
+	if scene_objects != null:
+		labels.append_array(scene_objects.names_for_noun(noun))
+	# First match wins, general SIF before the timeblock SIF (gengine SceneData).
+	for label in labels:
+		for entry in scene_inspect_cameras:
+			if str(entry.get("name", "")).nocasecmp_to(label) == 0:
+				return entry
+	return {}
+
+# GK3 view {pos, yaw, pitch} (world space, radians) for a noun without an
+# inspect camera, or {} if nothing in the scene carries that noun.
+func _computed_inspect_view(noun: String, camera_node: Camera3D) -> Dictionary:
+	var actor = scene_actor_nodes.get(noun.to_upper())
+	if actor != null and is_instance_valid(actor):
+		var mesh_instance = actor.get_node_or_null("Mesh") as MeshInstance3D
+		if mesh_instance != null:
+			var box = _world_aabb(mesh_instance)
+			var heading = actor.rotation.y
+			var facing = Vector3(sin(heading), 0.0, cos(heading))
+			# Head ~ the top of the model (no head mesh index without the character config).
+			var head = Vector3(box.get_center().x, box.end.y - 5.0, box.get_center().z)
+			return { "pos": head + facing * INSPECT_ACTOR_DISTANCE, "yaw": deg_to_rad(GK3ApproachPlanner.heading_from_direction(-facing)), "pitch": 0.0 }
+	if scene_objects == null:
+		return {}
+	var names = scene_objects.names_for_noun(noun)
+	if names.is_empty():
+		return {}
+	var aabb = scene_objects.get_world_aabb(names[0])
+	if aabb.size == Vector3.ZERO:
+		return {}
+	var largest = max(aabb.size.x, max(aabb.size.y, aabb.size.z))
+	var distance = abs(largest / sin(deg_to_rad(camera_node.fov)))
+	var to_camera = (_preview_to_world(camera_node.position) - aabb.get_center()).normalized()
+	return {
+		"pos": aabb.get_center() + to_camera * distance,
+		"yaw": deg_to_rad(GK3ApproachPlanner.heading_from_direction(-to_camera)),
+		"pitch": asin(clamp(to_camera.y, -1.0, 1.0)),
+	}
+
+# "{yaw, pitch}" in degrees -> Vector2 in radians.
+static func _parse_sif_angle(raw: Variant) -> Vector2:
+	var text = str(raw).replace("{", "").replace("}", "").replace("(", "").replace(")", "")
+	var parts = text.split(",")
+	if parts.size() < 2:
+		return Vector2.ZERO
+	return Vector2(deg_to_rad(parts[0].strip_edges().to_float()), deg_to_rad(parts[1].strip_edges().to_float()))
+
+func _preview_to_world(preview_position: Vector3) -> Vector3:
+	var preview_scale = _get_bsp_preview_scale()
+	var relative = preview_position / preview_scale if preview_scale > 0.0001 else preview_position
+	if FLIP_SCENE_GEOMETRY_X:
+		relative.x = -relative.x
+	return relative + scene_preview_bounds_center
+
+# gengine GameCamera::Glide: 0.25 s linear move + rotation blend, then callback.
+func _start_camera_glide(to_position: Vector3, to_yaw: float, to_pitch: float, done: Callable) -> void:
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if camera_node == null:
+		_call_if_valid(done)
+		return
+	_glide = {
+		"from_pos": camera_node.position, "from_yaw": camera_yaw, "from_pitch": camera_pitch,
+		"to_pos": to_position, "to_yaw": to_yaw, "to_pitch": to_pitch, "t": 0.0, "done": done,
+	}
+
+# Advances a glide; true while one is running (free-fly input is ignored then).
+func _update_camera_glide(camera_node: Camera3D, delta: float) -> bool:
+	if _glide.is_empty():
+		return false
+	var t = clamp(_glide.t / CAMERA_GLIDE_DURATION, 0.0, 1.0)
+	camera_node.position = _glide.from_pos.lerp(_glide.to_pos, t)
+	camera_yaw = lerp_angle(_glide.from_yaw, _glide.to_yaw, t)
+	camera_pitch = lerp(_glide.from_pitch, _glide.to_pitch, t)
+	_apply_camera_rotation()
+	_glide.t += delta
+	if t >= 1.0:
+		var done: Callable = _glide.done
+		_glide = {}
+		_call_if_valid(done)
+	return true
+
+static func _call_if_valid(callback: Callable) -> void:
+	if callback.is_valid():
+		callback.call()
+
+# ---- Animation (GK3Animator: .ANM/.ACT on props, actors and ego) ----
+
+func _get_animator() -> GK3Animator:
+	if animator != null and is_instance_valid(animator):
+		return animator
+	animator = GK3Animator.new()
+	animator.name = "Animator"
+	add_child(animator)
+	animator.animation_loader = func(anim_name: String) -> GK3Animation:
+		var asset = anim_name + ".ANM"
+		if asset_loader.find_asset(current_result_data, asset).is_empty():
+			return null
+		return GK3Animation.parse(asset_loader.read_asset(current_result_data, asset).get_string_from_ascii(), anim_name)
+	animator.vertex_animation_loader = func(act_name: String) -> GK3VertexAnimation:
+		var asset = act_name + ".ACT"
+		if asset_loader.find_asset(current_result_data, asset).is_empty():
+			return null
+		return GK3VertexAnimation.parse(asset_loader.read_asset(current_result_data, asset), act_name)
+	animator.model_resolver = _resolve_animated_model
+	animator.scene_model_visibility.connect(_on_sheep_model_visibility)
+	animator.model_visibility.connect(_on_sheep_model_visibility)
+	animator.camera_requested.connect(_on_animation_camera)
+	return animator
+
+func _character_config(model_name: String) -> Dictionary:
+	if character_configs.is_empty() and not current_result_data.is_empty():
+		if not asset_loader.find_asset(current_result_data, "CHARACTERS.TXT").is_empty():
+			character_configs = GK3CharacterConfig.parse(asset_loader.read_asset(current_result_data, "CHARACTERS.TXT").get_string_from_ascii())
+	var cfg: Dictionary = character_configs.get(model_name.get_basename().to_upper(), {})
+	return cfg if GK3CharacterConfig.has_axes(cfg) else {}
+
+# Model name (from an .ACT) -> animated model bound to its scene node, created
+# on first use: the static mesh is replaced by a rig-built one from then on.
+func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	var world_root = get_node_or_null("BSPPreview/SceneEntities") as Node3D
+	if bsp_node == null or world_root == null:
+		return null
+	var mesh_instance: MeshInstance3D = null
+	var actor_node: Node3D = null
+	var is_ego = false
+	if ego_model_name != "" and model_name.nocasecmp_to(ego_model_name) == 0 and player_body != null and is_instance_valid(player_body):
+		mesh_instance = player_body.get_node_or_null("Body") as MeshInstance3D
+		is_ego = true
+	else:
+		for child in world_root.get_children():
+			if str(child.get_meta("model_name", "")).nocasecmp_to(model_name) == 0:
+				actor_node = child
+				mesh_instance = child.get_node_or_null("Mesh") as MeshInstance3D
+				break
+	if mesh_instance == null:
+		return null
+	var resolved = _resolve_model_asset_name(current_result_data, model_name)
+	if resolved == "":
+		return null
+	var decoded = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, resolved))
+	if not decoded.get("ok", false):
+		return null
+	var model = GK3AnimatedModel.new()
+	model.rig = GK3ModelRig.from_model(decoded, resolved)
+	for i in range(model.rig.surface_count):
+		var material = mesh_instance.get_surface_override_material(i) if i < mesh_instance.get_surface_override_material_count() else null
+		if material == null and mesh_instance.mesh != null and i < mesh_instance.mesh.get_surface_count():
+			material = mesh_instance.mesh.surface_get_material(i)
+		model.rig.materials.append(material)
+	for i in range(mesh_instance.get_surface_override_material_count()):
+		mesh_instance.set_surface_override_material(i, null)
+	var is_actor = is_ego or (actor_node != null and actor_node.name.begins_with("Actor_"))
+	model.kind = GK3AnimatedModel.KIND_ACTOR if is_actor else GK3AnimatedModel.KIND_PROP
+	model.config = _character_config(model_name) if is_actor else {}
+	model.model_world = bsp_node.global_transform.affine_inverse() * mesh_instance.global_transform
+	model.model_world.basis = model.model_world.basis.orthonormalized()
+	model.apply_mesh = func(mesh: ArrayMesh) -> void:
+		mesh_instance.mesh = mesh
+	model.apply_transform = func(world: Transform3D) -> void:
+		mesh_instance.global_transform = bsp_node.global_transform * world
+	if is_ego:
+		model.actor_state = func() -> Dictionary:
+			return { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) }
+		model.move_actor = func(pos: Vector3, heading: float) -> void:
+			player_body.position = _world_to_player_space(pos)
+			_set_player_heading(heading)
+	elif is_actor:
+		model.actor_state = func() -> Dictionary:
+			return { "pos": actor_node.position, "heading": rad_to_deg(actor_node.rotation.y) }
+		model.move_actor = func(pos: Vector3, heading: float) -> void:
+			actor_node.position = pos
+			actor_node.rotation = Vector3(0.0, deg_to_rad(heading), 0.0)
+	if actor_node != null and scene_objects != null:
+		model.pose_changed = func() -> void:
+			scene_objects.set_box_geometry(model_name, _world_aabb(mesh_instance), _world_faces(mesh_instance))
+	print("Animated model ready: %s (%s%s)" % [model_name, model.kind, ", CHARACTERS.TXT axes" if not model.config.is_empty() else ""])
+	return model
+
+# Ego walk cycle (gengine Walker: StartAnim/ContAnim/StopAnim from
+# CHARACTERS.TXT). Played anchored to the moving body, at a walk speed derived
+# from the anim's stride so the feet don't slide much. Scripted (non-walk)
+# animations on ego take precedence.
+func _update_ego_walk_animation() -> void:
+	if ego_model_name == "" or animator == null:
+		return
+	var cfg = _character_config(ego_model_name)
+	var walk_anim = str(cfg.get("walk_anim", ""))
+	if walk_anim == "":
+		return
+	var moving = player_body.is_walking() and Vector2(player_body.velocity.x, player_body.velocity.z).length() > 0.05
+	if moving and not _ego_walking_anim:
+		var model = animator._model(ego_model_name)
+		if model == null:
+			return
+		if model.is_playing() and not animator.is_playing(walk_anim) and not animator.is_playing(str(cfg.get("stop_anim", ""))):
+			return
+		if ego_walk_speed <= 0.0:
+			ego_walk_speed = _walk_speed_from_anim(walk_anim, cfg)
+		animator.stop(str(cfg.get("stop_anim", "")))
+		animator.start(walk_anim, { "loop": true, "anchor": true })
+		_ego_walking_anim = true
+	elif not moving and _ego_walking_anim:
+		_ego_walking_anim = false
+		animator.stop(walk_anim)
+		var stop_anim = str(cfg.get("stop_anim", ""))
+		if stop_anim != "":
+			animator.start(stop_anim, { "anchor": true })
+
+# Stride speed of a walk loop: hip travel over the anim, in preview units/s.
+func _walk_speed_from_anim(walk_anim: String, cfg: Dictionary) -> float:
+	var anim = animator.load_animation(walk_anim)
+	if anim == null:
+		return 0.0
+	for node in anim.vertex_nodes:
+		var act = animator.load_vertex_animation(node.act)
+		if act == null or GK3Animator.model_key(act.model_name) != ego_model_name or act.frame_count < 2:
+			continue
+		var hip_mesh = int(cfg.get("hip_mesh", -1))
+		var points = []
+		for frame in [0, act.frame_count - 1]:
+			var t = act.sample_transform(frame, hip_mesh)
+			var v = act.sample_position(frame, hip_mesh, int(cfg.get("hip_group", -1)), int(cfg.get("hip_point", -1)))
+			if t == null or v == null:
+				return 0.0
+			points.append((t as Transform3D) * (v as Vector3))
+		var stride = Vector2(points[1].x - points[0].x, points[1].z - points[0].z).length()
+		var seconds = float(act.frame_count - 1) / float(anim.frames_per_second)
+		var speed = stride / seconds * _get_bsp_preview_scale() if seconds > 0.0 else 0.0
+		print("Walk speed from %s: %.1f units in %.2fs -> %.2f preview u/s" % [walk_anim, stride, seconds, speed])
+		return speed
+	return 0.0
+
+# SIF init anims (gengine Scene::Init + GKActor::Init): frame 0 of the anim,
+# applied to that model only, puts props (R25's chair, dresser doors) in place.
+func _apply_init_anims(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+	var anim_player = _get_animator()
+	var applied = []
+	for record in general_info.get("models", []) + timeblock_info.get("models", []) + general_info.get("actors", []) + timeblock_info.get("actors", []):
+		var init_anim = str(record.get("initanim", "")).strip_edges()
+		var model_name = str(record.get("model", "")).strip_edges()
+		if init_anim == "" or model_name == "":
+			continue
+		var model_type = str(record.get("type", "prop")).to_lower()
+		if record.has("type") and model_type != "prop" and model_type != "gasprop":
+			continue
+		anim_player.sample(init_anim, 0, model_name)
+		applied.append("%s<-%s" % [model_name, init_anim])
+	if not applied.is_empty():
+		print("Init anims: %s" % ", ".join(applied))
+	# Ego walks at its walk cycle's stride speed (CHARACTERS.TXT ContAnim).
+	ego_walk_speed = 0.0
+	if ego_model_name != "":
+		var cfg = _character_config(ego_model_name)
+		if str(cfg.get("walk_anim", "")) != "":
+			ego_walk_speed = _walk_speed_from_anim(str(cfg.walk_anim), cfg)
+
+# Sheep StartAnimation / StartMoveAnimation / LoopAnimation / StopAnimation.
+func _on_sheep_animation(anim_name: String, mode: String, done: Callable) -> void:
+	var anim_player = _get_animator()
+	match mode:
+		"start", "move":
+			print("Animation %s (%s)" % [anim_name, mode])
+			anim_player.start(anim_name, { "allow_move": mode == "move", "finish": done })
+		"loop":
+			anim_player.start(anim_name, { "loop": true })
+		"stop":
+			anim_player.stop(anim_name)
+		"stop_all":
+			anim_player.stop_all()
+	if (mode == "loop" or mode == "stop" or mode == "stop_all") and done.is_valid():
+		done.call()
+
+# ANM [GK3] CAMERA nodes: cut (or glide) to a named scene camera.
+func _on_animation_camera(camera_name: String, glide: bool) -> void:
+	var entry = scene_cameras_by_name.get(camera_name.to_upper(), {})
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if entry.is_empty() or camera_node == null:
+		return
+	if glide:
+		var angle = _parse_sif_angle(entry.get("angle", ""))
+		_start_camera_glide(_transform_to_preview_space(entry.get("pos", Vector3.ZERO)), PI - angle.x, -angle.y, Callable())
+	else:
+		_apply_room_camera_view(camera_node, entry)
+
+# Anim approach: where ego must stand for `anim_name` to start seamlessly
+# (gengine GKActor::WalkToAnimationStart), or {} if unknown.
+func _anim_start_pose(anim_name: String) -> Dictionary:
+	if ego_model_name == "":
+		return {}
+	var anim_player = _get_animator()
+	var anim = anim_player.load_animation(anim_name)
+	if anim == null:
+		return {}
+	for node in anim.vertex_nodes:
+		var act = anim_player.load_vertex_animation(node.act)
+		if act == null or act.model_name.get_basename().nocasecmp_to(ego_model_name.get_basename()) != 0:
+			continue
+		var model = anim_player._model(ego_model_name)
+		if model == null:
+			return {}
+		return model.animation_start_pose(act, node)
+	return {}
 
 func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
@@ -2062,6 +2678,9 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 		if scene_objects != null:
 			scene_objects.set_hit_test_enabled(model, enabled))
 	scene_logic.api.scene_model_query = _query_scene_model
+	scene_logic.api.inspect_requested.connect(_inspect_object)
+	scene_logic.api.uninspect_requested.connect(_uninspect)
+	scene_logic.api.animation_requested.connect(_on_sheep_animation)
 
 # Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
 # script yields control (deferred), then release its wait.

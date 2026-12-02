@@ -353,7 +353,7 @@ var sif_condition_evaluator := Callable()
 # whose condition is false are skipped, so later met [GENERAL] blocks override
 # earlier ones (e.g. scene=r25_m at 110A). [ACTIONS] lines list NVC files.
 func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "default_room_camera": "", "actions": []}
+	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "inspect_cameras": [], "default_room_camera": "", "actions": []}
 	if data.is_empty():
 		return result
 
@@ -450,11 +450,11 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
 				continue
-			var camera_name = record.get("label", record.get("name", ""))
-			if camera_name == "":
-				camera_name = record.get("noun", "")
-			if camera_name != "" and record.has("pos"):
-				result["cameras"].append({"name": camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", "")})
+			# Labelled by noun= or model= (gengine SceneInitFile); kept apart from
+			# the named cameras, like gengine's SceneData::GetInspectCamera.
+			var camera_label = str(record.get("noun", record.get("model", record.get("label", record.get("name", "")))))
+			if camera_label != "" and record.has("pos"):
+				result["inspect_cameras"].append({"name": camera_label, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", "")})
 		else:
 			var separator2 = line.find("=")
 			if separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "scene":
@@ -704,6 +704,8 @@ func read_asset(game_data: Dictionary, asset_name: String, max_bytes: int = 0) -
 		return PackedByteArray()
 	if entry.get("compression", 0) == 2:
 		return _read_lzo_asset(entry, requested_name)
+	if entry.get("compression", 0) == 1:
+		return _read_zlib_asset(entry, requested_name)
 	if entry.get("compression", 0) != 0:
 		push_error("Compressed GK3 asset requires a decompressor: %s (type %d)" % [requested_name, entry.get("compression", 0)])
 		return PackedByteArray()
@@ -711,6 +713,27 @@ func read_asset(game_data: Dictionary, asset_name: String, max_bytes: int = 0) -
 	if max_bytes > 0:
 		read_limit = min(read_limit, max_bytes)
 	return parse_brn_entry_data(entry.get("archive_path", ""), entry, read_limit)
+
+# Barn compression type 1 (e.g. every .ACT): u32 uncompressed size, 4 unused
+# bytes, then a zlib stream of `data_size` bytes (gengine BarnFile::CreateAssetBuffer).
+func _read_zlib_asset(entry: Dictionary, asset_name: String) -> PackedByteArray:
+	var f = FileAccess.open(entry.get("archive_path", ""), FileAccess.READ)
+	if not f:
+		push_error("Cannot open BRN file for %s" % asset_name)
+		return PackedByteArray()
+	f.seek(entry.get("data_offset", 0))
+	var uncompressed_size = f.get_32()
+	f.get_32()
+	# The last asset of a barn can claim more bytes than remain; read what is there.
+	var compressed = f.get_buffer(entry.get("data_size", 0))
+	f.close()
+	if uncompressed_size <= 0 or compressed.is_empty():
+		return PackedByteArray()
+	var data = compressed.decompress(uncompressed_size, FileAccess.COMPRESSION_DEFLATE)
+	if data.size() != uncompressed_size:
+		push_error("zlib decompression failed for %s (%d of %d bytes)" % [asset_name, data.size(), uncompressed_size])
+		return PackedByteArray()
+	return data
 
 func _read_lzo_asset(entry: Dictionary, asset_name: String) -> PackedByteArray:
 	if lzo_helper_path == "" or not FileAccess.file_exists(lzo_helper_path):
@@ -1273,9 +1296,12 @@ func decode_gk3_model(data: PackedByteArray) -> Dictionary:
 				return result
 
 			var vertices = PackedVector3Array()
+			var local_vertices = PackedVector3Array()
 			vertices.resize(vertex_count)
+			local_vertices.resize(vertex_count)
 			for k in range(vertex_count):
 				var local_point = Vector3(data.decode_float(cursor), data.decode_float(cursor + 4), data.decode_float(cursor + 8))
+				local_vertices[k] = local_point
 				vertices[k] = mesh_transform * local_point
 				cursor += 12
 
@@ -1321,8 +1347,11 @@ func decode_gk3_model(data: PackedByteArray) -> Dictionary:
 				"uvs": uvs,
 				"indices": indices,
 				"mesh_basis": mesh_basis,
+				# Mesh-space positions: vertex animations (.ACT) replace these and
+				# the mesh transform per frame (GK3ModelRig).
+				"local_vertices": local_vertices,
 			})
-		result["meshes"].append({"submeshes": submeshes})
+		result["meshes"].append({"submeshes": submeshes, "transform": mesh_transform})
 
 	result["ok"] = true
 	return result
