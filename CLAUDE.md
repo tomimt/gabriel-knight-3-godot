@@ -71,8 +71,11 @@ action sets, SCENE:ENTER, Sheep-driven location/time changes), wired into `inter
 Also done: scene objects (`scene_objects.gd`), the VERBS.TXT action bar (`verb_manager.gd`,
 `action_bar.gd`), approaches (`approach_planner.gd`) and the animation core
 (`vertex_animation.gd` ACT, `gk3_animation.gd` ANM, `model_rig.gd`, `animated_model.gd`,
-`animator.gd`, `character_config.gd`), and topic bars / talkTo chaining. Open items are
-in the roadmap (GAS fidgets, dialogue playback, walker boundary, timeblock screen). Debug overlays are hidden;
+`animator.gd`, `character_config.gd`), topic bars / talkTo chaining, and the walker
+boundary (`walker_boundary.gd`, pathfinding), GAS fidgets (`gas_script.gd`,
+`gas_player.gd`, `fidget_controller.gd`), dialogue/lip sync/sounds
+(`dialogue_manager.gd`), NPC walking, and the timeblock flow (`timeblock_screen.gd`).
+Open items are in the roadmap (eyes/moods, soundtracks, save/load, inventory UI). Debug overlays are hidden;
 P toggles them. The biggest remaining gap is the ~84 unimplemented sysfuncs (animation, camera,
 dialogue, walking); scene scripts already call them. `tests/test_sheep_api_real.gd` prints
 which are called most.

@@ -77,6 +77,22 @@ var character_configs = {}       # CHARACTERS.TXT by 3-letter code
 var ego_model_name = ""          # ego's .MOD name (normalized, e.g. "gab")
 var _ego_walking_anim = false    # walk loop (CHARACTERS.TXT ContAnim) running on ego
 var ego_walk_speed = 0.0         # preview units/s from the walk anim's stride (0 = default)
+var walker_boundary: GK3WalkerBoundary = null   # SIF boundary= map (null = walk anywhere)
+var fidgets = {}                 # noun (upper) -> GK3FidgetController
+var dialogue_manager: GK3DialogueManager = null
+var scene_conversations = []     # SIF [LISTENERS] entries
+var _conversation_saved = {}     # noun -> [talk, listen] before the conversation
+var _active_conversation = ""
+var _sound_streams = {}
+var _caption_serial = 0
+var _faces_txt = {}
+var _face_states = {}            # noun -> lip sync face state
+var _walk_anim_overrides = {}    # noun -> SetWalkAnim anims
+var _npc_walks = {}              # noun -> active NPC walk
+var changing_timeblock = false   # end-of-timeblock flow running (movies, timeblock screen)
+var _movie_skip = false
+var _fidgets_by_model = {}       # model key -> GK3FidgetController
+var _gas_cache = {}
 # BSP objects + props/actors of the current scene (visibility, picking, collision).
 var scene_objects: GK3SceneObjects = null
 # SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
@@ -254,6 +270,10 @@ func _input(event: InputEvent) -> void:
 		return
 
 func _unhandled_input(event: InputEvent) -> void:
+	if changing_timeblock:
+		if (event is InputEventMouseButton and event.pressed) or (event is InputEventKey and event.pressed and event.physical_keycode == KEY_ESCAPE):
+			_movie_skip = true
+		return
 	if event is InputEventMouseButton and event.pressed:
 		if _ingame_menu_visible():
 			return
@@ -299,7 +319,15 @@ func _handle_scene_left_click() -> void:
 	var target: Vector3 = result.get("position", Vector3.ZERO)
 	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(target))
 	# A plain walk replaces any pending approach (its action no longer runs).
-	player_body.walk_to(target)
+	# gengine Scene::Interact: walk to the nearest walkable spot on the boundary.
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node != null:
+		var world_target = bsp_node.transform.affine_inverse() * target
+		if walker_boundary != null:
+			world_target = walker_boundary.find_nearest_walkable_position(world_target)
+		_walk_ego(world_target)
+	else:
+		player_body.walk_to(target)
 
 # Ray (preview space, parametric over `ray`) -> nearest clickable scene object,
 # not hidden behind the first solid hit. GK3SceneObjects works in world space.
@@ -397,6 +425,8 @@ func _process(delta: float) -> void:
 	if player_body != null and is_instance_valid(player_body):
 		_ground_player_body()
 		_update_ego_walk_animation()
+	_update_fidgets(delta)
+	_update_npc_walks(delta)
 	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
 	if action_bar != null and action_bar.is_showing() and scene_logic != null and scene_logic.actions.is_action_playing():
 		action_bar.hide_bar(false)
@@ -989,6 +1019,8 @@ func _create_lightmapped_material(albedo_texture: Texture2D, lightmap_texture: T
 
 func _create_surface_material(result_data: Dictionary, texture_name: String, attempted_texture_names: Dictionary, texture_cache: Dictionary, normal_texture_cache: Dictionary) -> StandardMaterial3D:
 	var material = StandardMaterial3D.new()
+	# Remembered for MTEXTURES and lip sync (finding a model's face material).
+	material.set_meta("texture_name", texture_name)
 	material.albedo_color = Color(0.45, 0.62, 0.74)
 	material.cull_mode = BaseMaterial3D.CULL_DISABLED
 	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
@@ -1060,11 +1092,17 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		scene_positions[_normalize_position_label(label)] = positions[label]
 	scene_cameras_by_name.clear()
 	scene_inspect_cameras = general_info.get("inspect_cameras", []) + timeblock_info.get("inspect_cameras", [])
+	_load_walker_boundary(general_info, timeblock_info)
 	inspect_noun = ""
 	_inspect_start = {}
 	_glide = {}
 	_get_animator().reset()
 	ego_model_name = ""
+	scene_conversations = general_info.get("conversations", []) + timeblock_info.get("conversations", [])
+	_conversation_saved.clear()
+	_face_states.clear()
+	_npc_walks.clear()
+	_walk_anim_overrides.clear()
 	_ego_walking_anim = false
 	_active_noun = ""
 	_active_model = ""
@@ -1120,6 +1158,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 		spawned_props += 1
 	print("Scene entities: ego=%s actors=%d props=%d (missing models: %s)" % [ego_noun, spawned_actors, spawned_props, ", ".join(missing_props)])
 	_apply_init_anims(general_info, timeblock_info)
+	_setup_scene_fidgets(general_info, timeblock_info)
 
 # Builds a .MOD mesh as a child of the world-space root and registers it with
 # GK3SceneObjects for ShowModel/HideModel and picking. Actors get their mesh
@@ -1246,6 +1285,7 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 		if player_body.has_method("stop_walking"):
 			player_body.stop_walking()
 		_set_player_heading(_parse_heading(entry.get("heading", "")))
+		_notify_animated_actor_moved(ego_model_name)
 		# InitEgoPosition also cuts to the position's camera (gengine Scene::InitEgoPosition).
 		var camera_name = str(entry.get("camera", "")).to_upper()
 		var camera_node = get_node_or_null("Camera3D") as Camera3D
@@ -1256,6 +1296,15 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 	var node = scene_actor_nodes.get(noun)
 	if node != null and is_instance_valid(node):
 		_place_world_actor(node, entry)
+		_notify_animated_actor_moved(_model_name_of(node))
+
+# An actor placed by Sheep takes its animated model along (see GK3AnimatedModel.actor_repositioned).
+func _notify_animated_actor_moved(model_name: String) -> void:
+	if animator == null or model_name == "":
+		return
+	var model = animator._models.get(GK3Animator.model_key(model_name))
+	if model != null:
+		model.actor_repositioned()
 
 func _query_scene_model(what: String, model_name: String) -> bool:
 	if scene_objects == null:
@@ -1985,13 +2034,14 @@ func _execute_scene_action(action: Dictionary, clicked_model := "") -> void:
 		"model_aabb": func(model: String) -> AABB: return scene_objects.get_world_aabb(model) if scene_objects != null else AABB(),
 		"clicked_model": clicked_model,
 		"anim_start_pose": _anim_start_pose,
+		"nearest_walkable": func(world: Vector3) -> Vector3: return walker_boundary.find_nearest_walkable_position(world) if walker_boundary != null else world,
 	})
 	print("Approach %s %s -> %s" % [action.get("approach", ""), action.get("target", ""), plan])
 	match str(plan.kind):
 		GK3ApproachPlanner.KIND_WALK:
 			var heading: float = plan.heading
 			var yaw = NAN if is_nan(heading) else _heading_to_player_yaw(heading)
-			player_body.walk_to(_world_to_player_space(plan.position), run, yaw, plan.exact)
+			_walk_ego(plan.position, run, yaw, plan.exact)
 		GK3ApproachPlanner.KIND_TURN:
 			player_body.turn_to(_heading_to_player_yaw(plan.heading), run)
 		GK3ApproachPlanner.KIND_WALK_TO_SEE:
@@ -2017,7 +2067,7 @@ func _walk_to_see(aabb: AABB, run: Callable) -> void:
 			run.call()
 		return
 	var goal = Vector3(center.x, _player_world_feet().y, center.z)
-	player_body.walk_to(_world_to_player_space(goal), face_then_run, NAN, false, func() -> Variant: return _walk_to_see_yaw(aabb))
+	_walk_ego(goal, face_then_run, NAN, false, func() -> Variant: return _walk_to_see_yaw(aabb))
 
 # Player yaw that faces the target if it is visible from ego's head right now,
 # else null (gengine IsWalkToSeeTargetInView: within 200 units, and a ray from
@@ -2190,6 +2240,920 @@ static func _call_if_valid(callback: Callable) -> void:
 	if callback.is_valid():
 		callback.call()
 
+# ---- Walker boundary (gengine WalkerBoundary) ----
+
+# SIF boundary=<texture>, size, offset (a timeblock SIF may override it).
+func _load_walker_boundary(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+	walker_boundary = null
+	var info: Dictionary = general_info.get("boundary", {})
+	if not timeblock_info.get("boundary", {}).is_empty():
+		info = timeblock_info.boundary
+	if info.is_empty():
+		print("Walker boundary: none in SIF")
+		return
+	var texture_name = str(info.get("texture", ""))
+	var asset = texture_name if texture_name.get_extension() != "" else texture_name + ".BMP"
+	if asset_loader.find_asset(current_result_data, asset).is_empty():
+		push_warning("Walker boundary texture %s not found" % asset)
+		return
+	walker_boundary = GK3WalkerBoundary.from_bmp(asset_loader.read_asset(current_result_data, asset), info.get("size", Vector2.ZERO), info.get("offset", Vector2.ZERO))
+	if walker_boundary == null:
+		push_warning("Walker boundary %s could not be read" % asset)
+		return
+	print("Walker boundary: %s %dx%d size=%s offset=%s" % [asset, walker_boundary.width, walker_boundary.height, info.get("size"), info.get("offset")])
+
+# Walks ego to a GK3 world position along the walker boundary (straight if the
+# scene has none). Same options as player_character.walk_path.
+func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable()) -> void:
+	if player_body == null or not is_instance_valid(player_body):
+		return
+	var points = []
+	if walker_boundary != null:
+		var path = walker_boundary.find_path(_player_world_feet(), world_target)
+		var world_points: PackedVector3Array = path.points
+		# The first node is where ego already stands.
+		for i in range(1, world_points.size()):
+			points.append(_world_to_player_space(Vector3(world_points[i].x, world_target.y, world_points[i].z)))
+		if exact:
+			# Exact walks always end on the requested spot, even off the walkable
+			# map (gengine WalkToInternal mustReachDestination appends it): anim
+			# start poses often stand right against furniture.
+			var exact_point = _world_to_player_space(world_target)
+			if path.reached and not points.is_empty():
+				points[points.size() - 1] = exact_point
+			else:
+				points.append(exact_point)
+		if not path.reached:
+			print("Walker boundary: no full path to %s, walking as close as possible" % _format_vec3(world_target))
+	else:
+		points.append(_world_to_player_space(world_target))
+	player_body.walk_path(points, finish, final_yaw, exact, stop_check)
+
+# Sheep WalkerBoundaryBlockModel/UnblockModel/BlockRegion/UnblockRegion.
+func _on_sheep_walker_boundary(kind: String, model_name: String, region: int, boundary_region: int) -> void:
+	if walker_boundary == null:
+		return
+	match kind:
+		"block_model":
+			var aabb = scene_objects.get_world_aabb(model_name) if scene_objects != null else AABB()
+			if aabb.size == Vector3.ZERO:
+				push_warning("WalkerBoundaryBlockModel: model %s not found" % model_name)
+				return
+			walker_boundary.set_unwalkable_rect(model_name, Vector2(aabb.position.x, aabb.position.z), Vector2(aabb.end.x, aabb.end.z))
+		"unblock_model":
+			walker_boundary.clear_unwalkable_rect(model_name)
+		"block_region":
+			walker_boundary.set_region_blocked(region, boundary_region, true)
+		"unblock_region":
+			walker_boundary.set_region_blocked(region, boundary_region, false)
+
+# ---- Sounds (ANM [SOUNDS], Sheep PlaySound; gengine SoundAnimNode / AudioManager) ----
+
+func _sound_stream(sound_name: String) -> AudioStream:
+	var key = sound_name.to_upper()
+	if _sound_streams.has(key):
+		return _sound_streams[key]
+	var stream: AudioStream = null
+	for candidate in [sound_name, sound_name + ".WAV"]:
+		if asset_loader.find_asset(current_result_data, candidate).is_empty():
+			continue
+		stream = asset_loader.decode_audio_stream(asset_loader.read_asset(current_result_data, candidate), candidate)
+		break
+	if stream == null:
+		push_warning("Sound %s not found or not decodable" % sound_name)
+	_sound_streams[key] = stream
+	return stream
+
+# Plays a sound; 3D when `world_position` is set (GK3 world coordinates,
+# min/max distance in GK3 units). `done` fires when it ends (or right away).
+func _play_sound(sound_name: String, volume := 100, world_position: Variant = null, min_distance := 0.0, max_distance := 0.0, done := Callable()) -> Node:
+	var stream = _sound_stream(sound_name)
+	if stream == null:
+		if done.is_valid():
+			done.call()
+		return null
+	var player: Node
+	var world_root = get_node_or_null("BSPPreview/SceneEntities") as Node3D
+	if world_position != null and world_root != null:
+		var p3 = AudioStreamPlayer3D.new()
+		var preview_scale = _get_bsp_preview_scale()
+		p3.position = world_position
+		p3.unit_size = max(min_distance, 30.0) * preview_scale
+		if max_distance > 0.0:
+			p3.max_distance = max_distance * preview_scale
+		p3.stream = stream
+		p3.volume_db = linear_to_db(clamp(volume / 100.0, 0.001, 1.0))
+		world_root.add_child(p3)
+		player = p3
+		p3.play()
+	else:
+		var p2 = AudioStreamPlayer.new()
+		p2.stream = stream
+		p2.volume_db = linear_to_db(clamp(volume / 100.0, 0.001, 1.0))
+		add_child(p2)
+		player = p2
+		p2.play()
+	player.set_meta("sound_name", sound_name.to_upper())
+	player.add_to_group("gk3_sounds")
+	player.finished.connect(func() -> void:
+		player.queue_free()
+		if done.is_valid():
+			done.call())
+	return player
+
+func _stop_sounds(sound_name := "") -> void:
+	for player in get_tree().get_nodes_in_group("gk3_sounds"):
+		if sound_name == "" or str(player.get_meta("sound_name", "")) == sound_name.to_upper():
+			player.stop()
+			player.queue_free()
+
+# ANM [SOUNDS]: frame, sound, volume[, model | x, y, z][, min, max]
+func _on_animation_sound(node: Dictionary) -> void:
+	var args: PackedStringArray = node.get("args", PackedStringArray())
+	var position = null
+	var dist_index = 0
+	if args.size() >= 3 and args[0].is_valid_float() and args[1].is_valid_float() and args[2].is_valid_float():
+		position = Vector3(args[0].to_float(), args[1].to_float(), args[2].to_float())
+		dist_index = 3
+	elif args.size() >= 1 and not args[0].is_valid_float():
+		var model_name = args[0]
+		dist_index = 1
+		if scene_objects != null:
+			var box = scene_objects.get_world_aabb(model_name)
+			if box.size != Vector3.ZERO:
+				position = box.get_center()
+		if position == null:
+			position = _noun_world_position(model_name)
+	var min_d = args[dist_index].to_float() if args.size() > dist_index else 0.0
+	var max_d = args[dist_index + 1].to_float() if args.size() > dist_index + 1 else 0.0
+	_play_sound(str(node.sound), int(node.get("volume", 100)), position, min_d, max_d)
+
+func _on_sheep_sound(kind: String, sound_name: String, done: Callable) -> void:
+	match kind:
+		"play":
+			_play_sound(sound_name, 100, null, 0.0, 0.0, done)
+			return
+		"stop":
+			_stop_sounds(sound_name)
+		"stop_all":
+			_stop_sounds()
+	if done.is_valid():
+		done.call()
+
+
+# ---- Captions (gengine CaptionsOverlay) ----
+
+func _caption_label() -> Label:
+	var label = get_node_or_null("CaptionLayer/Caption") as Label
+	if label != null:
+		return label
+	var layer = CanvasLayer.new()
+	layer.name = "CaptionLayer"
+	layer.layer = 15
+	add_child(layer)
+	label = Label.new()
+	label.name = "Caption"
+	label.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	label.offset_top = -150
+	label.offset_bottom = -70
+	label.offset_left = 80
+	label.offset_right = -80
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_font_size_override("font_size", 20)
+	label.add_theme_color_override("font_outline_color", Color.BLACK)
+	label.add_theme_constant_override("outline_size", 6)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	layer.add_child(label)
+	return label
+
+func _show_caption(text: String, _speaker := "") -> void:
+	_caption_serial += 1
+	_caption_label().text = text
+
+# gengine FinishCaption: the caption stays briefly after its line ends.
+func _finish_caption(delay := 0.4) -> void:
+	_caption_serial += 1
+	var serial = _caption_serial
+	get_tree().create_timer(delay).timeout.connect(func() -> void:
+		if serial == _caption_serial:
+			_caption_label().text = "")
+
+
+# ---- Lip sync (gengine FaceController: mouth bitmaps blended onto the face) ----
+
+func _face_configs() -> Dictionary:
+	if _faces_txt.is_empty() and not current_result_data.is_empty() and not asset_loader.find_asset(current_result_data, "FACES.TXT").is_empty():
+		var section = ""
+		for raw in asset_loader.read_asset(current_result_data, "FACES.TXT").get_string_from_ascii().split("\n"):
+			var line = raw.strip_edges()
+			var c = line.find("//")
+			if c >= 0:
+				line = line.substr(0, c).strip_edges()
+			if line.begins_with("["):
+				section = line.substr(1, line.find("]") - 1).strip_edges().to_upper()
+				_faces_txt[section] = {}
+			elif section != "" and line.find("=") > 0:
+				_faces_txt[section][line.substr(0, line.find("=")).strip_edges().to_lower()] = line.substr(line.find("=") + 1).strip_edges()
+	return _faces_txt
+
+# Actor noun -> { material, base (Image), texture, offset, id } or {}.
+func _face_for(noun: String) -> Dictionary:
+	var key = noun.to_upper()
+	if _face_states.has(key):
+		return _face_states[key]
+	var state = {}
+	var model_name = ""
+	var mesh_instance: MeshInstance3D = null
+	if key == ego_noun and player_body != null:
+		model_name = ego_model_name
+		mesh_instance = player_body.get_node_or_null("Body") as MeshInstance3D
+	else:
+		var node = scene_actor_nodes.get(key)
+		if node != null and is_instance_valid(node):
+			model_name = _model_name_of(node)
+			mesh_instance = node.get_node_or_null("Mesh") as MeshInstance3D
+	var face_id = model_name.get_basename().to_upper()
+	var config = _face_configs().get(face_id, {})
+	if mesh_instance != null and mesh_instance.mesh != null and not config.is_empty():
+		var offset_parts = str(config.get("mouth offset", "0,0")).split(",")
+		for i in range(mesh_instance.mesh.get_surface_count()):
+			var material = mesh_instance.get_surface_override_material(i) if i < mesh_instance.get_surface_override_material_count() else null
+			if material == null:
+				material = mesh_instance.mesh.surface_get_material(i)
+			if material is StandardMaterial3D and str(material.get_meta("texture_name", "")).get_basename().to_upper() == face_id + "_FACE" and material.albedo_texture != null:
+				var base: Image = material.albedo_texture.get_image()
+				if base == null:
+					break
+				base = base.duplicate()
+				base.convert(Image.FORMAT_RGBA8)
+				var texture = ImageTexture.create_from_image(base)
+				material.albedo_texture = texture
+				state = { "material": material, "base": base, "texture": texture, "id": face_id,
+					"offset": Vector2i(int(offset_parts[0].to_int()), int(offset_parts[1].to_int()) if offset_parts.size() > 1 else 0) }
+				break
+	_face_states[key] = state
+	return state
+
+func _lip_sync(noun: String, mouth: String) -> void:
+	var face = _face_for(noun)
+	if face.is_empty():
+		return
+	var mouth_image: Image = asset_loader.get_cached_texture_image(current_result_data, "%s_%s.BMP" % [face.id, mouth.to_upper()])
+	if mouth_image == null:
+		return
+	var image: Image = (face.base as Image).duplicate()
+	var m = mouth_image.duplicate()
+	m.convert(Image.FORMAT_RGBA8)
+	image.blend_rect(m, Rect2i(Vector2i.ZERO, m.get_size()), face.offset)
+	(face.texture as ImageTexture).update(image)
+
+
+# ---- Model / scene textures (ANM MTEXTURES / STEXTURES) ----
+
+func _texture_by_name(texture_name: String) -> Texture2D:
+	var asset = texture_name if texture_name.get_extension() != "" else texture_name + ".BMP"
+	if asset_loader.find_asset(current_result_data, asset).is_empty():
+		return null
+	var image = asset_loader.get_cached_texture_image(current_result_data, asset)
+	return ImageTexture.create_from_image(image) if image != null else null
+
+# gengine ModelTextureAnimNode: a submesh's texture on a model.
+func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name: String) -> void:
+	var model = _get_animator()._model(model_name)
+	if model == null or mesh < 0 or mesh >= model.rig.meshes.size():
+		return
+	var subs: Array = model.rig.meshes[mesh].submeshes
+	if submesh < 0 or submesh >= subs.size() or int(subs[submesh].surface) < 0:
+		return
+	var surface = int(subs[submesh].surface)
+	var texture = _texture_by_name(texture_name)
+	if texture == null or surface >= model.rig.materials.size() or model.rig.materials[surface] == null:
+		return
+	var material = model.rig.materials[surface].duplicate()
+	material.albedo_texture = texture
+	material.set_meta("texture_name", texture_name)
+	model.rig.materials[surface] = material
+	model.rig.dirty = true
+	model._commit()
+
+# gengine SceneTextureAnimNode: a BSP object's texture. The BSP mesh groups
+# triangles by texture, so the object is redrawn as an overlay with the new
+# texture (same lightmap) and the original is masked out.
+func _on_scene_texture(_scene: String, model_name: String, texture_name: String) -> void:
+	var bsp = get_node_or_null("BSPPreview") as MeshInstance3D
+	if bsp == null or scene_objects == null or not scene_objects.has_object(model_name):
+		return
+	var texture = _texture_by_name(texture_name)
+	if texture == null:
+		return
+	var object_id: int = scene_objects._index_by_name[model_name.to_lower()]
+	var overlay_name = "STex_" + model_name.to_lower()
+	var old = bsp.get_node_or_null(overlay_name)
+	if old != null:
+		old.queue_free()
+	var verts = PackedVector3Array()
+	var uvs = PackedVector2Array()
+	var uv2s = PackedVector2Array()
+	var template: Material = null
+	for s in range(bsp.mesh.get_surface_count()):
+		var arrays = bsp.mesh.surface_get_arrays(s)
+		var colors: PackedColorArray = arrays[Mesh.ARRAY_COLOR] if arrays[Mesh.ARRAY_COLOR] != null else PackedColorArray()
+		if colors.is_empty():
+			continue
+		var sv: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var suv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV] if arrays[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
+		var suv2: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV2] if arrays[Mesh.ARRAY_TEX_UV2] != null else PackedVector2Array()
+		var idx: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		for t in range(0, idx.size() - 2, 3):
+			if GK3SceneObjects.object_id_from_color(colors[idx[t]]) != object_id:
+				continue
+			if template == null:
+				template = bsp.get_surface_override_material(s) if s < bsp.get_surface_override_material_count() else null
+			for k in 3:
+				verts.append(sv[idx[t + k]])
+				uvs.append(suv[idx[t + k]] if idx[t + k] < suv.size() else Vector2.ZERO)
+				uv2s.append(suv2[idx[t + k]] if idx[t + k] < suv2.size() else Vector2.ZERO)
+	if verts.is_empty():
+		return
+	var arrays_out = []
+	arrays_out.resize(Mesh.ARRAY_MAX)
+	arrays_out[Mesh.ARRAY_VERTEX] = verts
+	arrays_out[Mesh.ARRAY_TEX_UV] = uvs
+	arrays_out[Mesh.ARRAY_TEX_UV2] = uv2s
+	var mesh = ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays_out)
+	var material: Material
+	if template is ShaderMaterial:
+		material = template.duplicate()
+		material.set_shader_parameter("albedo_texture", texture)
+		material.set_shader_parameter("has_albedo_texture", true)
+		material.set_shader_parameter("use_object_mask", false)
+	else:
+		var plain = StandardMaterial3D.new()
+		plain.albedo_texture = texture
+		material = plain
+	var overlay = MeshInstance3D.new()
+	overlay.name = overlay_name
+	overlay.mesh = mesh
+	overlay.material_override = material
+	bsp.add_child(overlay)
+	scene_objects.set_object_drawn(model_name, false)
+
+
+# ---- Dialogue (YAK lines, captions, speaker fidgets, conversations) ----
+
+func _get_dialogue_manager() -> GK3DialogueManager:
+	if dialogue_manager != null:
+		return dialogue_manager
+	dialogue_manager = GK3DialogueManager.new()
+	dialogue_manager.start_yak = func(yak: String) -> bool:
+		var anim_player = _get_animator()
+		if anim_player.load_animation(yak + ".YAK") == null:
+			return false
+		print("Dialogue: %s" % yak)
+		return anim_player.start(yak + ".YAK", { "is_yak": true })
+	dialogue_manager.show_caption = _show_caption
+	dialogue_manager.finish_caption = func() -> void: _finish_caption()
+	dialogue_manager.speaker_changed = _on_speaker_changed
+	return dialogue_manager
+
+func _on_sheep_dialogue(kind: String, name: String, lines: int, done: Callable) -> void:
+	var dm = _get_dialogue_manager()
+	match kind:
+		"start":
+			dm.start_dialogue(name, lines, true, done)
+		"start_no_fidgets", "voice_over":
+			dm.start_dialogue(name, lines, false, done)
+		"continue":
+			dm.continue_dialogue(lines, true, done)
+		"continue_no_fidgets":
+			dm.continue_dialogue(lines, false, done)
+		"yak":
+			# Missing YAKs call `done` right away (GK3Animator.start).
+			_get_animator().start(name if name.get_extension() != "" else name + ".YAK", { "is_yak": true, "finish": done })
+		"mom":
+			# MOM anims are localized: "E" + name, else the plain name (gengine StartMom).
+			var anim_player = _get_animator()
+			var mom = GK3DialogueManager.LOCALE_PREFIX + name + ".MOM"
+			if anim_player.load_animation(mom) == null:
+				mom = name + ".MOM"
+			anim_player.start(mom, { "finish": done })
+		"caption":
+			if name == "":
+				_finish_caption(0.0)
+			else:
+				_show_caption(name)
+
+# YAK keywords: dialogue cues/captions/speakers go to the dialogue manager,
+# LIPSYNCH to the face.
+func _on_animation_gk3_event(keyword: String, args: PackedStringArray, params: Dictionary) -> void:
+	match keyword:
+		"LIPSYNCH":
+			if args.size() >= 2:
+				_lip_sync(args[0], args[1])
+		"SPEAKER", "CAPTION", "SPEAKERCAPTION", "DIALOGUECUE", "DIALOGUE":
+			_get_dialogue_manager().on_gk3_event(keyword, args, params)
+
+# gengine DialogueManager::SetSpeaker: the old speaker listens, the new one talks.
+func _on_speaker_changed(old_speaker: String, new_speaker: String, uses_fidgets: bool) -> void:
+	if not uses_fidgets:
+		return
+	var old_controller = fidgets.get(old_speaker.to_upper())
+	if old_controller != null and old_controller.active == GK3FidgetController.TALK:
+		old_controller.start(GK3FidgetController.LISTEN)
+	var new_controller = fidgets.get(new_speaker.to_upper())
+	if new_controller != null and new_controller.active == GK3FidgetController.LISTEN:
+		new_controller.start(GK3FidgetController.TALK)
+	_face_reset(old_speaker)
+
+func _face_reset(noun: String) -> void:
+	var face = _face_states.get(noun.to_upper(), {})
+	if not face.is_empty():
+		(face.texture as ImageTexture).update(face.base)
+
+# gengine DialogueManager::SetConversation / EndConversation: participants
+# (SIF [LISTENERS]) switch to the conversation's talk/listen fidgets and listen;
+# ending restores their fidgets and idles them.
+func _on_conversation_changed(conversation: String) -> void:
+	if conversation == "":
+		if _active_conversation != "":
+			_conversation_camera(_active_conversation, false)
+		_active_conversation = ""
+		for noun in _conversation_saved:
+			var controller = fidgets.get(noun)
+			if controller == null:
+				continue
+			controller.slots[GK3FidgetController.TALK] = _conversation_saved[noun][0]
+			controller.slots[GK3FidgetController.LISTEN] = _conversation_saved[noun][1]
+			controller.start(GK3FidgetController.IDLE)
+			_face_reset(noun)
+		_conversation_saved.clear()
+		return
+	_active_conversation = conversation
+	_conversation_camera(conversation, true)
+	for entry in scene_conversations:
+		if str(entry.get("dialogue", "")).nocasecmp_to(conversation) != 0:
+			continue
+		var noun = str(entry.get("actor", "")).to_upper()
+		var controller = fidgets.get(noun)
+		if controller == null:
+			continue
+		if not _conversation_saved.has(noun):
+			_conversation_saved[noun] = [controller.slots[GK3FidgetController.TALK], controller.slots[GK3FidgetController.LISTEN]]
+		if str(entry.get("talk", "")) != "":
+			controller.slots[GK3FidgetController.TALK] = str(entry.talk)
+		if str(entry.get("listen", "")) != "":
+			controller.slots[GK3FidgetController.LISTEN] = str(entry.listen)
+		controller.start(GK3FidgetController.LISTEN)
+
+# ---- Walking for any actor (gengine Walker / WalkTo sysfuncs) ----
+
+# Walk anims for an actor: CHARACTERS.TXT, overridden by Sheep SetWalkAnim.
+func _walk_anims_for(noun: String, model_name: String) -> Dictionary:
+	var cfg = _character_config(model_name)
+	var anims = {
+		"start": str(cfg.get("start_anim", "")), "walk": str(cfg.get("walk_anim", "")), "stop": str(cfg.get("stop_anim", "")),
+		"turn_left": str(cfg.get("turn_left_anim", "")), "turn_right": str(cfg.get("turn_right_anim", "")),
+	}
+	var override = _walk_anim_overrides.get(noun.to_upper(), {})
+	for key in override:
+		anims[key] = override[key]
+	return anims
+
+func _on_sheep_walk_anims(actor: String, start: String, cont: String, turn_left: String, turn_right: String) -> void:
+	_walk_anim_overrides[actor.to_upper()] = { "start": start, "walk": cont, "turn_left": turn_left, "turn_right": turn_right }
+
+# Stride speed (GK3 units/s) of a walk loop for a model: hip travel over the anim.
+func _walk_stride_speed(walk_anim: String, model_name: String) -> float:
+	var cfg = _character_config(model_name)
+	var anim = _get_animator().load_animation(walk_anim) if walk_anim != "" else null
+	if anim == null or cfg.is_empty():
+		return 0.0
+	for node in anim.vertex_nodes:
+		var act = animator.load_vertex_animation(node.act)
+		if act == null or GK3Animator.model_key(act.model_name) != GK3Animator.model_key(model_name) or act.frame_count < 2:
+			continue
+		var hip_mesh = int(cfg.get("hip_mesh", -1))
+		var points = []
+		for frame in [0, act.frame_count - 1]:
+			var t = act.sample_transform(frame, hip_mesh)
+			var v = act.sample_position(frame, hip_mesh, int(cfg.get("hip_group", -1)), int(cfg.get("hip_point", -1)))
+			if t == null or v == null:
+				return 0.0
+			points.append((t as Transform3D) * (v as Vector3))
+		var seconds = float(act.frame_count - 1) / float(anim.frames_per_second)
+		return Vector2(points[1].x - points[0].x, points[1].z - points[0].z).length() / seconds if seconds > 0.0 else 0.0
+	return 0.0
+
+# gengine Walker start op: a start-turn anim when the goal is behind (and more
+# than 30 units away), else the plain start anim. Returns the anim name ("" = none).
+func _walk_start_anim(anims: Dictionary, position: Vector3, heading_degrees: float, goal: Vector3) -> String:
+	var to_goal = Vector3(goal.x - position.x, 0.0, goal.z - position.z)
+	if anims.turn_left != "" and anims.turn_right != "" and to_goal.length() > 30.0:
+		var forward = Vector3(sin(deg_to_rad(heading_degrees)), 0.0, cos(deg_to_rad(heading_degrees)))
+		var dir = to_goal.normalized()
+		if forward.dot(dir) <= 0.0:
+			return anims.turn_right if forward.cross(dir).y > 0.0 else anims.turn_left
+	return anims.start
+
+# Plays start/turn anim then the walk loop (anchored) on an actor's model.
+func _begin_walk_anims(anims: Dictionary, start_anim: String, still_walking: Callable) -> void:
+	var anim_player = _get_animator()
+	if anims.stop != "":
+		anim_player.stop(anims.stop)
+	var start_loop = func() -> void:
+		if still_walking.call() and anims.walk != "":
+			anim_player.start(anims.walk, { "loop": true, "anchor": true })
+	if start_anim != "" and anim_player.load_animation(start_anim) != null:
+		anim_player.start(start_anim, { "anchor": true, "finish": start_loop })
+	else:
+		start_loop.call()
+
+func _end_walk_anims(anims: Dictionary, finish := Callable()) -> void:
+	var anim_player = _get_animator()
+	for key in ["start", "turn_left", "turn_right", "walk"]:
+		if anims[key] != "":
+			anim_player.stop(anims[key])
+	if anims.stop != "" and anim_player.load_animation(anims.stop) != null:
+		anim_player.start(anims.stop, { "anchor": true, "finish": finish })
+	elif finish.is_valid():
+		finish.call()
+
+# Walks an actor (ego or NPC) to a GK3 world position along the boundary.
+func _walk_actor(noun: String, world_target: Vector3, done := Callable(), heading := NAN, exact := true) -> void:
+	var key = noun.to_upper()
+	if key == ego_noun:
+		_walk_ego(world_target, done, NAN if is_nan(heading) else _heading_to_player_yaw(heading), exact)
+		return
+	var node = scene_actor_nodes.get(key)
+	if node == null or not is_instance_valid(node):
+		push_warning("Walk: no actor %s" % noun)
+		if done.is_valid():
+			done.call()
+		return
+	var model_name = _model_name_of(node)
+	var points = []
+	if walker_boundary != null:
+		var path = walker_boundary.find_path(node.position, world_target)
+		var world_points: PackedVector3Array = path.points
+		for i in range(1, world_points.size()):
+			points.append(Vector3(world_points[i].x, node.position.y, world_points[i].z))
+		if exact:
+			if path.reached and not points.is_empty():
+				points[points.size() - 1] = world_target
+			else:
+				points.append(world_target)
+	else:
+		points.append(world_target)
+	var anims = _walk_anims_for(key, model_name)
+	var speed = _walk_stride_speed(anims.walk, model_name)
+	var walk = { "node": node, "points": points, "speed": speed if speed > 0.0 else 37.0, "done": done, "heading": heading, "anims": anims, "model": model_name }
+	var previous = _npc_walks.get(key)
+	_npc_walks[key] = walk   # a new walk replaces the old one (its callback is dropped)
+	if previous == null and not points.is_empty():
+		var goal: Vector3 = points[points.size() - 1]
+		_begin_walk_anims(anims, _walk_start_anim(anims, node.position, rad_to_deg(node.rotation.y), goal), func() -> bool: return _npc_walks.has(key))
+
+func _update_npc_walks(delta: float) -> void:
+	for key in _npc_walks.keys():
+		var walk = _npc_walks.get(key)
+		if walk == null:
+			continue
+		var node: Node3D = walk.node
+		if not is_instance_valid(node):
+			_npc_walks.erase(key)
+			continue
+		var points: Array = walk.points
+		var step = float(walk.speed) * delta
+		while step > 0.0 and not points.is_empty():
+			var target: Vector3 = points[0]
+			var to = Vector3(target.x - node.position.x, 0.0, target.z - node.position.z)
+			var dist = to.length()
+			if dist <= step:
+				node.position = Vector3(target.x, node.position.y, target.z)
+				points.pop_front()
+				step -= dist
+			else:
+				node.position += to / dist * step
+				node.rotation.y = lerp_angle(node.rotation.y, atan2(to.x, to.z), clamp(10.0 * delta, 0.0, 1.0))
+				step = 0.0
+		var floor_y = _raycast_floor_height(node.position.x, node.position.z, node.position.y + FLOOR_SNAP_ABOVE)
+		if floor_y != null:
+			node.position.y = floor_y
+		if points.is_empty():
+			_npc_walks.erase(key)
+			if not is_nan(float(walk.heading)):
+				node.rotation.y = deg_to_rad(float(walk.heading))
+			_end_walk_anims(walk.anims, func() -> void: call_deferred("_resume_idle_fidgets"))
+			var done: Callable = walk.done
+			if done.is_valid():
+				done.call()
+
+# Sheep WalkTo / WalkNear / WalkNearModel / WalkToSeeModel / WalkToAnimation.
+func _on_sheep_walk(kind: String, actor: String, target: String, done: Callable) -> void:
+	var noun = actor.to_upper()
+	match kind:
+		"walk_to", "walk_near":
+			var entry = scene_positions.get(_normalize_position_label(target), {})
+			if entry.is_empty():
+				push_warning("%s: position %s not found" % [kind, target])
+				done.call() if done.is_valid() else null
+				return
+			_walk_actor(noun, entry.pos, done, _parse_heading(entry.get("heading", "")) if kind == "walk_to" else NAN, kind == "walk_to")
+		"walk_near_model", "walk_to_see_model":
+			var box = scene_objects.get_world_aabb(target) if scene_objects != null else AABB()
+			if box.size == Vector3.ZERO:
+				done.call() if done.is_valid() else null
+				return
+			if kind == "walk_to_see_model" and noun == ego_noun:
+				_walk_to_see(box, done)
+				return
+			var goal = box.get_center()
+			if walker_boundary != null:
+				goal = walker_boundary.find_nearest_walkable_position(goal)
+			_walk_actor(noun, goal, done, NAN, false)
+		"walk_to_animation":
+			var model_name = ego_model_name if noun == ego_noun else _model_name_of(scene_actor_nodes.get(noun)) if scene_actor_nodes.has(noun) else ""
+			var pose = _anim_start_pose_for(model_name, target)
+			if pose.is_empty():
+				done.call() if done.is_valid() else null
+				return
+			_walk_actor(noun, pose.pos, done, float(pose.heading), true)
+
+# ---- Timeblocks (gengine GameProgress::EndCurrentTimeblock / StartTimeblock) ----
+
+# Sheep SetTime("102P"): end the current timeblock (stop the scene, play its
+# "<tb>end" movie), show the timeblock screen, play "<new>begin", then reload
+# the current location in the new timeblock and release the caller.
+func _run_timeblock_change(new_timeblock: String, done: Callable) -> void:
+	if changing_timeblock:
+		return
+	changing_timeblock = true
+	var old_timeblock = start_timeblock
+	var location = str(scene_logic.progress.get_location()) if scene_logic.progress != null else current_scene_key
+	if location == "":
+		location = current_scene_key
+	print("Timeblock change: %s -> %s (location %s)" % [old_timeblock, new_timeblock, location])
+	scene_logic.api.vm.stop_execution(scene_logic.api.top_layer_tag)
+	if scene_logic.progress != null:
+		scene_logic.progress.begin_timeblock_change()
+	if action_bar != null:
+		action_bar.hide_bar(false)
+	_stop_sounds()
+	var music = get_node_or_null("SceneMusic") as AudioStreamPlayer
+	if music != null:
+		music.stop()
+	await _play_movie(old_timeblock + "end")
+	if scene_logic.progress != null:
+		scene_logic.progress.end_timeblock_change(new_timeblock.to_upper())
+	var screen = _get_timeblock_screen()
+	screen.show_timeblock(new_timeblock)
+	await screen.continued
+	await _play_movie(new_timeblock + "begin")
+	changing_timeblock = false
+	_change_scene(location.to_upper(), new_timeblock.to_upper(), done)
+
+func _get_timeblock_screen() -> GK3TimeblockScreen:
+	var screen = get_node_or_null("TimeblockLayer/TimeblockScreen") as GK3TimeblockScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "TimeblockLayer"
+	layer.layer = 30
+	add_child(layer)
+	screen = GK3TimeblockScreen.new()
+	screen.texture_loader = func(texture_name: String) -> Texture2D: return _texture_by_name(texture_name)
+	screen.text_loader = func(asset: String) -> String:
+		if asset_loader.find_asset(current_result_data, asset).is_empty():
+			return ""
+		return asset_loader.read_asset(current_result_data, asset).get_string_from_ascii()
+	screen.play_sound = func(sound: String) -> void: _play_sound(sound)
+	layer.add_child(screen)
+	return screen
+
+# Plays a GK3 movie (Bink in DataDir, converted to Ogg Theora with the launch
+# sequence's bridge/FFmpeg helpers) fullscreen; click or Esc skips. Returns at
+# once if the movie doesn't exist (most timeblocks have none).
+func _play_movie(movie_name: String) -> void:
+	var helper = load("res://scripts/launch_sequence.gd").new()
+	var paths: Dictionary = helper._read_path_config()
+	var data_dir = str(paths.get("data_dir", ""))
+	var source = ""
+	if data_dir != "":
+		var dir = DirAccess.open(data_dir)
+		if dir != null:
+			for file_name in dir.get_files():
+				if file_name.get_basename().nocasecmp_to(movie_name) == 0 and file_name.get_extension().to_lower() in ["bik", "avi"]:
+					source = file_name
+					break
+	if source == "":
+		helper.free()
+		return
+	print("Movie: %s" % source)
+	var video_path = helper._resolve_clip_video_path(paths, source, movie_name.to_lower() + ".ogv")
+	var stream = helper._load_video_stream_for_path(video_path) if video_path != "" else null
+	helper.free()
+	if stream == null:
+		push_warning("Movie %s could not be converted/loaded" % source)
+		return
+	var layer = CanvasLayer.new()
+	layer.layer = 40
+	add_child(layer)
+	var black = ColorRect.new()
+	black.color = Color.BLACK
+	black.set_anchors_preset(Control.PRESET_FULL_RECT)
+	black.mouse_filter = Control.MOUSE_FILTER_IGNORE   # clicks reach _unhandled_input (skip)
+	layer.add_child(black)
+	var player = VideoStreamPlayer.new()
+	player.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	player.set_anchors_preset(Control.PRESET_FULL_RECT)
+	player.expand = true
+	player.stream = stream
+	layer.add_child(player)
+	player.play()
+	_movie_skip = false
+	while player.is_playing() and not _movie_skip:
+		await get_tree().process_frame
+	player.stop()
+	layer.queue_free()
+
+# ---- Fidgets (GAS autoscripts; gengine GasPlayer / GKActor fidgets) ----
+
+func _load_gas(gas_name: String) -> GK3GasScript:
+	var asset = gas_name if gas_name.get_extension() != "" else gas_name + ".GAS"
+	var key = asset.to_upper()
+	if _gas_cache.has(key):
+		return _gas_cache[key]
+	var gas: GK3GasScript = null
+	if not asset_loader.find_asset(current_result_data, asset).is_empty():
+		gas = GK3GasScript.parse(asset_loader.read_asset(current_result_data, asset).get_string_from_ascii(), asset.get_basename())
+	else:
+		push_warning("GAS %s not found" % asset)
+	_gas_cache[key] = gas
+	return gas
+
+# A fidget controller for an actor (noun) or prop (model); `model_name` is the
+# model its anims play on (for "scripted anim stops the fidget").
+func _create_fidget_controller(noun: String, model_name: String) -> GK3FidgetController:
+	var controller = GK3FidgetController.new()
+	controller.noun = noun.to_upper()
+	controller.load_gas = _load_gas
+	var player = GK3GasPlayer.new()
+	player.owner_name = controller.noun
+	player.load_gas = _load_gas
+	player.start_animation = func(anim: String, moving: bool, done: Callable) -> bool:
+		var anim_player = _get_animator()
+		if anim_player.load_animation(anim) == null:
+			return false
+		return anim_player.start(anim, { "from_autoscript": true, "allow_move": moving, "finish": done })
+	player.walk_to = func(position_name: String, position: Vector3, done: Callable) -> bool:
+		# Only ego can walk so far (NPC walking is not implemented).
+		if controller.noun != ego_noun or player_body == null:
+			return false
+		var target = position
+		if position_name != "":
+			var entry = scene_positions.get(_normalize_position_label(position_name), {})
+			if entry.is_empty():
+				return false
+			target = entry.pos
+		_walk_ego(target, done)
+		return true
+	player.distance = func(noun_a: String, noun_b: String) -> float:
+		var a = _noun_world_position(noun_a)
+		var b = _noun_world_position(noun_b if noun_b != "" else controller.noun)
+		if a == null or b == null:
+			return -1.0
+		return (a as Vector3).distance_to(b as Vector3)
+	player.clear_flag = func(flag: String) -> void:
+		if scene_logic != null and scene_logic.progress != null:
+			scene_logic.progress.clear_flag(flag)
+	player.set_location = func(location: String) -> void:
+		if scene_logic != null and scene_logic.progress != null:
+			scene_logic.progress.set_actor_location(controller.noun, location)
+	player.set_idle = func(gas_name: String) -> void:
+		controller.set_slot(GK3FidgetController.IDLE, gas_name)
+	controller.player = player
+	fidgets[controller.noun] = controller
+	if model_name != "":
+		_fidgets_by_model[GK3Animator.model_key(model_name)] = controller
+	return controller
+
+# World position of an actor/prop by noun (WHENNEAR distances).
+func _noun_world_position(noun: String) -> Variant:
+	var key = noun.to_upper()
+	if key == ego_noun and player_body != null and is_instance_valid(player_body):
+		return _player_world_feet()
+	var node = scene_actor_nodes.get(key)
+	if node != null and is_instance_valid(node):
+		return node.position
+	if scene_objects != null:
+		var names = scene_objects.names_for_noun(noun)
+		if not names.is_empty():
+			var box = scene_objects.get_world_aabb(names[0])
+			if box.size != Vector3.ZERO:
+				return box.get_center()
+	return null
+
+# SIF actors (idle=/talk=/listen=) and gas props (gas=); actors without an init
+# anim start idling (gengine GKActor::Init; JAM never does), gas props start
+# their fidget (gengine GKProp::Init).
+func _setup_scene_fidgets(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+	for controller in fidgets.values():
+		controller.player.stop()
+	fidgets.clear()
+	_fidgets_by_model.clear()
+	_gas_cache.clear()
+	var seen = {}
+	for actor in timeblock_info.get("actors", []) + general_info.get("actors", []):
+		var noun = str(actor.get("noun", "")).to_upper()
+		if noun == "" or seen.has(noun):
+			continue
+		seen[noun] = true
+		var controller = _create_fidget_controller(noun, str(actor.get("model", "")))
+		for slot in [GK3FidgetController.IDLE, GK3FidgetController.TALK, GK3FidgetController.LISTEN]:
+			controller.slots[slot] = str(actor.get(slot, ""))
+		if str(actor.get("initanim", "")) == "" and str(actor.get("model", "")).to_upper() != "JAM" and not actor.get("hidden", false):
+			controller.start(GK3FidgetController.IDLE)
+	for model in general_info.get("models", []) + timeblock_info.get("models", []):
+		if str(model.get("type", "")).to_lower() != "gasprop" or str(model.get("gas", "")) == "":
+			continue
+		var model_name = str(model.get("model", ""))
+		var controller = _create_fidget_controller(str(model.get("noun", model_name)) if str(model.get("noun", "")) != "" else model_name, model_name)
+		controller.slots[GK3FidgetController.IDLE] = str(model.gas)
+		if not model.get("hidden", false):
+			controller.start(GK3FidgetController.IDLE)
+	var running = []
+	for controller in fidgets.values():
+		if controller.active != GK3FidgetController.NONE:
+			running.append("%s:%s" % [controller.noun, controller.slots[controller.active]])
+	print("Fidgets: %s" % ", ".join(running))
+
+func _fidget_for(target: String) -> GK3FidgetController:
+	var controller = fidgets.get(target.to_upper())
+	if controller == null:
+		controller = _fidgets_by_model.get(GK3Animator.model_key(target))
+	return controller
+
+func _update_fidgets(delta: float) -> void:
+	for controller in fidgets.values():
+		controller.player.update(delta)
+
+# A scripted (non-GAS) anim on this model stops its fidget (gengine
+# GKActor::StartAnimation -> StopFidget).
+func _on_scripted_anim(model_name: String) -> void:
+	var controller = _fidgets_by_model.get(GK3Animator.model_key(model_name))
+	if controller != null and controller.active != GK3FidgetController.NONE:
+		controller.stop()
+		controller.stopped_by_script = true
+
+# Deviation: gengine only restarts fidgets from scripts/dialogue, which would
+# leave actors frozen after every walk or action; restart the idle fidget of
+# actors whose fidget a scripted anim stopped, once nothing is animating them
+# and no action is playing.
+func _resume_idle_fidgets() -> void:
+	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
+		return
+	for model_key in _fidgets_by_model:
+		var controller = _fidgets_by_model[model_key]
+		if not controller.stopped_by_script or controller.active != GK3FidgetController.NONE:
+			continue
+		if controller.noun == ego_noun and (_ego_walking_anim or (player_body != null and player_body.is_walking())):
+			continue
+		var model = animator._models.get(model_key) if animator != null else null
+		if model != null and model.is_playing():
+			continue
+		controller.start(GK3FidgetController.IDLE)
+
+# Sheep fidget sysfuncs (SheepAPI_Actors.cpp).
+func _on_sheep_fidget(kind: String, target: String, gas_name: String, done: Callable) -> void:
+	var controller = _fidget_for(target)
+	if controller == null:
+		push_warning("Fidget %s: no actor/prop '%s'" % [kind, target])
+		if done.is_valid():
+			done.call()
+		return
+	match kind:
+		"set_idle":
+			controller.set_slot(GK3FidgetController.IDLE, gas_name)
+		"set_talk":
+			controller.set_slot(GK3FidgetController.TALK, gas_name)
+		"set_listen":
+			controller.set_slot(GK3FidgetController.LISTEN, gas_name)
+		"start_idle", "start_prop":
+			controller.start(GK3FidgetController.IDLE)
+		"start_talk":
+			controller.start(GK3FidgetController.TALK)
+		"start_listen":
+			controller.start(GK3FidgetController.LISTEN)
+		"stop", "stop_prop":
+			controller.stopped_by_script = false
+			controller.stop(done)
+			return
+	if done.is_valid():
+		done.call()
+
 # ---- Animation (GK3Animator: .ANM/.ACT on props, actors and ego) ----
 
 func _get_animator() -> GK3Animator:
@@ -2199,7 +3163,7 @@ func _get_animator() -> GK3Animator:
 	animator.name = "Animator"
 	add_child(animator)
 	animator.animation_loader = func(anim_name: String) -> GK3Animation:
-		var asset = anim_name + ".ANM"
+		var asset = anim_name if anim_name.get_extension() in ["YAK", "MOM", "yak", "mom"] else anim_name + ".ANM"
 		if asset_loader.find_asset(current_result_data, asset).is_empty():
 			return null
 		return GK3Animation.parse(asset_loader.read_asset(current_result_data, asset).get_string_from_ascii(), anim_name)
@@ -2212,6 +3176,10 @@ func _get_animator() -> GK3Animator:
 	animator.scene_model_visibility.connect(_on_sheep_model_visibility)
 	animator.model_visibility.connect(_on_sheep_model_visibility)
 	animator.camera_requested.connect(_on_animation_camera)
+	animator.sound_requested.connect(_on_animation_sound)
+	animator.model_texture_requested.connect(_on_model_texture)
+	animator.scene_texture_requested.connect(_on_scene_texture)
+	animator.gk3_event.connect(_on_animation_gk3_event)
 	return animator
 
 func _character_config(model_name: String) -> Dictionary:
@@ -2260,6 +3228,8 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 	var is_actor = is_ego or (actor_node != null and actor_node.name.begins_with("Actor_"))
 	model.kind = GK3AnimatedModel.KIND_ACTOR if is_actor else GK3AnimatedModel.KIND_PROP
 	model.config = _character_config(model_name) if is_actor else {}
+	model.scripted_anim_started = func() -> void: _on_scripted_anim(model_name)
+	model.anim_stopped = func() -> void: call_deferred("_resume_idle_fidgets")
 	model.model_world = bsp_node.global_transform.affine_inverse() * mesh_instance.global_transform
 	model.model_world.basis = model.model_world.basis.orthonormalized()
 	model.apply_mesh = func(mesh: ArrayMesh) -> void:
@@ -2296,23 +3266,31 @@ func _update_ego_walk_animation() -> void:
 	if walk_anim == "":
 		return
 	var moving = player_body.is_walking() and Vector2(player_body.velocity.x, player_body.velocity.z).length() > 0.05
+	var anims = _walk_anims_for(ego_noun, ego_model_name)
 	if moving and not _ego_walking_anim:
 		var model = animator._model(ego_model_name)
 		if model == null:
 			return
-		if model.is_playing() and not animator.is_playing(walk_anim) and not animator.is_playing(str(cfg.get("stop_anim", ""))):
+		var own_anims = [anims.walk, anims.stop, anims.start, anims.turn_left, anims.turn_right]
+		var busy = model.is_playing()
+		for own in own_anims:
+			if own != "" and animator.is_playing(own):
+				busy = false
+		if busy:
 			return
 		if ego_walk_speed <= 0.0:
 			ego_walk_speed = _walk_speed_from_anim(walk_anim, cfg)
-		animator.stop(str(cfg.get("stop_anim", "")))
-		animator.start(walk_anim, { "loop": true, "anchor": true })
+		var goal_preview = player_body._waypoints.back() if not player_body._waypoints.is_empty() else player_body._target_position
+		var start_anim = anims.start
+		if goal_preview != null:
+			var bsp_node = get_node_or_null("BSPPreview") as Node3D
+			var goal_world = bsp_node.transform.affine_inverse() * (goal_preview as Vector3) if bsp_node != null else (goal_preview as Vector3)
+			start_anim = _walk_start_anim(anims, _player_world_feet(), rad_to_deg(-player_body.rotation.y), goal_world)
 		_ego_walking_anim = true
+		_begin_walk_anims(anims, start_anim, func() -> bool: return _ego_walking_anim)
 	elif not moving and _ego_walking_anim:
 		_ego_walking_anim = false
-		animator.stop(walk_anim)
-		var stop_anim = str(cfg.get("stop_anim", ""))
-		if stop_anim != "":
-			animator.start(stop_anim, { "anchor": true })
+		_end_walk_anims(anims, _resume_idle_fidgets)
 
 # Stride speed of a walk loop: hip travel over the anim, in preview units/s.
 func _walk_speed_from_anim(walk_anim: String, cfg: Dictionary) -> float:
@@ -2379,21 +3357,45 @@ func _on_sheep_animation(anim_name: String, mode: String, done: Callable) -> voi
 		done.call()
 
 # ANM [GK3] CAMERA nodes: cut (or glide) to a named scene camera.
-func _on_animation_camera(camera_name: String, glide: bool) -> void:
+func _on_animation_camera(camera_name: String, glide: bool, done := Callable()) -> void:
 	var entry = scene_cameras_by_name.get(camera_name.to_upper(), {})
 	var camera_node = get_node_or_null("Camera3D") as Camera3D
 	if entry.is_empty() or camera_node == null:
+		if not entry.is_empty() or camera_name != "":
+			push_warning("Camera angle %s not found" % camera_name)
+		if done.is_valid():
+			done.call()
 		return
+	# Leaving the inspect view (a cut cancels it, gengine GameCamera).
+	inspect_noun = ""
 	if glide:
 		var angle = _parse_sif_angle(entry.get("angle", ""))
-		_start_camera_glide(_transform_to_preview_space(entry.get("pos", Vector3.ZERO)), PI - angle.x, -angle.y, Callable())
+		_start_camera_glide(_transform_to_preview_space(entry.get("pos", Vector3.ZERO)), PI - angle.x, -angle.y, done)
 	else:
+		_glide = {}
 		_apply_room_camera_view(camera_node, entry)
+		if done.is_valid():
+			done.call()
+
+# Sheep CutToCameraAngle / GlideToCameraAngle (gengine Scene::SetCameraPosition / GlideToCameraPosition).
+func _on_sheep_camera_angle(kind: String, camera_name: String, done: Callable) -> void:
+	_on_animation_camera(camera_name, kind == "glide", done)
+
+# gengine SetCameraPositionForConversation: a conversation's initial/final
+# dialogue camera when it starts/ends.
+func _conversation_camera(conversation: String, initial: bool) -> void:
+	for entry in scene_cameras_by_name.values():
+		if str(entry.get("dialogue", "")).nocasecmp_to(conversation) == 0 and bool(entry.get("initial" if initial else "final", false)):
+			_on_animation_camera(str(entry.name), false)
+			return
 
 # Anim approach: where ego must stand for `anim_name` to start seamlessly
 # (gengine GKActor::WalkToAnimationStart), or {} if unknown.
 func _anim_start_pose(anim_name: String) -> Dictionary:
-	if ego_model_name == "":
+	return _anim_start_pose_for(ego_model_name, anim_name)
+
+func _anim_start_pose_for(model_name: String, anim_name: String) -> Dictionary:
+	if model_name == "":
 		return {}
 	var anim_player = _get_animator()
 	var anim = anim_player.load_animation(anim_name)
@@ -2401,9 +3403,9 @@ func _anim_start_pose(anim_name: String) -> Dictionary:
 		return {}
 	for node in anim.vertex_nodes:
 		var act = anim_player.load_vertex_animation(node.act)
-		if act == null or act.model_name.get_basename().nocasecmp_to(ego_model_name.get_basename()) != 0:
+		if act == null or GK3Animator.model_key(act.model_name) != GK3Animator.model_key(model_name):
 			continue
-		var model = anim_player._model(ego_model_name)
+		var model = anim_player._model(model_name)
 		if model == null:
 			return {}
 		return model.animation_start_pose(act, node)
@@ -2728,6 +3730,15 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 	scene_logic.api.uninspect_requested.connect(_uninspect)
 	scene_logic.api.animation_requested.connect(_on_sheep_animation)
 	scene_logic.actions.topic_bar_requested.connect(_show_topic_bar)
+	scene_logic.api.walker_boundary_requested.connect(_on_sheep_walker_boundary)
+	scene_logic.api.fidget_requested.connect(_on_sheep_fidget)
+	scene_logic.api.dialogue_requested.connect(_on_sheep_dialogue)
+	scene_logic.api.sound_requested.connect(_on_sheep_sound)
+	scene_logic.api.walk_requested.connect(_on_sheep_walk)
+	scene_logic.api.walk_anims_requested.connect(_on_sheep_walk_anims)
+	scene_logic.api.conversation_changed.connect(_on_conversation_changed)
+	scene_logic.api.camera_angle_requested.connect(_on_sheep_camera_angle)
+	scene_logic.actions.action_finished.connect(func(_action: Dictionary) -> void: call_deferred("_resume_idle_fidgets"))
 
 # Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
 # script yields control (deferred), then release its wait.
@@ -2735,8 +3746,9 @@ func _on_sheep_location_change(location: String, done: Callable) -> void:
 	call_deferred("_change_scene", location.to_upper(), start_timeblock, done)
 
 func _on_sheep_timeblock_change(timeblock: String, done: Callable) -> void:
-	var location = scene_logic.progress.get_location() if scene_logic.progress != null else current_scene_key
-	call_deferred("_change_scene", str(location).to_upper(), timeblock.to_upper(), done)
+	# Deferred: the calling script yields first (gengine waits on the whole
+	# end-of-timeblock flow).
+	call_deferred("_run_timeblock_change", timeblock.to_upper(), done)
 
 func _change_scene(location: String, timeblock: String, done: Callable) -> void:
 	print("Scene change requested by Sheep: %s / %s" % [location, timeblock])

@@ -113,6 +113,8 @@ func set_timeblock(timeblock: String) -> void:
 		return
 	_last_timeblock = _timeblock
 	_timeblock = timeblock
+	# Chat counts are reset on time block change (gengine GameProgress::SetTimeblock).
+	_chat_counts.clear()
 	timeblock_changed.emit(_timeblock, _last_timeblock)
 
 func begin_timeblock_change() -> void:

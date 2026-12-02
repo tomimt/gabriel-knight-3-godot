@@ -20,6 +20,7 @@ var _states := {}               # object id -> { name, noun, verb, type, visible
 var _triangles := {}            # object id -> PackedVector3Array (world space, 3 per tri)
 var _boxes := {}                # lower name -> { node, aabb (world), noun, verb, visible }
 var _mask_image: Image
+var _undrawn := {}              # object id -> true (drawn by an overlay instead)
 var mask_texture: ImageTexture
 
 
@@ -33,6 +34,7 @@ func setup(mesh: ArrayMesh, names: PackedStringArray) -> void:
 	_states.clear()
 	_triangles.clear()
 	_boxes.clear()
+	_undrawn.clear()
 	for s in mesh.get_surface_count():
 		var arrays := mesh.surface_get_arrays(s)
 		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
@@ -150,6 +152,18 @@ func set_hit_test_enabled(name: String, enabled: bool) -> void:
 	if id >= 0 and _states.has(id):
 		_states[id].interactive = enabled
 
+# Hide/show an object's drawing only (picking and collision unchanged), e.g.
+# while an STEXTURES overlay redraws it with another texture.
+func set_object_drawn(name: String, drawn: bool) -> void:
+	var id: int = _index_by_name.get(name.to_lower(), -1)
+	if id < 0:
+		return
+	if drawn:
+		_undrawn.erase(id)
+	else:
+		_undrawn[id] = true
+	_update_mask()
+
 func _update_mask() -> void:
 	if _mask_image == null:
 		return
@@ -157,6 +171,8 @@ func _update_mask() -> void:
 	for id: int in _states:
 		if not _states[id].visible:
 			_mask_image.set_pixel(id % _mask_image.get_width(), id / _mask_image.get_width(), Color(1, 0, 0))
+	for id: int in _undrawn:
+		_mask_image.set_pixel(id % _mask_image.get_width(), id / _mask_image.get_width(), Color(1, 0, 0))
 	mask_texture.update(_mask_image)
 	visibility_changed.emit()
 

@@ -54,6 +54,19 @@ func apply_frame(anim: GK3VertexAnimation, frame: int) -> void:
 			meshes[m].transform = t
 	dirty = true
 
+# Like apply_frame, at a time between frames (gengine VertexAnimator::TakeSample(time)).
+func apply_time(anim: GK3VertexAnimation, time: float, fps: int) -> void:
+	for m in meshes.size():
+		var subs: Array = meshes[m].submeshes
+		for s in subs.size():
+			var positions := anim.sample_positions_at(time, fps, m, s)
+			if not positions.is_empty() and positions.size() == (subs[s].positions as PackedVector3Array).size():
+				subs[s].positions = positions
+		var t: Variant = anim.sample_transform_at(time, fps, m)
+		if t != null:
+			meshes[m].transform = t
+	dirty = true
+
 # Model-local position of a submesh vertex (mesh transform applied).
 func get_local_point(mesh_index: int, submesh_index: int, vertex_index: int) -> Variant:
 	if mesh_index < 0 or mesh_index >= meshes.size():

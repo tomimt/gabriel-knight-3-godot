@@ -149,5 +149,49 @@ func sample_position(frame: int, mesh_index: int, submesh_index: int, vertex_ind
 	var positions := sample_positions(frame, mesh_index, submesh_index)
 	return positions[vertex_index] if vertex_index >= 0 and vertex_index < positions.size() else null
 
+# gengine VertexAnimationPose::GetForTime: the pose at `time` and the next one
+# with the blend factor, only when the next pose is for the very next frame
+# (otherwise the current pose holds). Returns [current, next_or_empty, t].
+static func _poses_for_time(poses: Array, time: float, fps: int) -> Array:
+	if poses.is_empty():
+		return [{}, {}, 0.0]
+	var spf := 1.0 / float(maxi(fps, 1))
+	var i := 0
+	while i + 1 < poses.size() and spf * int(poses[i + 1].frame) <= time:
+		i += 1
+	var current: Dictionary = poses[i]
+	if i + 1 >= poses.size() or int(poses[i + 1].frame) != int(current.frame) + 1:
+		return [current, {}, 0.0]
+	var t0 := spf * int(current.frame)
+	return [current, poses[i + 1], clampf((time - t0) / spf, 0.0, 1.0)]
+
+# Vertex positions at `time` (interpolated), or empty if none are defined.
+func sample_positions_at(time: float, fps: int, mesh_index: int, submesh_index: int) -> PackedVector3Array:
+	var r := _poses_for_time(vertex_poses.get(mesh_index, {}).get(submesh_index, []), time, fps)
+	var a: PackedVector3Array = (r[0] as Dictionary).get("positions", PackedVector3Array())
+	var next: Dictionary = r[1]
+	if next.is_empty() or a.is_empty():
+		return a
+	var b: PackedVector3Array = next.positions
+	if b.size() != a.size():
+		return a
+	var t: float = r[2]
+	var out := PackedVector3Array()
+	out.resize(a.size())
+	for k in a.size():
+		out[k] = a[k].lerp(b[k], t)
+	return out
+
+# Mesh transform at `time` (interpolated), or null.
+func sample_transform_at(time: float, fps: int, mesh_index: int) -> Variant:
+	var r := _poses_for_time(transform_poses.get(mesh_index, []), time, fps)
+	var current: Dictionary = r[0]
+	if current.is_empty():
+		return null
+	var next: Dictionary = r[1]
+	if next.is_empty():
+		return current.transform
+	return (current.transform as Transform3D).interpolate_with(next.transform, r[2])
+
 func get_duration(frames_per_second: int) -> float:
 	return float(frame_count) / float(maxi(frames_per_second, 1))

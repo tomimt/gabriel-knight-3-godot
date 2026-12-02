@@ -178,7 +178,7 @@ runtime, so a Sheep compiler was the prerequisite.
   - Verified in R25: DRESSER:OPEN walks across the room to the armoire; BATHROOM_DOOR:
     OPEN walks to TO_B25 (heading 47.2) and the script then enters B25; COUCH:SIT and
     the nightstand turn in place; PLANT/BED:LOOK are already in view and turn.
-  - Tested: `tests/test_approach_planner.gd` — 18 checks, 0 failures.
+  - Tested: `tests/test_approach_planner.gd` — 19 checks, 0 failures.
   - Fixed along the way: actor .MOD bounds included the undrawn hip/shoe "axes"
     vertices (origin + 60-unit axis tips), so Gabriel measured 131 units instead of
     ~75 and his collision capsule stuck in R25's 99-unit ceiling — he jittered while
@@ -216,7 +216,35 @@ runtime, so a Sheep compiler was the prerequisite.
     bar [RLC, two men/trunk, CANCEL]; T_RENNES_L_C plays and the bar returns with the
     remaining topic; CANCEL ends the conversation.
   - Tested: `tests/test_action_manager.gd` — 45 checks, 0 failures.
-- [ ] Walker boundary (nearest walkable point, pathfinding).
+- [x] Walker boundary (`scripts/walker_boundary.gd`, `class_name GK3WalkerBoundary`;
+  gengine WalkerBoundary)
+  - SIF `[GENERAL] boundary=<tex>, size={w,h}, offset={x,z}` (now parsed); the 8-bit
+    BMP's palette indices are regions: 0..7 walkable (higher = nearer a wall), 255
+    outside, 8/9 blocked by default. Custom BMP reader keeps the indices (Godot's
+    loader converts to RGB).
+  - Paths: BFS over the pixel grid (8 neighbours, every 4th pixel, halving to 1 when
+    no path is found), nodes pushed away from walls, straight-line-walkable nodes
+    dropped; unreachable goals end at the closest reachable node. Nearest walkable
+    point: outward ring search clipped to the map (gengine scans every pixel; 2.6 s
+    -> 26 ms on RC1's 392x507 map). Unlike gengine, every search starts at step 4
+    again (a GDScript BFS at step 1 is slow on big outdoor maps; ~0.2 s for an
+    unreachable cross-map goal on RC1).
+  - Used by floor clicks (nearest walkable spot), every ego walk (`_walk_ego` ->
+    `player_character.walk_path` waypoints), NearModel (nearest walkable point to the
+    model); exact walks (WalkTo, Anim start poses) end on the exact spot even off the
+    map (gengine mustReachDestination).
+  - Sysfuncs: WalkerBoundaryBlockModel/UnblockModel (model AABB rectangle),
+    WalkerBoundaryBlockRegion/UnblockRegion.
+  - Fixed along the way: an actor placed by Sheep while a move anim still played was
+    synced back to the old model spot when the anim ended; now the model follows the
+    actor (gengine SetPosition -> SetModelPositionToActorPosition).
+  - Verified: every tested scene loads its boundary (R25, HAL, LBY, B25, RC1, DIN, R33,
+    CHU, PLO, MCF, LHE, BEC, TR1); in R25 the path to TO_HALL routes around the
+    furniture, a click inside the bed walks to the nearest walkable spot, and the
+    dresser/nightstand/bathroom approaches end on their exact spots.
+  - Tested: `tests/test_walker_boundary.gd` — 17 checks, 0 failures;
+    `tests/test_approach_planner.gd` — 19 checks.
+  - Not yet: other walkers as obstacles (gengine avoids them), WalkTo for NPCs.
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
@@ -281,11 +309,81 @@ runtime, so a Sheep compiler was the prerequisite.
     (2 not ACT data) parse; 15 of 1618 ACTs checked against their MOD were authored
     for another model revision (Grace "GRA_GRA R33GPS*"), which the rig skips per
     submesh; VI2's CHARACTERS.TXT axes indices miss its model.
-- [ ] More animation: GAS autoscripts (idle fidgets), dialogue/lip sync (YAK, MOM),
-  sounds, MTEXTURES/STEXTURES, parenting (props carried by actors), DOR facing
-  helpers, frame interpolation, walk start/turn anims, NPC walking (WalkTo).
-- [ ] Timeblock screen and end-of-timeblock flow (gengine EndCurrentTimeblock /
-  StartTimeblock); currently SetTime switches directly.
+- [x] GAS autoscripts / fidgets (gengine GAS, GasNodes, GasPlayer, GKActor fidgets)
+  - `scripts/gas_script.gd` (`GK3GasScript`): all commands — ANIM/ONEOF (chance %),
+    WAIT, LABEL/GOTO/LOOP, SET/INC/DEC/IF, WALKTO/CHOOSEWALK, USE[S]/USETALK
+    IPOS/CLEANUP/NEWIDLE/CLEARFLAG, NEWIDLE, WHENNEAR/WHENNOLONGERNEAR, DLG, LOCATION.
+  - `scripts/gas_player.gd` (`GK3GasPlayer`): node loop (0 = continue, > 0 = wait,
+    -1 = until callback; execution counter drops stale callbacks), distance
+    conditions, cleanups on stop/interrupt, interrupt (cleanup, clear flag, walk to
+    IPOS, interrupt anim, new idle). GAS anims are "autoscript" anims: they never
+    override scripted anims on a model.
+  - `scripts/fidget_controller.gd` (`GK3FidgetController`): idle/talk/listen slots
+    (SIF actor `idle=/talk=/listen=`, gas prop `gas=`); actors without an init anim
+    start idling at scene start (JAM never), gas props start their fidget.
+  - Sysfuncs: SetIdleGAS/SetTalkGAS/SetListenGAS, StartIdle/Talk/ListenFidget,
+    StopFidget (waits for cleanups), StartPropFidget/StopPropFidget.
+  - A scripted (non-GAS) anim on an actor stops its fidget (gengine
+    GKActor::StartAnimation). Deviation: idle fidgets restart once the action and the
+    actor's anim are over (gengine only restarts them from scripts/dialogue, which
+    leaves actors frozen after every walk).
+  - Verified in LBY 110A: Gabriel breathes/fidgets (gabIdle), Emilio opens and reads
+    his newspaper (EmlLbyPaperIdleFirst set by the scene script), both ceiling fans
+    spin (gas props). In R25 Gabriel's idle stops for walks and DRESSER:OPEN and
+    resumes after.
+  - Tested: `tests/test_gas.gd` — 28 checks, 0 failures; `test_animation_real.gd`
+    parses every GAS file.
+  - Not yet: NPC walking (WALKTO for non-ego actors continues immediately), DLG lines,
+    conversation talk/listen fidget switching (DialogueManager).
+- [x] Dialogue, sounds, textures, parenting, interpolation, walking (rest of the animation step)
+  - Dialogue (`scripts/dialogue_manager.gd`, `GK3DialogueManager`; gengine
+    DialogueManager): license plates -> localized YAKs (E + plate + 0-9/A-Z line),
+    DIALOGUECUE chaining, Start/ContinueDialogue[NoFidgets], StartVoiceOver,
+    StartYak, StartMom (E-prefixed .MOM, else plain), DIALOGUE nodes; SPEAKER
+    switches talk/listen fidgets; captions (CAPTION/SPEAKERCAPTION, AddCaption*,
+    ClearCaptionText) in a caption overlay.
+  - Conversations: SIF [LISTENERS] participants get the conversation's talk/listen
+    GAS and listen on SetConversation, restored on EndConversation; dialogue cameras
+    ([DIALOGUE_CAMERAS], now parsed with [CINEMATIC_CAMERAS]) cut to the
+    conversation's initial/final camera. CutToCameraAngle / ForceCutToCameraAngle /
+    GlideToCameraAngle (gengine Scene::SetCameraPosition).
+  - Lip sync (gengine FaceController): LIPSYNCH blends <face>_MOUTHnn onto the
+    actor's <face>_FACE texture at FACES.TXT "Mouth Offset" (eyes/blinks not yet).
+  - Sounds: ANM [SOUNDS] (2D, or 3D at a model or x/y/z with min/max distance; YAK
+    VO lines), PlaySound (waits) / StopSound / StopAllSounds; WAVs decode with the
+    FFmpeg fallback, cached.
+  - Textures: MTEXTURES swap a model submesh's texture; STEXTURES redraw a BSP object
+    as an overlay with the new texture and its lightmap (the BSP mesh groups by
+    texture), the original masked out (`GK3SceneObjects.set_object_drawn`).
+  - Parenting: relative anims named after another model (3-letter prefix) follow that
+    model's transform (carried props). Frame interpolation: ACT poses blend between
+    consecutive frames every rendered frame (`GK3AnimatedModel.interpolate`).
+  - Walking: start / start-turn-left/right anims (turn when the goal is behind and
+    > 30 units away, gengine Walker) then the loop, stop anim on arrival; SetWalkAnim
+    overrides. NPCs walk along walker-boundary paths at their walk cycle's stride
+    speed (WalkTo, WalkToAnimation; WalkNear/WalkNearModel/WalkToSeeModel best effort
+    — stubs in gengine). DOR facing helpers aren't needed: walk cycles play anchored.
+  - Verified in LBY 110A: JEAN:TALK cuts to DESK_TWO_1, Jean's two lines play with VO,
+    captions and lip sync, then the topic bar; Jean walks 280 units across the lobby
+    with her walk cycle.
+  - Tested: `tests/test_dialogue.gd` — 11 checks; `tests/test_animation.gd` — 44 checks
+    (interpolation, parenting).
+  - Not yet: eye/blink face animation, moods/expressions/glances, LookAt, soundtracks
+    (STK/PlaySoundTrack), other walkers as path obstacles.
+- [x] Timeblock screen and end-of-timeblock flow (gengine GameProgress
+  EndCurrentTimeblock / StartTimeblock, TimeblockScreen)
+  - SetTime: stop the scene's scripts and sounds, play "<old>end" movie, change the
+    timeblock (chat counts reset), show the timeblock screen, play "<new>begin", reload
+    the location, release the caller.
+  - `scripts/timeblock_screen.gd` (`GK3TimeblockScreen`): TBT<tb> background, D<tb>.SEQ
+    text animation at the per-timeblock offset, CLOCKTIMEBLOCK.WAV, Continue (C/Esc)
+    and Save (disabled until a save screen exists); 640x480 layout scaled to fit.
+  - Movies: Bink in DataDir via the launch sequence's bridge/FFmpeg conversion
+    (cached .ogv; the first conversion blocks ~20 s), click/Esc skips.
+  - Verified: SetTime("102P") from R25 110A shows "Day 1, 2pm - 4", Continue reloads R25
+    in 102P; 202aend.bik converts and plays.
+  - Tested: `tests/test_timeblock_screen.gd` — 9 checks, 0 failures.
+  - Not yet: the timeblock screen at new-game start, save from the screen.
 - [ ] The remaining unimplemented sysfuncs (camera, dialogue, walking, sound) —
   scripts already reach them, e.g. CutToCameraAngle, WalkTo.
 

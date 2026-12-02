@@ -353,7 +353,7 @@ var sif_condition_evaluator := Callable()
 # whose condition is false are skipped, so later met [GENERAL] blocks override
 # earlier ones (e.g. scene=r25_m at 110A). [ACTIONS] lines list NVC files.
 func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "inspect_cameras": [], "default_room_camera": "", "actions": []}
+	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "inspect_cameras": [], "conversations": [], "default_room_camera": "", "actions": []}
 	if data.is_empty():
 		return result
 
@@ -425,13 +425,18 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var position_label = record.get("label", record.get("name", ""))
 			if position_label != "" and record.has("pos"):
 				result["positions"][position_label] = {"pos": _parse_gk3_sif_vector3_text(record["pos"]), "heading": record.get("heading", ""), "camera": record.get("camera", record.get("cameraname", ""))}
-		elif section == "cameras":
+		elif section == "cameras" or section == "cinematic_cameras" or section == "dialogue_cameras":
+			# Named cameras for CutToCameraAngle / GlideToCameraAngle / ANM CAMERA;
+			# dialogue cameras also carry dialogue=, initial=, final= (gengine
+			# SceneInitFile, SetCameraPositionForConversation).
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
 				continue
 			var camera_name = record.get("label", record.get("name", ""))
 			if camera_name != "" and record.has("pos"):
-				result["cameras"].append({"name": camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", ""), "fov": record.get("fov", "")})
+				result["cameras"].append({"name": camera_name, "pos": _parse_gk3_sif_vector3_text(record["pos"]), "angle": record.get("angle", ""), "fov": record.get("fov", ""),
+					"dialogue": record.get("dialogue", ""), "initial": _sif_has_flag(line, "initial"), "final": _sif_has_flag(line, "final"),
+					"kind": section})
 		elif section == "room_cameras":
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
@@ -446,6 +451,12 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var ambient_name = line.split("=", false, 1)[0].strip_edges()
 			if ambient_name != "":
 				result["ambient"].append(ambient_name)
+		elif section == "listeners":
+			# dialogue=<conversation>, actor=<noun>, talk=<gas>, listen=<gas>
+			# (gengine SceneInitFile [LISTENERS] -> SceneConversation).
+			var conversation_record = _parse_gk3_sif_record(line)
+			if conversation_record.has("dialogue") and conversation_record.has("actor"):
+				result["conversations"].append(conversation_record)
 		elif section == "inspect_cameras":
 			var record = _parse_gk3_sif_record(line)
 			if record.is_empty():
@@ -459,9 +470,25 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var separator2 = line.find("=")
 			if separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "scene":
 				result["scene"] = _strip_gk3_sif_quotes(line.substr(separator2 + 1).strip_edges())
+			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "boundary":
+				# boundary=<texture>, size={w, h}, offset={x, z}: the walker boundary map
+				# laid over the X/Z plane (gengine SceneInitFile [GENERAL] "boundary").
+				var boundary_record = _parse_gk3_sif_record(line)
+				var texture_name = line.substr(separator2 + 1).split(",")[0].strip_edges()
+				result["boundary"] = {
+					"texture": _strip_gk3_sif_quotes(texture_name),
+					"size": _parse_gk3_sif_vector2_text(str(boundary_record.get("size", ""))),
+					"offset": _parse_gk3_sif_vector2_text(str(boundary_record.get("offset", ""))),
+				}
 
 	result["ok"] = true
 	return result
+
+static func _parse_gk3_sif_vector2_text(text: String) -> Vector2:
+	var parts = text.replace("{", "").replace("}", "").split(",")
+	if parts.size() < 2:
+		return Vector2.ZERO
+	return Vector2(parts[0].strip_edges().to_float(), parts[1].strip_edges().to_float())
 
 static func _strip_sif_comment(line: String) -> String:
 	var in_string = false
@@ -542,6 +569,13 @@ func _strip_gk3_sif_quotes(value: String) -> String:
 	if cleaned.length() >= 2 and ((cleaned.begins_with("\"") and cleaned.ends_with("\"")) or (cleaned.begins_with("'") and cleaned.ends_with("'"))):
 		return cleaned.substr(1, cleaned.length() - 2)
 	return cleaned
+
+# Bare flags like ", initial, final" in a SIF record.
+static func _sif_has_flag(line: String, flag: String) -> bool:
+	for part in line.split(","):
+		if part.strip_edges().to_lower() == flag:
+			return true
+	return false
 
 func _parse_gk3_sif_bool(value: String) -> bool:
 	var cleaned = _strip_gk3_sif_quotes(value).to_lower()

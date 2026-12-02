@@ -11,6 +11,13 @@ class_name GK3Animator
 signal scene_model_visibility(model: String, visible: bool)
 signal model_visibility(model: String, visible: bool)
 signal camera_requested(camera: String, glide: bool)
+# ANM [SOUNDS] row: { sound, volume, args } plus "anim" (name) and "is_yak".
+signal sound_requested(node: Dictionary)
+# [MTEXTURES] / [STEXTURES]
+signal model_texture_requested(model: String, mesh: int, submesh: int, texture: String)
+signal scene_texture_requested(scene: String, model: String, texture: String)
+# [GK3] keywords other than CAMERA (SPEAKER, CAPTION, LIPSYNCH, DIALOGUECUE, ...).
+signal gk3_event(keyword: String, args: PackedStringArray, params: Dictionary)
 
 # name -> GK3Animation / GK3VertexAnimation (or null); set by the owner.
 var animation_loader := Callable()
@@ -58,7 +65,8 @@ func reset() -> void:
 	_models.clear()
 
 # `params`: loop (bool), allow_move (bool), finish (Callable), start_frame (int),
-# anchor (bool: actor vertex anims play in place, see GK3AnimatedModel).
+# anchor (bool: actor vertex anims play in place, see GK3AnimatedModel),
+# from_autoscript (bool: GAS fidget anim, lower priority than scripted anims).
 # Returns false (and calls finish) if the animation can't be loaded.
 func start(anim_name: String, params := {}) -> bool:
 	var anim := load_animation(anim_name)
@@ -72,6 +80,9 @@ func start(anim_name: String, params := {}) -> bool:
 		"anim": anim, "loop": params.get("loop", false), "allow_move": params.get("allow_move", false),
 		"finish": finish, "frame": int(params.get("start_frame", 0)), "executing": 0, "timer": 0.0, "done": false,
 		"anchor": params.get("anchor", false),
+		"from_autoscript": params.get("from_autoscript", false),
+		"is_yak": params.get("is_yak", false),
+		"no_parenting": params.get("no_parenting", false),
 	}
 	_states.append(state)
 	for f in range(0, int(state.frame) + 1):
@@ -174,6 +185,19 @@ func _execute_frame(state: Dictionary, frame: int) -> void:
 			GK3Animation.NODE_CAMERA:
 				if not catching_up:
 					camera_requested.emit(str(node.camera), bool(node.glide))
+			GK3Animation.NODE_SOUND:
+				if not catching_up:
+					var sound := node.duplicate()
+					sound["anim"] = anim.name
+					sound["is_yak"] = state.get("is_yak", false)
+					sound_requested.emit(sound)
+			GK3Animation.NODE_MODEL_TEXTURE:
+				model_texture_requested.emit(str(node.model), int(node.mesh), int(node.submesh), str(node.texture))
+			GK3Animation.NODE_SCENE_TEXTURE:
+				scene_texture_requested.emit(str(node.scene), str(node.model), str(node.texture))
+			GK3Animation.NODE_GK3:
+				if not catching_up:
+					gk3_event.emit(str(node.keyword), node.args, { "anim": anim.name, "is_yak": state.get("is_yak", false) })
 
 # gengine VertexAnimNode::Play (no parenting yet).
 func _play_vertex_node(state: Dictionary, node: Dictionary) -> void:
@@ -189,5 +213,14 @@ func _play_vertex_node(state: Dictionary, node: Dictionary) -> void:
 		start_time = float(int(state.frame) - int(state.executing)) / anim.frames_per_second
 	start_time += float(state.timer)
 	var absolute: bool = node.absolute
+	# Parenting (gengine VertexAnimNode::Play): a relative anim whose animation
+	# name starts with another model's name (e.g. ROX_SPRAYANDWIPE for the spray
+	# bottle) follows that model: carried props.
+	var parent: GK3AnimatedModel = null
+	if not absolute and not state.get("no_parenting", false) and not act.model_name.to_lower().begins_with("dor"):
+		var prefix := anim.name.substr(0, 3)
+		if model_key(prefix) != model_key(act.model_name):
+			parent = _model(prefix)
 	model.start(act, anim.frames_per_second, start_time, absolute,
-		GK3Animation.absolute_transform(node) if absolute else Transform3D.IDENTITY, bool(state.allow_move), Callable(), bool(state.get("anchor", false)))
+		GK3Animation.absolute_transform(node) if absolute else Transform3D.IDENTITY, bool(state.allow_move), Callable(),
+		bool(state.get("anchor", false)), bool(state.get("from_autoscript", false)), parent)

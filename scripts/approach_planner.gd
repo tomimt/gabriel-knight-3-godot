@@ -31,6 +31,7 @@ const WALK_TO_SEE_TURN_DOT := 0.8       # gengine WalkToSee: turn only if not ro
 #   model_aabb: Callable         model/object name -> AABB (world), size zero if unknown
 #   clicked_model: String        model that was clicked (Anim fallback)
 #   anim_start_pose: Callable    animation name -> { pos, heading } or {} (Anim)
+#   nearest_walkable: Callable   world pos -> nearest walkable world pos (NearModel)
 # Returns { kind, ... }:
 #   walk:        position (Vector3), heading (degrees, NAN = keep), exact (bool)
 #   turn:        heading (degrees)
@@ -46,7 +47,7 @@ static func plan(action: Dictionary, ctx: Dictionary) -> Dictionary:
 				return _none("position '%s' not found" % target)
 			return { "kind": KIND_WALK, "position": entry.get("pos", Vector3.ZERO), "heading": parse_heading(entry.get("heading", NAN)), "exact": true }
 		"nearmodel":
-			return _near(_model_aabb(ctx, target), ego, target)
+			return _near(_model_aabb(ctx, target), ego, target, ctx)
 		"anim":
 			# Walk to where the anim's first frame has ego standing (gengine
 			# WalkToAnimationStart), if the animation data is available.
@@ -56,7 +57,7 @@ static func plan(action: Dictionary, ctx: Dictionary) -> Dictionary:
 				var pos: Vector3 = start_pose.pos
 				return { "kind": KIND_WALK, "position": Vector3(pos.x, ego.y, pos.z), "heading": float(start_pose.heading), "exact": true }
 			var clicked := str(ctx.get("clicked_model", ""))
-			var near := _near(_model_aabb(ctx, clicked), ego, clicked)
+			var near := _near(_model_aabb(ctx, clicked), ego, clicked, ctx)
 			near["fallback"] = "anim %s (no animation data yet)" % target
 			return near
 		"turntomodel":
@@ -71,15 +72,20 @@ static func plan(action: Dictionary, ctx: Dictionary) -> Dictionary:
 			return { "kind": KIND_WALK_TO_SEE, "aabb": see }
 	return _none("")
 
-static func _near(aabb: AABB, ego: Vector3, target: String) -> Dictionary:
+static func _near(aabb: AABB, ego: Vector3, target: String, ctx := {}) -> Dictionary:
 	if aabb.size == Vector3.ZERO:
 		return _none("model '%s' not found" % target)
 	var center := aabb.get_center()
 	if ego.distance_squared_to(center) < NEAR_MODEL_TURN_DISTANCE * NEAR_MODEL_TURN_DISTANCE:
 		return { "kind": KIND_TURN, "heading": heading_from_direction(center - ego) }
-	# gengine walks to the walker boundary's nearest walkable point; without the
-	# boundary, the walker heads for the center and stops where it is blocked.
-	return { "kind": KIND_WALK, "position": Vector3(center.x, ego.y, center.z), "heading": NAN, "exact": false }
+	# gengine walks to the walker boundary's nearest walkable point to the center
+	# (ctx.nearest_walkable); without a boundary, toward the center until blocked.
+	var walk_pos := Vector3(center.x, ego.y, center.z)
+	var nearest: Callable = ctx.get("nearest_walkable", Callable())
+	if nearest.is_valid():
+		var p: Vector3 = nearest.call(walk_pos)
+		walk_pos = Vector3(p.x, ego.y, p.z)
+	return { "kind": KIND_WALK, "position": walk_pos, "heading": NAN, "exact": false }
 
 static func _none(reason: String) -> Dictionary:
 	return { "kind": KIND_NONE, "reason": reason }

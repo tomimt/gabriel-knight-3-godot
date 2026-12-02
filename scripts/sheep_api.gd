@@ -50,6 +50,24 @@ signal uninspect_requested(done: Callable)
 # actor keeps its final position), "loop", "stop", "stop_all".
 signal animation_requested(anim: String, mode: String, done: Callable)
 signal conversation_changed(conversation: String)
+# Walker boundary edits (SheepAPI_Scene.cpp): kind = block_model, unblock_model,
+# block_region, unblock_region.
+signal walker_boundary_requested(kind: String, model: String, region: int, boundary_region: int)
+# Fidgets (SheepAPI_Actors.cpp). kind: set_idle/set_talk/set_listen (gas),
+# start_idle/start_talk/start_listen, stop (waits for cleanup anims),
+# start_prop/stop_prop (target = prop model or noun).
+signal fidget_requested(kind: String, target: String, gas: String, done: Callable)
+# Dialogue (SheepAPI_Dialogue.cpp). kind: start, start_no_fidgets, continue,
+# continue_no_fidgets, voice_over (plate, lines), yak (name), caption (text).
+signal dialogue_requested(kind: String, name: String, lines: int, done: Callable)
+# Sound (SheepAPI_Sound.cpp). kind: play (waits until the sound ends), stop, stop_all.
+signal sound_requested(kind: String, sound: String, done: Callable)
+# Walking (SheepAPI_Scene.cpp / Actors). kind: walk_to (position), walk_near
+# (position), walk_near_model, walk_to_see_model (model), walk_to_animation (anim).
+signal walk_requested(kind: String, actor: String, target: String, done: Callable)
+signal walk_anims_requested(actor: String, start: String, cont: String, turn_left: String, turn_right: String)
+# Camera angles (SheepAPI_Camera.cpp): kind cut / glide (glide waits).
+signal camera_angle_requested(kind: String, camera: String, done: Callable)
 
 # gengine tags threads with layer names; scene changes stop the top layer's threads.
 const GLOBAL_TAG := "Global"
@@ -244,6 +262,52 @@ func _register_all() -> void:
 	r.call("DefaultInspect", func(noun: String) -> void: _inspect(noun, ""), true)
 	r.call("InspectModelUsingAngle", func(noun: String, camera: String) -> void: _inspect(noun, camera))
 	r.call("Uninspect", _uninspect, true)
+	# Fidgets (SheepAPI_Actors.cpp); the Set*GAS/Start* ones are waitable but don't wait.
+	r.call("SetIdleGAS", func(actor: String, gas: String) -> void: _fidget("set_idle", actor, gas, false), true)
+	r.call("SetTalkGAS", func(actor: String, gas: String) -> void: _fidget("set_talk", actor, gas, false), true)
+	r.call("SetListenGAS", func(actor: String, gas: String) -> void: _fidget("set_listen", actor, gas, false), true)
+	r.call("StartIdleFidget", func(actor: String) -> void: _fidget("start_idle", actor, "", false), true)
+	r.call("StartTalkFidget", func(actor: String) -> void: _fidget("start_talk", actor, "", false), true)
+	r.call("StartListenFidget", func(actor: String) -> void: _fidget("start_listen", actor, "", false), true)
+	r.call("StopFidget", func(actor: String) -> void: _fidget("stop", actor, "", true), true)
+	r.call("StartPropFidget", func(model: String) -> void: _fidget("start_prop", model, "", false))
+	r.call("StopPropFidget", func(model: String) -> void: _fidget("stop_prop", model, "", true), true)
+	# Dialogue (SheepAPI_Dialogue.cpp)
+	r.call("StartDialogue", func(plate: String, lines: int) -> void: _dialogue("start", plate, lines, true), true)
+	r.call("StartDialogueNoFidgets", func(plate: String, lines: int) -> void: _dialogue("start_no_fidgets", plate, lines, true), true)
+	r.call("ContinueDialogue", func(lines: int) -> void: _dialogue("continue", "", lines, true), true)
+	r.call("ContinueDialogueNoFidgets", func(lines: int) -> void: _dialogue("continue_no_fidgets", "", lines, true), true)
+	r.call("StartVoiceOver", func(plate: String, lines: int) -> void: _dialogue("voice_over", plate, lines, true), true)
+	r.call("StartYak", func(yak: String) -> void: _dialogue("yak", yak, 1, true), true)
+	r.call("StartMom", func(mom: String) -> void: _dialogue("mom", mom, 1, true), true)
+	r.call("SetDefaultDialogueCamera", func(_camera: String) -> void: pass)
+	r.call("AddCaptionDefault", func(text: String) -> void: _dialogue("caption", text, 0, false))
+	r.call("AddCaptionEgo", func(text: String) -> void: _dialogue("caption", text, 0, false))
+	r.call("AddCaptionVoiceOver", func(text: String) -> void: _dialogue("caption", text, 0, false))
+	r.call("ClearCaptionText", func() -> void: _dialogue("caption", "", 0, false))
+	# Camera angles (SheepAPI_Camera.cpp)
+	r.call("CutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
+	r.call("ForceCutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
+	r.call("GlideToCameraAngle", func(camera: String) -> void: _camera_angle("glide", camera, true), true)
+	# Sound (SheepAPI_Sound.cpp)
+	r.call("PlaySound", func(sound: String) -> void: _sound("play", sound, true), true)
+	r.call("StopSound", func(sound: String) -> void: _sound("stop", sound, false))
+	r.call("StopAllSounds", func() -> void: _sound("stop_all", "", false))
+	# Walking (SheepAPI_Scene.cpp; WalkNear/WalkNearModel/WalkToSeeModel are
+	# stubs in gengine, done best-effort here)
+	r.call("WalkTo", func(actor: String, position: String) -> void: _walk("walk_to", actor, position), true)
+	r.call("WalkNear", func(actor: String, position: String) -> void: _walk("walk_near", actor, position), true)
+	r.call("WalkNearModel", func(actor: String, model: String) -> void: _walk("walk_near_model", actor, model), true)
+	r.call("WalkToSeeModel", func(actor: String, model: String) -> void: _walk("walk_to_see_model", actor, model), true)
+	r.call("WalkToAnimation", func(actor: String, anim: String) -> void: _walk("walk_to_animation", actor, anim), true)
+	r.call("SetWalkAnim", func(actor: String, start: String, cont: String, turn_left: String, turn_right: String) -> void:
+		walk_anims_requested.emit(actor, start, cont, turn_left, turn_right))
+	r.call("TurnToModel", func(_actor: String, _model: String) -> void: pass, true)  # stub in gengine too
+	# Walker boundary (SheepAPI_Scene.cpp)
+	r.call("WalkerBoundaryBlockModel", func(model: String) -> void: walker_boundary_requested.emit("block_model", model, 0, 0))
+	r.call("WalkerBoundaryUnblockModel", func(model: String) -> void: walker_boundary_requested.emit("unblock_model", model, 0, 0))
+	r.call("WalkerBoundaryBlockRegion", func(region: int, boundary_region: int) -> void: walker_boundary_requested.emit("block_region", "", region, boundary_region))
+	r.call("WalkerBoundaryUnblockRegion", func(region: int, boundary_region: int) -> void: walker_boundary_requested.emit("unblock_region", "", region, boundary_region))
 	# Dialogue (SheepAPI_Dialogue.cpp)
 	r.call("SetConversation", func(conversation_name: String) -> void:
 		conversation = conversation_name
@@ -408,6 +472,47 @@ func _uninspect() -> void:
 		_complete(done)
 	else:
 		uninspect_requested.emit(done)
+
+
+# ---- Dialogue / sound / walking ----
+
+func _dialogue(kind: String, name: String, lines: int, waits: bool) -> void:
+	var done := vm.add_wait() if waits else Callable()
+	if dialogue_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		dialogue_requested.emit(kind, name, lines, done)
+
+func _camera_angle(kind: String, camera: String, waits: bool) -> void:
+	var done := vm.add_wait() if waits else Callable()
+	if camera_angle_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		camera_angle_requested.emit(kind, camera, done)
+
+func _sound(kind: String, sound: String, waits: bool) -> void:
+	var done := vm.add_wait() if waits else Callable()
+	if sound_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		sound_requested.emit(kind, sound, done)
+
+func _walk(kind: String, actor: String, target: String) -> void:
+	var done := vm.add_wait()
+	if walk_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		walk_requested.emit(kind, actor, target, done)
+
+
+# ---- Fidgets ----
+
+func _fidget(kind: String, target: String, gas: String, waits: bool) -> void:
+	var done := vm.add_wait() if waits else Callable()
+	if fidget_requested.get_connections().is_empty():
+		_complete(done)
+	else:
+		fidget_requested.emit(kind, target, gas, done)
 
 
 # ---- Animation ----

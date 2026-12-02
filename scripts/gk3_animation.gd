@@ -15,7 +15,9 @@ class_name GK3Animation
 #   [MTEXTURES]    frame, model, mesh, submesh, texture
 #   [SOUNDS]       frame, sound, volume, ...        (parsed, no audio yet)
 #   [OPTIONS]      FRAMERATE n (default 15)
-#   [GK3]          frame, KEYWORD, ...  (CAMERA name [GLIDE]; others parsed only)
+#   [GK3]          frame, KEYWORD, ...  CAMERA name [GLIDE]; dialogue keywords
+#                  (SPEAKER, CAPTION, SPEAKERCAPTION, DIALOGUECUE, DIALOGUE, LIPSYNCH,
+#                  FACETEX, ...) and FOOTSTEP etc. are reported as gk3 events
 
 const NODE_VERTEX := "vertex"
 const NODE_SCENE_VISIBILITY := "scene_visibility"
@@ -126,6 +128,10 @@ func _add_row(section: String, e: PackedStringArray) -> void:
 				node.merge({ "type": NODE_CAMERA, "camera": _key(e[2]), "glide": glide })
 			else:
 				node.merge({ "type": NODE_GK3, "keyword": keyword, "args": e.slice(2) })
+				# SPEAKER runs before the frame's other nodes (gengine inserts it first).
+				if keyword == "SPEAKER":
+					_add_node(frame, node, true)
+					return
 		_:
 			return
 	_add_node(frame, node, false)

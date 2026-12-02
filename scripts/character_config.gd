@@ -50,6 +50,10 @@ static func parse(text: String) -> Dictionary:
 			current.walk_anim = value
 		elif lower == "stopanim":
 			current.stop_anim = value
+		elif lower == "startturnleftanim":
+			current.turn_left_anim = value
+		elif lower == "startturnrightanim":
+			current.turn_right_anim = value
 		elif lower.begins_with("clothes"):
 			current.clothes.append([key.substr(7).strip_edges(), value])
 	return configs

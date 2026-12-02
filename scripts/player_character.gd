@@ -10,9 +10,9 @@ extends CharacterBody3D
 # Walks can carry a finish callback (approaches: walk, then run the action) and
 # an end heading (gengine Walker WalkToExact/WalkToBestEffort + TurnToFace). A
 # new walk or stop_walking() drops the previous callback, like a new gengine walk
-# plan does. There is no walker boundary/pathfinding yet: if the walker stops
-# making progress (blocked by furniture), the walk ends where it is and the
-# callback still runs (best effort).
+# plan does. Paths come from the scene's walker boundary (walk_path waypoints);
+# if the walker still stops making progress (blocked by furniture), the walk
+# ends where it is and the callback still runs (best effort).
 const ROTATION_SPEED = 10.0
 const DECELERATION = 10.8
 const ARRIVE_DISTANCE = 0.02      # preview units (~5 GK3 units)
@@ -22,7 +22,8 @@ const STUCK_MIN_FRACTION = 0.25   # of the distance move_speed covers in STUCK_T
 
 var move_speed := 1.8
 var ground_offset := 0.24
-var _target_position = null # Vector3 or null
+var _target_position = null # Vector3 or null (current waypoint)
+var _waypoints: Array = []    # remaining waypoints after the current one
 var _exact := false
 var _final_yaw := NAN
 var _turning := false
@@ -36,7 +37,23 @@ var _stuck_from := Vector3.ZERO
 # physics frame while walking: return a yaw (float) to stop there and turn to it,
 # or null to keep going (gengine WalkToSee).
 func walk_to(target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable()) -> void:
-	_target_position = target
+	walk_path([target], finish, final_yaw, exact, stop_check)
+
+# Like walk_to, through intermediate waypoints (walker boundary paths); the
+# end-of-walk behaviour (snap, final turn, finish) applies at the last point.
+func walk_path(points: Array, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable()) -> void:
+	if points.is_empty():
+		stop_walking()
+		_final_yaw = final_yaw
+		_finish = finish
+		if not is_nan(final_yaw):
+			_turning = true
+		elif finish.is_valid():
+			_finish = Callable()
+			finish.call()
+		return
+	_waypoints = points.slice(1)
+	_target_position = points[0]
 	_finish = finish
 	_final_yaw = final_yaw
 	_exact = exact
@@ -47,6 +64,7 @@ func walk_to(target: Vector3, finish := Callable(), final_yaw := NAN, exact := f
 
 func turn_to(yaw: float, finish := Callable()) -> void:
 	_target_position = null
+	_waypoints = []
 	_stop_check = Callable()
 	_final_yaw = yaw
 	_finish = finish
@@ -54,6 +72,7 @@ func turn_to(yaw: float, finish := Callable()) -> void:
 
 func stop_walking() -> void:
 	_target_position = null
+	_waypoints = []
 	_turning = false
 	_finish = Callable()
 	_stop_check = Callable()
@@ -73,6 +92,10 @@ func _physics_process(delta: float) -> void:
 		if stop_yaw != null:
 			_final_yaw = float(stop_yaw)
 			_arrive(false)
+		elif distance <= ARRIVE_DISTANCE and not _waypoints.is_empty():
+			_target_position = _waypoints.pop_front()   # next waypoint
+			_stuck_timer = 0.0
+			_stuck_from = global_position
 		elif distance <= ARRIVE_DISTANCE:
 			_arrive(_exact)
 		elif _is_stuck(delta):
@@ -101,6 +124,7 @@ func _arrive(snap: bool) -> void:
 	if snap:
 		global_position = Vector3(_target_position.x, global_position.y, _target_position.z)
 	_target_position = null
+	_waypoints = []
 	_stop_check = Callable()
 	velocity = Vector3.ZERO
 	if not is_nan(_final_yaw):

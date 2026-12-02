@@ -13,6 +13,10 @@ class_name GK3AnimatedModel
 #   pose_changed()                e.g. refresh picking geometry
 # Animations step at the ANM frame rate without interpolation.
 
+# Blend between ACT frames every rendered frame (gengine samples by time);
+# false = step at the ANM frame rate.
+static var interpolate := true
+
 const KIND_PROP := "prop"
 const KIND_ACTOR := "actor"
 
@@ -26,6 +30,10 @@ var apply_mesh := Callable()
 var actor_state := Callable()
 var move_actor := Callable()
 var pose_changed := Callable()
+# Called when a non-GAS anim starts on this model (gengine: StopFidget / pause GAS).
+var scripted_anim_started := Callable()
+# Called after a vertex anim on this model stopped (e.g. to resume idle fidgets).
+var anim_stopped := Callable()
 
 var _anim: GK3VertexAnimation = null
 var _fps := 15
@@ -38,6 +46,10 @@ var _stop_callback := Callable()
 # anim's root motion is replaced by the walker's own movement.
 var _anchored := false
 var _anchor_facing := 0.0
+var _from_autoscript := false
+# Parent model (e.g. a newspaper carried by Emilio): this model follows the
+# parent's transform every frame (gengine VertexAnimator::OnLateUpdate).
+var _parent: GK3AnimatedModel = null
 
 
 func is_playing() -> bool:
@@ -48,8 +60,15 @@ func playing_animation() -> GK3VertexAnimation:
 
 # gengine GKProp/GKActor::StartAnimation. `absolute_transform` is used when
 # `absolute`; relative anims on actors start at the actor's position/heading.
-func start(anim: GK3VertexAnimation, fps: int, start_time: float, absolute: bool, absolute_transform: Transform3D, allow_move: bool, stop_callback := Callable(), anchored := false) -> void:
+func start(anim: GK3VertexAnimation, fps: int, start_time: float, absolute: bool, absolute_transform: Transform3D, allow_move: bool, stop_callback := Callable(), anchored := false, from_autoscript := false, parent: GK3AnimatedModel = null) -> void:
+	# A GAS (autoscript) anim never overrides a scripted one.
+	if from_autoscript and is_playing() and not _from_autoscript:
+		return
+	if not from_autoscript and scripted_anim_started.is_valid():
+		scripted_anim_started.call()
 	stop()
+	_from_autoscript = from_autoscript
+	_parent = parent if parent != self else null
 	_anim = anim
 	_fps = maxi(fps, 1)
 	_timer = start_time
@@ -62,6 +81,8 @@ func start(anim: GK3VertexAnimation, fps: int, start_time: float, absolute: bool
 		var facing := rig.facing_direction(config)
 		_anchor_facing = atan2(facing.x, facing.z)
 		model_world = _anchored_transform()
+	elif _parent != null:
+		model_world = _parent.model_world
 	elif absolute:
 		model_world = absolute_transform
 	elif kind == KIND_ACTOR:
@@ -84,12 +105,15 @@ func stop(anim: GK3VertexAnimation = null) -> void:
 	if _anim == null or (anim != null and anim != _anim):
 		return
 	_anim = null
+	_parent = null
 	if kind == KIND_ACTOR and _allow_move:
 		_sync_actor_to_model()
 	var callback := _stop_callback
 	_stop_callback = Callable()
 	if callback.is_valid():
 		callback.call()
+	if anim_stopped.is_valid():
+		anim_stopped.call()
 
 func update(delta: float) -> void:
 	if _anim == null:
@@ -97,8 +121,8 @@ func update(delta: float) -> void:
 	_timer += delta
 	var duration := _anim.get_duration(_fps)
 	_sample_at_timer()
-	if _anchored and _anim != null:
-		model_world = _anchored_transform()
+	if _anim != null and (_anchored or _parent != null):
+		model_world = _anchored_transform() if _anchored else _parent.model_world
 		if apply_transform.is_valid():
 			apply_transform.call(model_world)
 	if _timer >= duration:
@@ -114,10 +138,14 @@ func _anchored_transform() -> Transform3D:
 
 func _sample_at_timer() -> void:
 	var frame := clampi(int(_timer * _fps), 0, maxi(_anim.frame_count - 1, 0))
-	if frame == _frame:
-		return
-	_frame = frame
-	rig.apply_frame(_anim, frame)
+	if interpolate:
+		_frame = frame
+		rig.apply_time(_anim, clampf(_timer, 0.0, _anim.get_duration(_fps)), _fps)
+	else:
+		if frame == _frame:
+			return
+		_frame = frame
+		rig.apply_frame(_anim, frame)
 	if _anchored:
 		model_world = _anchored_transform()
 	_commit()
@@ -146,6 +174,17 @@ func _model_transform_for_actor() -> Transform3D:
 	var yaw := heading - atan2(facing.x, facing.z)
 	var basis := Basis(Vector3.UP, yaw)
 	return Transform3D(basis, actor_pos - basis * (floor_local as Vector3))
+
+# The actor was placed explicitly (InitEgoPosition / SetActorPosition): the
+# model follows it, so a still-running move anim doesn't sync the actor back to
+# where the model used to be (gengine GKActor::SetPosition ->
+# SetModelPositionToActorPosition).
+func actor_repositioned() -> void:
+	if kind != KIND_ACTOR:
+		return
+	model_world = _model_transform_for_actor()
+	if apply_transform.is_valid():
+		apply_transform.call(model_world)
 
 # gengine SyncActorToModelPositionAndRotation.
 func _sync_actor_to_model() -> void:
