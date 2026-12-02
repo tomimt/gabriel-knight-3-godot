@@ -45,12 +45,14 @@ This project is a starting point to load and render the classic **Gabriel Knight
 
 ### Camera controls
 
-- Click the game window or press Enter to capture the mouse.
-- `WASD` moves the camera.
-- Mouse movement looks around.
-- Hold `Shift` to move faster.
+- The mouse is for interaction by default: left click walks or opens an object's verbs, right click opens the in-game menu.
+- `M` or the middle mouse button switches to mouse look: the mouse (captured) turns the camera and clicks don't interact. Press it again, or `Escape`, to go back. Opening a menu, screen or action bar also switches back.
+- The arrow keys turn the camera too.
+- `WASD` moves the camera; hold `Shift` to move faster.
 - `Space` and `Ctrl` move vertically.
-- Press `Escape` to release the mouse.
+- Camera movement stays inside the scene's camera bounds (from the scene's SIF, or the room walls), keeping its height above the floor. Options → "Debug: free camera" turns this off.
+- Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays.
+- Right click → Options sets the font, text size, mouse look speed and camera move speed.
 
 ### Build the LZO bridge
 

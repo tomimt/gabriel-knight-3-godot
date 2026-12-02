@@ -29,6 +29,7 @@ const PLAYER_RUN_SPEED = 3.6
 # Fraction of the player's height kept free of collision at the feet (steps/floor).
 const PLAYER_FLOOR_CLEARANCE = 0.3
 const CAMERA_KEY_LOOK_SPEED = 1.6
+const MOUSE_LOOK_SENSITIVITY = 0.0035   # radians per pixel of mouse movement
 const DEBUG_MOVEMENT_LOG_INTERVAL = 15
 # GABRIEL_BED_LEFT_OFFSET = Vector3(-0.96, 0.0, 0.20)
 #const DRESSER_CORNER_OFFSET_FROM_BED = Vector3(0.70, 0.0, -1.10)
@@ -66,6 +67,20 @@ var current_data_dir = ""
 var scene_logic: GK3SceneLogic = null
 var action_bar: GK3ActionBar = null
 var _verb_icon_cache = {}
+var ui_fonts: GK3UIFonts = null   # font style/scale for UI text (GameSettings)
+var _caption_speaker = ""
+var _ui_theme: Theme = null      # GK3UIFonts.make_theme, given to every UI root
+var camera_bounds_enabled = true   # Sheep Enable/DisableCameraBoundaries (reset per scene)
+var _camera_has_bounds_model = false
+var _camera_collider: CharacterBody3D = null
+var _camera_block_models = {}       # CameraBoundaryBlockModel names (lower)
+var mouse_look = false   # M / middle click: the mouse turns the camera instead of interacting
+var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
+var _topic_choice_callback = Callable()   # a screen picks from a topic bar (fingerprint glasses)
+var _binocs = {}                  # binocular view state while it is up (see show_binocs)
+var _binocs_use_case_cache = {}   # parsed BINOCS.TXT
+var _scene_override = {}   # the scene's own BSP while SetScene/binoculars show another
+var _inventory_texture_cache = {}   # "<kind>:<ITEM>" -> Texture2D (inventory screens)
 var _active_noun = ""            # last clicked object (gengine Scene::mActiveObject)
 var _active_model = ""
 var inspect_noun = ""            # noun being inspected ("" = none; gengine GameCamera)
@@ -90,6 +105,13 @@ var _face_states = {}            # noun -> lip sync face state
 var _walk_anim_overrides = {}    # noun -> SetWalkAnim anims
 var _npc_walks = {}              # noun -> active NPC walk
 var changing_timeblock = false   # end-of-timeblock flow running (movies, timeblock screen)
+var _timeblock_flow_id = 0       # bumped by load_game to cancel an in-flight timeblock flow
+var forced_camera_cuts = false   # Sheep SetForcedCameraCuts (cinematic cuts are always on here)
+var show_start_timeblock_card = false   # new game: timeblock card before the first scene (main.gd)
+var _blink_timers = {}           # actor noun -> seconds until the next blink
+var _pending_restore = {}        # save state to apply once the scene has loaded
+var open_load_screen_on_start = false   # main menu "Restore"
+var _moods = {}                  # actor noun -> mood "off" anim (ClearMood)
 var _movie_skip = false
 var _fidgets_by_model = {}       # model key -> GK3FidgetController
 var _gas_cache = {}
@@ -151,6 +173,19 @@ func _ready():
 		if hud_scene:
 			game_hud = hud_scene.instantiate()
 			add_child(game_hud)
+	if game_hud != null and game_hud.has_signal("inventory_pressed"):
+		game_hud.item_icon_loader = func(item: String) -> Texture2D: return _inventory_item_texture(item, "icon")
+		game_hud.inventory_pressed.connect(func() -> void:
+			if is_inventory_showing():
+				hide_inventory()
+			elif _can_open_inventory():
+				show_inventory())
+		# gengine OptionBar "currInv": close-up of the active item, or close it.
+		game_hud.active_item_pressed.connect(func() -> void:
+			if is_inventory_inspect_showing():
+				inventory_uninspect()
+			elif scene_logic != null and scene_logic.is_ready():
+				inventory_inspect(""))
 	set_process_input(true)
 	set_process(true)
 	_configure_scene_sun()
@@ -198,7 +233,7 @@ func _ready():
 		current_report_label = report
 		_show_archive_report(result_data, report)
 		_build_scene_selector(result_data)
-		_show_selected_scene(result_data, report)
+		await _show_first_scene(result_data, report)
 
 	data_dir = config.get_value("paths", "DataDir", "")
 	print("Config read DataDir raw: [%s]" % str(data_dir))
@@ -229,6 +264,34 @@ func _ready():
 	current_report_label = report
 	_show_archive_report(result_data, report)
 	_build_scene_selector(result_data)
+	await _show_first_scene(result_data, report)
+
+# gengine GEngine::StartGame: a new game shows the timeblock card (continuing by
+# itself after 5 s) before loading the first scene.
+func _show_first_scene(result_data: Dictionary, report: Label) -> void:
+	if open_load_screen_on_start and not GK3SaveManager.list_saves().is_empty():
+		# Main menu Restore: pick a save (load_game does the rest); cancel starts
+		# the default scene. Scene logic must exist to restore into.
+		_ensure_scene_logic(result_data)
+		var screen = _get_save_load_screen()
+		var choice = [""]
+		var on_close = func() -> void: choice[0] = "cancel"
+		var on_load = func(_path: String) -> void: choice[0] = "load"
+		screen.closed.connect(on_close, CONNECT_ONE_SHOT)
+		screen.load_requested.connect(on_load, CONNECT_ONE_SHOT)
+		screen.open(GK3SaveLoadScreen.MODE_LOAD)
+		while choice[0] == "":
+			await get_tree().process_frame
+		if screen.closed.is_connected(on_close):
+			screen.closed.disconnect(on_close)
+		if screen.load_requested.is_connected(on_load):
+			screen.load_requested.disconnect(on_load)
+		if choice[0] == "load":
+			return
+	if show_start_timeblock_card:
+		var screen = _get_timeblock_screen()
+		screen.show_timeblock(start_timeblock, false, 5.0)
+		await screen.continued
 	_show_selected_scene(result_data, report)
 
 func _reset_scene_runtime_caches() -> void:
@@ -252,6 +315,10 @@ func replace_texture(model_path: String, texture_path: String) -> void:
 # bar, HUD) had its chance, so a click that opens the action bar isn't also seen
 # by the bar's own click-outside-to-cancel blocker.
 func _input(event: InputEvent) -> void:
+	if mouse_look and event is InputEventMouseMotion:
+		_mouse_look_rotate((event as InputEventMouseMotion).relative)
+		get_viewport().set_input_as_handled()
+		return
 	if event is InputEventKey and event.pressed and not event.echo:
 		if action_bar != null and action_bar.is_showing():
 			# Any key dismisses the action bar (gengine ActionBar::OnUpdate / GameCamera ESC).
@@ -261,12 +328,28 @@ func _input(event: InputEvent) -> void:
 		var keycode = event.keycode
 		var physical_keycode = event.physical_keycode
 		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
+			if mouse_look:
+				set_mouse_look(false)
+				get_viewport().set_input_as_handled()
+				return
 			_close_ingame_menu()
 			return
+		if physical_keycode == KEY_M:
+			set_mouse_look(not mouse_look)
 		if keycode == KEY_TAB or physical_keycode == KEY_TAB:
 			_cycle_sif_camera()
 		if physical_keycode == KEY_P:
 			_set_debug_overlay_visible(not debug_overlay_visible)
+		if physical_keycode == KEY_I:
+			if is_inventory_showing() and not is_inventory_inspect_showing():
+				if _can_exit_inventory_screens():
+					hide_inventory()
+			elif _can_open_inventory():
+				show_inventory()
+		if physical_keycode == KEY_F5:
+			quick_save()
+		if physical_keycode == KEY_F6:
+			quick_load()
 		return
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -280,8 +363,12 @@ func _unhandled_input(event: InputEvent) -> void:
 		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
 		if ui_control != null and ui_control.is_visible_in_tree() and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
 			return
-		if event.button_index == MOUSE_BUTTON_LEFT:
-			_handle_scene_left_click()
+		if event.button_index == MOUSE_BUTTON_MIDDLE:
+			set_mouse_look(not mouse_look)
+		elif event.button_index == MOUSE_BUTTON_LEFT:
+			# In mouse-look mode the mouse only turns the camera.
+			if not mouse_look:
+				_handle_scene_left_click()
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
 			_toggle_ingame_menu()
 
@@ -356,6 +443,185 @@ func _set_debug_overlay_visible(visible: bool) -> void:
 			node.visible = visible
 	print("Debug overlay %s (P)" % ("on" if visible else "off"))
 
+# ---- Camera bounds (gengine GameCamera::ResolveCollisions, SIF cameraBounds) ----
+# The player-moved camera (WASD/Space/Ctrl) is a 16-unit sphere swept against
+# the scene's cameraBounds models, sliding along what it hits (two passes,
+# like gengine), and it keeps its height above the floor as it moves. Scenes
+# without a bounds model use the room geometry (BSP collision) instead.
+# Scripted cameras (SIF cameras, cuts, glides, inspect) aren't constrained.
+# Sheep: Enable/DisableCameraBoundaries (until the next scene),
+# CameraBoundaryBlock/UnblockModel (a scene model becomes a camera obstacle).
+
+const CAMERA_COLLIDER_RADIUS = 16.0   # world units (gengine kCameraColliderRadius)
+const CAMERA_BOUNDS_LAYER = 8         # physics layer bit for bounds/block bodies
+
+func _load_camera_bounds(general_info: Dictionary, timeblock_info: Dictionary) -> void:
+	camera_bounds_enabled = true
+	_camera_block_models.clear()
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node == null:
+		return
+	for child in bsp_node.get_children():
+		if child.name == "CameraBounds" or str(child.name).begins_with("CameraBlock_"):
+			child.free()
+	var names: Array = general_info.get("camera_bounds", []) + timeblock_info.get("camera_bounds", [])
+	var faces = PackedVector3Array()
+	for model_name in names:
+		var asset = str(model_name) if str(model_name).get_extension() != "" else str(model_name) + ".MOD"
+		if asset_loader.find_asset(current_result_data, asset).is_empty():
+			push_warning("Camera bounds model %s not found" % asset)
+			continue
+		var model = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, asset))
+		for mesh_block in model.get("meshes", []):
+			for sub in mesh_block.get("submeshes", []):
+				var vertices: PackedVector3Array = sub.vertices
+				var indices: PackedInt32Array = sub.indices
+				for i in indices.size():
+					faces.append(vertices[indices[i]])
+	_camera_has_bounds_model = not faces.is_empty()
+	if _camera_has_bounds_model:
+		bsp_node.add_child(_make_camera_blocker("CameraBounds", faces))
+		print("Camera bounds: %s (%d triangles)" % [", ".join(names), faces.size() / 3])
+	_ensure_camera_collider()
+
+func _make_camera_blocker(node_name: String, faces: PackedVector3Array) -> StaticBody3D:
+	var body = StaticBody3D.new()
+	body.name = node_name
+	body.collision_layer = CAMERA_BOUNDS_LAYER
+	body.collision_mask = 0
+	var shape = ConcavePolygonShape3D.new()
+	shape.backface_collision = true
+	shape.set_faces(faces)
+	var collider = CollisionShape3D.new()
+	collider.shape = shape
+	body.add_child(collider)
+	return body
+
+func _ensure_camera_collider() -> void:
+	if _camera_collider == null or not is_instance_valid(_camera_collider):
+		_camera_collider = CharacterBody3D.new()
+		_camera_collider.name = "CameraCollider"
+		_camera_collider.collision_layer = 0
+		var shape = CollisionShape3D.new()
+		shape.shape = SphereShape3D.new()
+		_camera_collider.add_child(shape)
+		add_child(_camera_collider)
+	var sphere = (_camera_collider.get_child(0) as CollisionShape3D).shape as SphereShape3D
+	sphere.radius = CAMERA_COLLIDER_RADIUS * _get_bsp_preview_scale()
+	_camera_collider.safe_margin = sphere.radius * 0.05
+	# Bounds models when the scene has them, else the room itself; block models always.
+	_camera_collider.collision_mask = CAMERA_BOUNDS_LAYER | (0 if _camera_has_bounds_model else 1)
+
+# Floor height (preview space) below a preview-space point, or null.
+func _camera_floor_y(preview_pos: Vector3) -> Variant:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node == null:
+		return null
+	var world = bsp_node.transform.affine_inverse() * preview_pos
+	var floor_y = _raycast_floor_height(world.x, world.z, world.y)
+	if floor_y == null:
+		return null
+	return (bsp_node.transform * Vector3(world.x, float(floor_y), world.z)).y
+
+# Moves the player camera by `motion` (preview space), honoring the bounds.
+func _move_camera(camera: Camera3D, motion: Vector3) -> void:
+	var start = camera.position
+	# Options debug setting: fly freely (no bounds, no floor following).
+	var settings = _settings()
+	if settings != null and bool(settings.debug_free_camera):
+		camera.position = start + motion
+		return
+	# Keep the height above the floor when moving over steps/slopes (gengine mHeight).
+	var flat = Vector3(motion.x, 0.0, motion.z)
+	if flat.length_squared() > 0.0:
+		var floor_now = _camera_floor_y(start)
+		var floor_next = _camera_floor_y(start + flat)
+		if floor_now != null and floor_next != null:
+			motion.y += float(floor_next) - float(floor_now)
+	if not camera_bounds_enabled or _camera_collider == null or not is_instance_valid(_camera_collider):
+		camera.position = start + motion
+		return
+	_camera_collider.position = start
+	# The camera passes through characters (only the room/bounds stop it).
+	if player_body != null and is_instance_valid(player_body):
+		_camera_collider.add_collision_exception_with(player_body)
+	var remaining = motion
+	for _pass in 2:
+		var hit = _camera_collider.move_and_collide(remaining)
+		if hit == null:
+			break
+		remaining = hit.get_remainder().slide(hit.get_normal())
+		if remaining.length_squared() < 1e-12:
+			break
+	camera.position = _camera_collider.position
+
+# World-space faces of a scene model: a BSP object, or a prop/actor mesh.
+func _scene_model_world_faces(model_name: String) -> PackedVector3Array:
+	if scene_objects != null:
+		var id = int(scene_objects._index_by_name.get(model_name.to_lower(), -1))
+		if id >= 0 and scene_objects._triangles.has(id):
+			return scene_objects._triangles[id]
+	var mesh_instance = _model_mesh_instance(model_name)
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if mesh_instance == null or mesh_instance.mesh == null or bsp_node == null:
+		return PackedVector3Array()
+	var to_world = bsp_node.global_transform.affine_inverse() * mesh_instance.global_transform
+	var faces = mesh_instance.mesh.get_faces()
+	for i in faces.size():
+		faces[i] = to_world * faces[i]
+	return faces
+
+func _set_camera_block_model(model_name: String, blocked: bool) -> void:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node == null:
+		return
+	var node_name = "CameraBlock_" + model_name.to_lower()
+	var existing = bsp_node.get_node_or_null(node_name)
+	if existing != null:
+		existing.free()
+	_camera_block_models.erase(model_name.to_lower())
+	if blocked:
+		var faces = _scene_model_world_faces(model_name)
+		if faces.is_empty():
+			return
+		bsp_node.add_child(_make_camera_blocker(node_name, faces))
+		_camera_block_models[model_name.to_lower()] = true
+	_ensure_camera_collider()
+
+# ---- Mouse look (M / middle mouse button) ----
+# Two mouse modes: the default point-and-click interaction, and mouse look,
+# where the captured mouse turns the camera (yaw/pitch, like the arrow keys).
+
+func _can_mouse_look() -> bool:
+	if changing_timeblock or _ui_screen_showing():
+		return false
+	if action_bar != null and action_bar.is_showing():
+		return false
+	return get_node_or_null("Camera3D") != null
+
+func set_mouse_look(enabled: bool) -> void:
+	if enabled and not _can_mouse_look():
+		return
+	if enabled == mouse_look:
+		return
+	mouse_look = enabled
+	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED if enabled else Input.MOUSE_MODE_VISIBLE
+	if game_hud != null:
+		if enabled:
+			game_hud.show_interaction_prompt("Mouse look (M or middle click to return)")
+		else:
+			game_hud.clear_interaction_prompt()
+
+func _mouse_look_rotate(relative: Vector2) -> void:
+	# Scripted camera glides own the camera while they run.
+	if not _glide.is_empty():
+		return
+	var settings = _settings()
+	var sensitivity = MOUSE_LOOK_SENSITIVITY * (float(settings.mouse_look_speed) if settings != null else 1.0)
+	camera_yaw -= relative.x * sensitivity
+	camera_pitch = clamp(camera_pitch - relative.y * sensitivity, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
+	_apply_camera_rotation()
+
 func _ingame_menu_visible() -> bool:
 	var menu = get_node_or_null("IngameMenu") as Control
 	return menu != null and menu.visible
@@ -414,6 +680,21 @@ func _get_or_create_ingame_menu() -> Control:
 	resume_button.pressed.connect(_close_ingame_menu)
 	content.add_child(resume_button)
 
+	var save_button = Button.new()
+	save_button.text = "Save Game (F5 quick save)"
+	save_button.pressed.connect(open_save_screen)
+	content.add_child(save_button)
+
+	var load_button = Button.new()
+	load_button.text = "Restore Game (F6 quick load)"
+	load_button.pressed.connect(open_load_screen)
+	content.add_child(load_button)
+
+	var options_button = Button.new()
+	options_button.text = "Options (fonts, text size)"
+	options_button.pressed.connect(open_options)
+	content.add_child(options_button)
+
 	var quit_button = Button.new()
 	quit_button.text = "Quit to Desktop"
 	quit_button.pressed.connect(func() -> void: get_tree().quit())
@@ -427,6 +708,14 @@ func _process(delta: float) -> void:
 		_update_ego_walk_animation()
 	_update_fidgets(delta)
 	_update_npc_walks(delta)
+	# Something else took over the mouse (menu, screen, action bar, timeblock).
+	if mouse_look and not _can_mouse_look():
+		set_mouse_look(false)
+	if player_body != null and is_instance_valid(player_body):
+		var gps = get_node_or_null("GPSLayer/GPSOverlay")
+		if gps != null and gps.visible:
+			gps.set_ego_position(_player_world_feet())
+	_update_blinks(delta)
 	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
 	if action_bar != null and action_bar.is_showing() and scene_logic != null and scene_logic.actions.is_action_playing():
 		action_bar.hide_bar(false)
@@ -437,6 +726,9 @@ func _process(delta: float) -> void:
 
 	var camera = get_node_or_null("Camera3D") as Camera3D
 	if not camera:
+		return
+	if is_binocs_showing():
+		_update_binocs(delta)
 		return
 	if _update_camera_glide(camera, delta):
 		return
@@ -459,6 +751,8 @@ func _process(delta: float) -> void:
 				print("[MovementDebug] player @ %s" % _format_vec3(player_body.global_position))
 			_update_camera_debug("player %s | camera %s" % [_format_vec3(player_body.global_position), _format_vec3(camera.global_position)])
 
+	if _ui_screen_showing():
+		return
 	# The camera is always free-fly via WASD/arrows; it is never locked to
 	# or auto-oriented behind the player character.
 	if Input.is_physical_key_pressed(KEY_LEFT):
@@ -491,7 +785,10 @@ func _process(delta: float) -> void:
 		return
 
 	var speed = CAMERA_SPRINT_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else CAMERA_WALK_SPEED
-	camera.position += movement.normalized() * speed * delta
+	var settings = _settings()
+	if settings != null:
+		speed *= float(settings.camera_move_speed)   # Options: camera move speed
+	_move_camera(camera, movement.normalized() * speed * delta)
 
 # The game has no gravity; re-sample the floor every frame instead so the
 # player rides the room's height (steps, ramps) without ever falling through.
@@ -740,6 +1037,7 @@ func _free_node_now(node: Node) -> void:
 	node.free()
 
 func _clear_scene_preview_nodes() -> void:
+	_scene_override = {}
 	var stale_nodes: Array[Node] = []
 	for child in get_children():
 		if child.name == "BSPPreview" or child.name == "SceneAssetLabel":
@@ -848,31 +1146,13 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	# Named BSP objects (beds, doors, hit tests): visibility mask + picking.
 	scene_objects = GK3SceneObjects.new()
 	scene_objects.setup(mesh, mesh_bundle.get("object_names", PackedStringArray()))
-	var surface_texture_names: Array = mesh_bundle["surface_texture_names"]
 	scene_floor_faces = mesh.get_faces()
 	_floor_grid_faces_size = -1
-	var surface_materials = []
-	var textured_surface_count = 0
-	var attempted_texture_names = {}
-	var texture_cache = {}
-	var normal_texture_cache = {}
-	var unresolved_texture_names = {}
-	# Baked GK3 lightmaps (from <scene>.MUL) when available; otherwise dynamic lights.
+	var built = _build_bsp_materials(result_data, mesh_bundle, scene_objects)
+	var surface_materials: Array = built.materials
+	var textured_surface_count: int = built.textured
+	var unresolved_texture_names: Dictionary = built.unresolved
 	var lightmap_atlas: Image = mesh_bundle.get("lightmap_atlas", null)
-	var lightmap_texture: ImageTexture = ImageTexture.create_from_image(lightmap_atlas) if lightmap_atlas != null else null
-	for texture_name in surface_texture_names:
-		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
-			unresolved_texture_names[texture_name] = true
-		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
-		if material.albedo_texture != null:
-			textured_surface_count += 1
-		if lightmap_texture != null:
-			var lightmapped = _create_lightmapped_material(material.albedo_texture, lightmap_texture)
-			lightmapped.set_shader_parameter("object_hidden_mask", scene_objects.mask_texture)
-			lightmapped.set_shader_parameter("use_object_mask", true)
-			surface_materials.append(lightmapped)
-		else:
-			surface_materials.append(material)
 	var instance = MeshInstance3D.new()
 	instance.name = "BSPPreview"
 	instance.mesh = mesh
@@ -931,6 +1211,100 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	report.text += "\nScene lightmaps: %s" % lightmap_status
 	if unresolved_texture_names.size() > 0:
 		report.text += "\nUnresolved textures: %d" % unresolved_texture_names.size()
+
+# Surface materials for a BSP mesh bundle: textures, plus the baked lightmap from
+# <scene>.MUL when there is one (otherwise dynamic lights), masked by `objects`.
+func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, objects: GK3SceneObjects) -> Dictionary:
+	var surface_materials = []
+	var textured_surface_count = 0
+	var attempted_texture_names = {}
+	var texture_cache = {}
+	var normal_texture_cache = {}
+	var unresolved_texture_names = {}
+	var lightmap_atlas: Image = mesh_bundle.get("lightmap_atlas", null)
+	var lightmap_texture: ImageTexture = ImageTexture.create_from_image(lightmap_atlas) if lightmap_atlas != null else null
+	for texture_name in mesh_bundle["surface_texture_names"]:
+		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
+			unresolved_texture_names[texture_name] = true
+		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
+		if material.albedo_texture != null:
+			textured_surface_count += 1
+		if lightmap_texture != null:
+			var lightmapped = _create_lightmapped_material(material.albedo_texture, lightmap_texture)
+			lightmapped.set_shader_parameter("object_hidden_mask", objects.mask_texture)
+			lightmapped.set_shader_parameter("use_object_mask", true)
+			surface_materials.append(lightmapped)
+		else:
+			surface_materials.append(material)
+	return { "materials": surface_materials, "textured": textured_surface_count, "unresolved": unresolved_texture_names }
+
+# ---- Scene BSP override (gengine Scene::OverrideSceneAsset; Sheep SetScene, binoculars) ----
+# Only the geometry changes: actors, positions and the camera stay, and the
+# BSPPreview transform is kept so world coordinates still line up.
+
+func _override_scene_asset(scene_asset_name: String) -> bool:
+	var instance = get_node_or_null("BSPPreview") as MeshInstance3D
+	var collider = get_node_or_null("BSPPreview/BSPCollision")
+	if instance == null or collider == null or collider.get_child_count() == 0:
+		return false
+	var asset = scene_asset_name if scene_asset_name.get_extension() != "" else scene_asset_name + ".SCN"
+	if asset_loader.find_asset(current_result_data, asset).is_empty():
+		push_warning("SetScene: no scene asset %s" % asset)
+		return false
+	var info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(current_result_data, asset))
+	var bsp_name = str(info.get("bsp", ""))
+	if bsp_name == "":
+		return false
+	if bsp_name.get_extension() == "":
+		bsp_name += ".BSP"
+	var bundle = asset_loader.get_or_build_scene_mesh(current_result_data, bsp_name, asset)
+	if not bundle.get("ok", false):
+		push_warning("SetScene: can't build %s" % bsp_name)
+		return false
+	if _scene_override.is_empty():
+		var materials = []
+		for i in instance.get_surface_override_material_count():
+			materials.append(instance.get_surface_override_material(i))
+		_scene_override = { "mesh": instance.mesh, "materials": materials, "objects": scene_objects,
+			"shape": (collider.get_child(0) as CollisionShape3D).shape, "faces": scene_floor_faces }
+	var original: GK3SceneObjects = _scene_override.objects
+	var mesh: ArrayMesh = bundle.mesh
+	var objects = GK3SceneObjects.new()
+	objects.setup(mesh, bundle.get("object_names", PackedStringArray()))
+	# Props/actors stay pickable; the scene's hit tests stay enabled in the new BSP
+	# (gengine: e.g. CEM on day 1, 6 PM is a variant of the same scene).
+	objects._boxes = original._boxes
+	for id in original._states:
+		var state: Dictionary = original._states[id]
+		var key = str(state.get("name", "")).to_lower()
+		if str(state.get("type", "")) == GK3SceneObjects.TYPE_HITTEST and objects._index_by_name.has(key):
+			objects._states[objects._index_by_name[key]] = state.duplicate()
+	objects._update_mask()
+	var built = _build_bsp_materials(current_result_data, bundle, objects)
+	instance.mesh = mesh
+	for i in built.materials.size():
+		instance.set_surface_override_material(i, built.materials[i])
+	scene_objects = objects
+	_scene_override["name"] = asset.get_basename().to_upper()
+	_rebuild_bsp_collision()
+	print("SetScene: %s (BSP %s)" % [asset, bsp_name])
+	return true
+
+func _clear_scene_override() -> void:
+	if _scene_override.is_empty():
+		return
+	var instance = get_node_or_null("BSPPreview") as MeshInstance3D
+	var collider = get_node_or_null("BSPPreview/BSPCollision")
+	if instance != null:
+		instance.mesh = _scene_override.mesh
+		for i in (_scene_override.materials as Array).size():
+			instance.set_surface_override_material(i, _scene_override.materials[i])
+	if collider != null and collider.get_child_count() > 0:
+		(collider.get_child(0) as CollisionShape3D).shape = _scene_override.shape
+	scene_objects = _scene_override.objects
+	scene_floor_faces = _scene_override.faces
+	_floor_grid_faces_size = -1
+	_scene_override = {}
 
 func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_key: String) -> void:
 	var location_key = _resolve_state_location_for_scene(result_data, scene_key)
@@ -1093,6 +1467,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	scene_cameras_by_name.clear()
 	scene_inspect_cameras = general_info.get("inspect_cameras", []) + timeblock_info.get("inspect_cameras", [])
 	_load_walker_boundary(general_info, timeblock_info)
+	_load_camera_bounds(general_info, timeblock_info)
 	inspect_noun = ""
 	_inspect_start = {}
 	_glide = {}
@@ -1103,6 +1478,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	_face_states.clear()
 	_npc_walks.clear()
 	_walk_anim_overrides.clear()
+	_moods.clear()
 	_ego_walking_anim = false
 	_active_noun = ""
 	_active_model = ""
@@ -1159,6 +1535,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	print("Scene entities: ego=%s actors=%d props=%d (missing models: %s)" % [ego_noun, spawned_actors, spawned_props, ", ".join(missing_props)])
 	_apply_init_anims(general_info, timeblock_info)
 	_setup_scene_fidgets(general_info, timeblock_info)
+	_blink_timers.clear()
 
 # Builds a .MOD mesh as a child of the world-space root and registers it with
 # GK3SceneObjects for ShowModel/HideModel and picking. Actors get their mesh
@@ -1912,6 +2289,7 @@ func _show_action_bar(noun: String, model_name: String) -> void:
 	var bar = _get_action_bar()
 	bar.set_meta("model_name", model_name)
 	bar.set_meta("topic_bar", false)
+	bar.set_meta("context", "")
 	bar.allow_dismiss = not scene_logic.api.verb_modal
 	# The camera captures the mouse; release it so the bar can be used.
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
@@ -1940,6 +2318,7 @@ func _show_topic_bar(noun: String) -> void:
 	var bar = _get_action_bar()
 	bar.set_meta("model_name", "")
 	bar.set_meta("topic_bar", true)
+	bar.set_meta("context", "")
 	bar.allow_dismiss = not scene_logic.api.verb_modal
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	bar.show_entries(entries, icons)
@@ -1962,6 +2341,7 @@ func _get_action_bar() -> GK3ActionBar:
 	layer.add_child(action_bar)
 	action_bar.entry_chosen.connect(_on_action_bar_entry)
 	action_bar.canceled.connect(func() -> void:
+		_topic_choice_callback = Callable()
 		if game_hud != null:
 			game_hud.clear_interaction_prompt()
 		# gengine OnActionBarCanceled: any dismissed bar ends the conversation.
@@ -1970,6 +2350,16 @@ func _get_action_bar() -> GK3ActionBar:
 	return action_bar
 
 func _on_action_bar_entry(entry: Dictionary) -> void:
+	if _on_inventory_bar_entry(entry):
+		return
+	if action_bar.get_meta("topic_bar", false) and _topic_choice_callback.is_valid():
+		var on_choice = _topic_choice_callback
+		_topic_choice_callback = Callable()
+		if game_hud != null:
+			game_hud.clear_interaction_prompt()
+		if entry.kind != GK3ActionBar.KIND_CANCEL:
+			on_choice.call(str(entry.verb))
+		return
 	if entry.kind == GK3ActionBar.KIND_INSPECT:
 		# Built-in buttons run as custom actions (gengine Scene::Interact).
 		var script_text = "wait UnInspect()" if entry.verb == "INSPECT_UNDO" else "wait InspectObject()"
@@ -2269,7 +2659,7 @@ func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, ex
 		return
 	var points = []
 	if walker_boundary != null:
-		var path = walker_boundary.find_path(_player_world_feet(), world_target)
+		var path = walker_boundary.find_path(_player_world_feet(), world_target, _walker_obstacles(ego_noun))
 		var world_points: PackedVector3Array = path.points
 		# The first node is where ego already stands.
 		for i in range(1, world_points.size()):
@@ -2426,11 +2816,18 @@ func _caption_label() -> Label:
 	label.add_theme_constant_override("outline_size", 6)
 	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	layer.add_child(label)
+	if ui_fonts != null:
+		ui_fonts.apply(label, GK3UIFonts.ROLE_CAPTION, _view_height(), _caption_speaker)
 	return label
 
-func _show_caption(text: String, _speaker := "") -> void:
+# The speaker picks the caption font/color (gengine CaptionsOverlay, FONTCOLOR.TXT).
+func _show_caption(text: String, speaker := "") -> void:
 	_caption_serial += 1
-	_caption_label().text = text
+	var label = _caption_label()
+	if speaker.to_upper() != _caption_speaker and ui_fonts != null:
+		_caption_speaker = speaker.to_upper()
+		ui_fonts.apply(label, GK3UIFonts.ROLE_CAPTION, _view_height(), _caption_speaker)
+	label.text = text
 
 # gengine FinishCaption: the caption stays briefly after its line ends.
 func _finish_caption(delay := 0.4) -> void:
@@ -2496,18 +2893,11 @@ func _face_for(noun: String) -> Dictionary:
 	_face_states[key] = state
 	return state
 
+# LIPSYNCH: the mouth layer is "<face>_<MOUTHnn>" (gengine LipSyncAnimNode).
 func _lip_sync(noun: String, mouth: String) -> void:
 	var face = _face_for(noun)
-	if face.is_empty():
-		return
-	var mouth_image: Image = asset_loader.get_cached_texture_image(current_result_data, "%s_%s.BMP" % [face.id, mouth.to_upper()])
-	if mouth_image == null:
-		return
-	var image: Image = (face.base as Image).duplicate()
-	var m = mouth_image.duplicate()
-	m.convert(Image.FORMAT_RGBA8)
-	image.blend_rect(m, Rect2i(Vector2i.ZERO, m.get_size()), face.offset)
-	(face.texture as ImageTexture).update(image)
+	if not face.is_empty():
+		_set_face_layer(noun, "M", "%s_%s" % [face.id, mouth.to_upper()])
 
 
 # ---- Model / scene textures (ANM MTEXTURES / STEXTURES) ----
@@ -2653,6 +3043,13 @@ func _on_animation_gk3_event(keyword: String, args: PackedStringArray, params: D
 		"LIPSYNCH":
 			if args.size() >= 2:
 				_lip_sync(args[0], args[1])
+		"FACETEX":
+			# frame, FACETEX, actor, texture, element (H/E/M) (gengine FaceTexAnimNode)
+			if args.size() >= 3:
+				_set_face_layer(args[0], args[2].substr(0, 1).to_upper(), args[1])
+		"UNFACETEX":
+			if args.size() >= 2:
+				_set_face_layer(args[0], args[1].substr(0, 1).to_upper(), "")
 		"SPEAKER", "CAPTION", "SPEAKERCAPTION", "DIALOGUECUE", "DIALOGUE":
 			_get_dialogue_manager().on_gk3_event(keyword, args, params)
 
@@ -2670,13 +3067,32 @@ func _on_speaker_changed(old_speaker: String, new_speaker: String, uses_fidgets:
 
 func _face_reset(noun: String) -> void:
 	var face = _face_states.get(noun.to_upper(), {})
-	if not face.is_empty():
-		(face.texture as ImageTexture).update(face.base)
+	if not face.is_empty() and face.get("layers", {}).has("M"):
+		_set_face_layer(noun, "M", "")
 
 # gengine DialogueManager::SetConversation / EndConversation: participants
 # (SIF [LISTENERS]) switch to the conversation's talk/listen fidgets and listen;
 # ending restores their fidgets and idles them.
-func _on_conversation_changed(conversation: String) -> void:
+func _on_conversation_changed(conversation: String, done := Callable()) -> void:
+	# Enter/exit anims of the participants (SIF [LISTENERS] enter=/exit=); the
+	# Sheep caller waits for them (gengine DialogueManager conversation anims).
+	var anims = []
+	var key = "exit" if conversation == "" else "enter"
+	var lookup = _active_conversation if conversation == "" else conversation
+	for entry in scene_conversations:
+		if str(entry.get("dialogue", "")).nocasecmp_to(lookup) == 0 and str(entry.get(key, "")) != "":
+			anims.append(str(entry[key]))
+	if anims.is_empty():
+		if done.is_valid():
+			done.call()
+	else:
+		var remaining = [anims.size()]
+		for anim in anims:
+			# A missing anim calls finish right away (GK3Animator.start).
+			_get_animator().start(anim, { "finish": func() -> void:
+				remaining[0] -= 1
+				if remaining[0] == 0 and done.is_valid():
+					done.call() })
 	if conversation == "":
 		if _active_conversation != "":
 			_conversation_camera(_active_conversation, false)
@@ -2796,7 +3212,7 @@ func _walk_actor(noun: String, world_target: Vector3, done := Callable(), headin
 	var model_name = _model_name_of(node)
 	var points = []
 	if walker_boundary != null:
-		var path = walker_boundary.find_path(node.position, world_target)
+		var path = walker_boundary.find_path(node.position, world_target, _walker_obstacles(key))
 		var world_points: PackedVector3Array = path.points
 		for i in range(1, world_points.size()):
 			points.append(Vector3(world_points[i].x, node.position.y, world_points[i].z))
@@ -2891,6 +3307,8 @@ func _run_timeblock_change(new_timeblock: String, done: Callable) -> void:
 	if changing_timeblock:
 		return
 	changing_timeblock = true
+	_timeblock_flow_id += 1
+	var flow = _timeblock_flow_id
 	var old_timeblock = start_timeblock
 	var location = str(scene_logic.progress.get_location()) if scene_logic.progress != null else current_scene_key
 	if location == "":
@@ -2906,12 +3324,22 @@ func _run_timeblock_change(new_timeblock: String, done: Callable) -> void:
 	if music != null:
 		music.stop()
 	await _play_movie(old_timeblock + "end")
+	if flow != _timeblock_flow_id:
+		return
+	# New timeblock now (the card shows it); still "changing" until Continue, so a
+	# save made on the card reloads to the card (gengine LoadInternal).
 	if scene_logic.progress != null:
-		scene_logic.progress.end_timeblock_change(new_timeblock.to_upper())
+		scene_logic.progress.set_timeblock(new_timeblock.to_upper())
 	var screen = _get_timeblock_screen()
 	screen.show_timeblock(new_timeblock)
 	await screen.continued
+	if flow != _timeblock_flow_id:
+		return   # a save was loaded from the card
+	if scene_logic.progress != null:
+		scene_logic.progress.end_timeblock_change(new_timeblock.to_upper())
 	await _play_movie(new_timeblock + "begin")
+	if flow != _timeblock_flow_id:
+		return
 	changing_timeblock = false
 	_change_scene(location.to_upper(), new_timeblock.to_upper(), done)
 
@@ -2930,6 +3358,8 @@ func _get_timeblock_screen() -> GK3TimeblockScreen:
 			return ""
 		return asset_loader.read_asset(current_result_data, asset).get_string_from_ascii()
 	screen.play_sound = func(sound: String) -> void: _play_sound(sound)
+	screen.save_available = true
+	screen.save_pressed.connect(open_save_screen)
 	layer.add_child(screen)
 	return screen
 
@@ -2978,6 +3408,1293 @@ func _play_movie(movie_name: String) -> void:
 		await get_tree().process_frame
 	player.stop()
 	layer.queue_free()
+
+# ---- Remaining scene sysfuncs (queries, moods, soundtracks, screens, ...) ----
+
+# Sheep scene queries (gengine SheepAPI_Scene: DoesActorExist, DoesModelExist,
+# IsActorNear, IsWalkingActorNear).
+func _scene_query(kind: String, args: Array) -> Variant:
+	match kind:
+		"actor_exists":
+			var noun = str(args[0]).to_upper()
+			return noun == ego_noun or scene_actor_nodes.has(noun)
+		"model_exists":
+			var model = str(args[0])
+			if scene_objects != null and (scene_objects.has_object(model) or scene_objects._boxes.has(model.to_lower())):
+				return true
+			return ego_model_name != "" and GK3Animator.model_key(model) == ego_model_name
+		"actor_near", "walking_actor_near":
+			var entry = scene_positions.get(_normalize_position_label(str(args[1])), {})
+			if entry.is_empty():
+				return false
+			var noun = str(args[0]).to_upper()
+			var position = _noun_world_position(noun)
+			if kind == "walking_actor_near":
+				# gengine uses the walk destination (where the actor will end up).
+				if noun == ego_noun and player_body != null and player_body.is_walking():
+					var goal = player_body._waypoints.back() if not player_body._waypoints.is_empty() else player_body._target_position
+					var bsp_node = get_node_or_null("BSPPreview") as Node3D
+					if goal != null and bsp_node != null:
+						position = bsp_node.transform.affine_inverse() * (goal as Vector3)
+				elif _npc_walks.has(noun) and not (_npc_walks[noun].points as Array).is_empty():
+					position = _npc_walks[noun].points.back()
+			if position == null:
+				return false
+			var d = Vector2((position as Vector3).x - entry.pos.x, (position as Vector3).z - entry.pos.z).length()
+			return d < float(args[2])
+	return false
+
+func _on_scene_request(kind: String, args: Array, done: Callable) -> void:
+	match kind:
+		"set_mood":
+			_set_mood(str(args[0]), str(args[1]))
+		"clear_mood":
+			_clear_mood(str(args[0]))
+		"forced_camera_cuts":
+			# Cinematic cuts are always on here; the flag only matters with cinematics off.
+			forced_camera_cuts = bool(args[0])
+		"camera_boundaries":
+			camera_bounds_enabled = bool(args[0])
+		"camera_boundary_model":
+			_set_camera_block_model(str(args[0]), bool(args[1]))
+		"camera_cut_x":
+			# yaw/pitch in degrees + GK3 world position, like a SIF camera entry.
+			var camera_node = get_node_or_null("Camera3D") as Camera3D
+			if camera_node != null:
+				_apply_room_camera_view(camera_node, { "name": "X", "pos": Vector3(float(args[2]), float(args[3]), float(args[4])), "angle": "{%f, %f}" % [float(args[0]), float(args[1])] })
+		"camera_fov":
+			var camera_node = get_node_or_null("Camera3D") as Camera3D
+			if camera_node != null:
+				camera_node.fov = clamp(float(args[0]), 1.0, 179.0)
+		"model_lighting":
+			_set_model_lighting(str(args[0]), Color8(int(args[2]), int(args[3]), int(args[4])))
+		"model_shadow":
+			var mesh_instance = _model_mesh_instance(str(args[0]))
+			if mesh_instance != null:
+				mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if bool(args[1]) else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		"play_soundtrack":
+			_play_soundtrack(str(args[0]))
+		"stop_soundtrack":
+			_stop_soundtracks(str(args[0]))
+		"stop_all_soundtracks":
+			_stop_soundtracks()
+		"clear_region":
+			_clear_region(str(args[0]), int(args[1]), str(args[3]), done)
+			return
+		"movie":
+			await _play_movie(str(args[0]))
+		"death_screen":
+			_show_death_screen()
+		"finished_screen":
+			_show_finished_screen()
+		"binocs":
+			show_binocs()
+		"fingerprint":
+			show_fingerprint(str(args[0]))
+		"set_scene":
+			# SetScene(<current scene>) goes back to the scene's own BSP.
+			var target = str(args[0]).get_basename().to_upper()
+			if target == _resolve_scene_asset_name(current_result_data, current_scene_key).get_basename().to_upper():
+				_clear_scene_override()
+			else:
+				_override_scene_asset(str(args[0]))
+		"boundary_map":
+			if not current_result_data.is_empty():
+				_load_walker_boundary({ "boundary": { "texture": str(args[0]), "size": Vector2(float(args[1]), float(args[2])), "offset": Vector2(float(args[3]), float(args[4])) } }, {})
+		"unsupported_ui":
+			push_warning("%s is not implemented yet" % args[0])
+			if game_hud != null:
+				game_hud.show_interaction_prompt("(%s not available yet)" % args[0])
+	if done.is_valid():
+		done.call()
+
+func _model_mesh_instance(model_name: String) -> MeshInstance3D:
+	if ego_model_name != "" and GK3Animator.model_key(model_name) == ego_model_name and player_body != null:
+		return player_body.get_node_or_null("Body") as MeshInstance3D
+	var world_root = get_node_or_null("BSPPreview/SceneEntities")
+	if world_root != null:
+		for child in world_root.get_children():
+			if str(child.get_meta("model_name", "")).nocasecmp_to(model_name) == 0:
+				return child.get_node_or_null("Mesh") as MeshInstance3D
+	return null
+
+# gengine SetModelLighting / GKObject::SetFixedLightingColor: the model is lit
+# with a fixed color instead of the scene's lights.
+func _set_model_lighting(model_name: String, color: Color) -> void:
+	var mesh_instance = _model_mesh_instance(model_name)
+	if mesh_instance == null or mesh_instance.mesh == null:
+		return
+	var model = animator._models.get(GK3Animator.model_key(model_name)) if animator != null else null
+	for i in range(mesh_instance.mesh.get_surface_count()):
+		var material = mesh_instance.get_surface_override_material(i) if i < mesh_instance.get_surface_override_material_count() else null
+		if material == null:
+			material = mesh_instance.mesh.surface_get_material(i)
+		if material is StandardMaterial3D:
+			material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+			material.albedo_color = Color(min(color.r * 2.0, 1.0), min(color.g * 2.0, 1.0), min(color.b * 2.0, 1.0))
+	if model != null:
+		for material in model.rig.materials:
+			if material is StandardMaterial3D:
+				material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+				material.albedo_color = Color(min(color.r * 2.0, 1.0), min(color.g * 2.0, 1.0), min(color.b * 2.0, 1.0))
+
+# gengine Walker::WalkOutOfRegion: if the actor stands in the boundary region,
+# walk to the exit position; done once outside (or right away).
+func _clear_region(actor: String, region: int, exit_position: String, done: Callable) -> void:
+	var noun = actor.to_upper()
+	var position = _noun_world_position(noun)
+	if walker_boundary == null or position == null or walker_boundary.get_region_index(position) != region:
+		if done.is_valid():
+			done.call()
+		return
+	var entry = scene_positions.get(_normalize_position_label(exit_position), {})
+	if entry.is_empty():
+		if done.is_valid():
+			done.call()
+		return
+	_walk_actor(noun, entry.pos, done, _parse_heading(entry.get("heading", "")), true)
+
+
+# ---- Face moods and face textures (gengine FaceController) ----
+
+# SetMood: play "<face><mood>on" (and remember "...off" for ClearMood).
+func _set_mood(actor: String, mood: String) -> void:
+	var face_id = _face_id_for(actor)
+	if face_id == "":
+		return
+	var on_anim = face_id + mood + "on"
+	var off_anim = face_id + mood + "off"
+	var anim_player = _get_animator()
+	if anim_player.load_animation(on_anim) == null or anim_player.load_animation(off_anim) == null:
+		return
+	_moods[actor.to_upper()] = off_anim
+	anim_player.start(on_anim)
+
+func _clear_mood(actor: String) -> void:
+	var off_anim = str(_moods.get(actor.to_upper(), ""))
+	if off_anim == "":
+		return
+	_moods.erase(actor.to_upper())
+	_get_animator().start(off_anim)
+
+func _face_id_for(actor: String) -> String:
+	var key = actor.to_upper()
+	if key == ego_noun:
+		return ego_model_name.get_basename().to_upper()
+	var node = scene_actor_nodes.get(key)
+	return _model_name_of(node).get_basename().to_upper() if node != null and is_instance_valid(node) else ""
+
+# Face layers: M = mouth (lip sync, FACETEX ... M), E = eyelids, H = forehead,
+# blended onto the base face at the FACES.TXT offsets (gengine
+# FaceController::UpdateFaceTexture).
+func _set_face_layer(noun: String, element: String, texture_name: String) -> void:
+	var face = _face_for(noun)
+	if face.is_empty():
+		return
+	var layers: Dictionary = face.get("layers", {})
+	if texture_name == "":
+		layers.erase(element)
+	else:
+		# "tex/alpha" names: the first part is the texture (alpha comes from magenta keying).
+		var image: Image = asset_loader.get_cached_texture_image(current_result_data, "%s.BMP" % texture_name.split("/")[0].to_upper())
+		if image == null:
+			image = asset_loader.get_cached_texture_image(current_result_data, "%s_%s.BMP" % [face.id, texture_name.split("/")[0].to_upper()])
+		if image == null:
+			return
+		var copy = image.duplicate()
+		copy.convert(Image.FORMAT_RGBA8)
+		layers[element] = copy
+	face["layers"] = layers
+	var composed: Image = (face.base as Image).duplicate()
+	var config = _face_configs().get(face.id, {})
+	for layer_element in ["H", "E", "M"]:
+		if not layers.has(layer_element):
+			continue
+		var key = { "M": "mouth offset", "E": "eyelids offset", "H": "forehead offset" }[layer_element]
+		var parts = str(config.get(key, "0,0")).split(",")
+		var offset = Vector2i(int(parts[0].to_int()), int(parts[1].to_int()) if parts.size() > 1 else 0)
+		var layer: Image = layers[layer_element]
+		composed.blend_rect(layer, Rect2i(Vector2i.ZERO, layer.get_size()), offset)
+	(face.texture as ImageTexture).update(composed)
+
+
+# ---- Soundtracks (Sheep PlaySoundTrack; simplified gengine SoundtrackPlayer) ----
+
+# Plays a .STK soundtrack's sounds one after another, looping.
+func _play_soundtrack(soundtrack_name: String) -> void:
+	var asset = soundtrack_name if soundtrack_name.get_extension() != "" else soundtrack_name + ".STK"
+	if asset_loader.find_asset(current_result_data, asset).is_empty():
+		push_warning("Soundtrack %s not found" % asset)
+		return
+	_stop_soundtracks(soundtrack_name)
+	var info = asset_loader.decode_gk3_soundtrack(asset_loader.read_asset(current_result_data, asset))
+	var sounds: Array = info.get("sounds", [])
+	if sounds.is_empty():
+		return
+	var player = AudioStreamPlayer.new()
+	player.name = "Soundtrack_" + soundtrack_name.get_basename().to_upper()
+	player.set_meta("sounds", sounds)
+	player.set_meta("index", 0)
+	player.add_to_group("gk3_soundtracks")
+	player.volume_db = -6.0
+	add_child(player)
+	var advance = func() -> void:
+		var list: Array = player.get_meta("sounds")
+		for _attempt in list.size():
+			var index = int(player.get_meta("index"))
+			player.set_meta("index", (index + 1) % list.size())
+			var stream = _sound_stream(str(list[index]))
+			if stream != null:
+				player.stream = stream
+				player.play()
+				return
+	player.finished.connect(advance)
+	advance.call()
+
+func _stop_soundtracks(soundtrack_name := "") -> void:
+	for player in get_tree().get_nodes_in_group("gk3_soundtracks"):
+		if soundtrack_name == "" or player.name == "Soundtrack_" + soundtrack_name.get_basename().to_upper():
+			player.stop()
+			player.queue_free()
+
+
+# ---- Death / finished screens (gengine DeathScreen / FinishedScreen) ----
+
+# A 640x480 image screen scaled to fit; buttons = [{ prefix, x (from bottom
+# center), callback, disabled }].
+func _image_screen(screen_name: String, background: String, buttons: Array) -> Control:
+	var layer = CanvasLayer.new()
+	layer.name = screen_name
+	layer.layer = 35
+	add_child(layer)
+	var root = Control.new()
+	root.set_anchors_preset(Control.PRESET_FULL_RECT)
+	root.mouse_filter = Control.MOUSE_FILTER_STOP
+	layer.add_child(root)
+	var black = ColorRect.new()
+	black.color = Color.BLACK
+	black.set_anchors_preset(Control.PRESET_FULL_RECT)
+	black.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(black)
+	var canvas = Control.new()
+	canvas.size = Vector2(640, 480)
+	canvas.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(canvas)
+	var bg = TextureRect.new()
+	bg.texture = _texture_by_name(background)
+	bg.size = Vector2(640, 480)
+	bg.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	canvas.add_child(bg)
+	for spec in buttons:
+		var button = TextureButton.new()
+		button.texture_normal = _texture_by_name(spec.prefix + "_N")
+		button.texture_hover = _texture_by_name(spec.prefix + "_H")
+		button.texture_pressed = _texture_by_name(spec.prefix + "_D")
+		button.texture_disabled = _texture_by_name(spec.prefix + "_X")
+		var s = button.texture_normal.get_size() if button.texture_normal != null else Vector2(80, 30)
+		button.size = s
+		button.position = Vector2(320 + float(spec.x) - s.x * 0.5, 480 - 24 - s.y)
+		button.disabled = spec.get("disabled", false)
+		button.pressed.connect(spec.callback)
+		canvas.add_child(button)
+	var fit = func() -> void:
+		var view = get_viewport().get_visible_rect().size
+		var sc = min(view.x / 640.0, view.y / 480.0)
+		canvas.scale = Vector2(sc, sc)
+		canvas.position = (view - Vector2(640, 480) * sc) * 0.5
+	fit.call()
+	get_viewport().size_changed.connect(fit)
+	return root
+
+func _show_death_screen() -> void:
+	if get_node_or_null("DeathScreen") != null:
+		return
+	_play_sound("TEMPLEDEATHTAG.WAV")
+	var location = str(scene_logic.progress.get_location()) if scene_logic != null and scene_logic.progress != null else current_scene_key
+	_image_screen("DeathScreen", "DEATHSCREEN", [
+		{ "prefix": "DS_RTRY", "x": -98, "callback": func() -> void:
+			var screen = get_node_or_null("DeathScreen")
+			if screen != null:
+				screen.queue_free()
+			# Scenes can react to Retry with "<location>:PostDeath$" (gengine DeathScreen).
+			scene_logic.actions.execute_custom_action("SHEEP_COMMAND", "NONE", "NONE", "wait CallSheep(\"%s\", \"PostDeath$\")" % location) },
+		{ "prefix": "DS_REST", "x": 0, "callback": open_load_screen, "disabled": GK3SaveManager.list_saves().is_empty() },
+		{ "prefix": "DS_QUIT", "x": 98, "callback": func() -> void: get_tree().quit() },
+	])
+
+func _show_finished_screen() -> void:
+	var root = _image_screen("FinishedScreen", "FINISHED", [])
+	# Any input quits (gengine FinishedScreen).
+	root.gui_input.connect(func(event: InputEvent) -> void:
+		if (event is InputEventMouseButton or event is InputEventKey) and event.is_pressed():
+			get_tree().quit())
+
+# ---- Inventory screens (gengine InventoryManager, InventoryScreen, InventoryInspectScreen) ----
+
+func _inventory_node() -> Node:
+	if scene_logic != null and scene_logic.inventory != null:
+		return scene_logic.inventory
+	return get_node_or_null("/root/InventoryManager")
+
+func _ego_name() -> String:
+	return str(scene_logic.progress.get_ego()) if scene_logic != null and scene_logic.progress != null else "GABRIEL"
+
+func _ui_image(asset: String) -> Image:
+	if asset_loader == null or asset_loader.find_asset(current_result_data, asset).is_empty():
+		return null
+	return asset_loader.get_cached_texture_image(current_result_data, asset)
+
+# An item's texture by kind (gengine GetInventoryItem*Texture). Kinds:
+# - "list": <prefix>9 or <prefix>_9, with alpha taken from the red channel
+#   of <prefix>9_OP (Texture::ApplyAlphaChannel on a palettized mask).
+# - "icon": <prefix>3 or <prefix>_3.
+# - "closeup": <prefix>6, <prefix>6_ALPHA or <prefix>_6_ALPHA.
+func _inventory_item_texture(item: String, kind: String) -> Texture2D:
+	var key = kind + ":" + item.to_upper()
+	if _inventory_texture_cache.has(key):
+		return _inventory_texture_cache[key]
+	var inventory = _inventory_node()
+	var prefix = (str(inventory.get_texture_prefix(item)) if inventory != null and inventory.has_method("get_texture_prefix") else item).to_upper()
+	var suffixes = { "list": ["9", "_9"], "icon": ["3", "_3"], "closeup": ["6", "6_ALPHA", "_6_ALPHA"] }.get(kind, [])
+	var image: Image = null
+	for suffix in suffixes:
+		image = _ui_image(prefix + suffix + ".BMP")
+		if image != null:
+			break
+	if image != null and kind == "list":
+		for mask_name in [prefix + "9_OP.BMP", prefix + "_9_OP.BMP"]:
+			var mask = _ui_image(mask_name)
+			if mask == null or mask.get_size() != image.get_size():
+				continue
+			image = image.duplicate()
+			image.convert(Image.FORMAT_RGBA8)
+			for y in image.get_height():
+				for x in image.get_width():
+					var c = image.get_pixel(x, y)
+					c.a = mask.get_pixel(x, y).r
+					image.set_pixel(x, y, c)
+			break
+	var texture: Texture2D = ImageTexture.create_from_image(image) if image != null else null
+	_inventory_texture_cache[key] = texture
+	return texture
+
+func _get_inventory_screen() -> GK3InventoryScreen:
+	var screen = get_node_or_null("InventoryLayer/InventoryScreen") as GK3InventoryScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "InventoryLayer"
+	layer.layer = 15   # below the action bar (20)
+	add_child(layer)
+	screen = GK3InventoryScreen.new()
+	screen.item_texture_loader = func(item: String) -> Texture2D: return _inventory_item_texture(item, "list")
+	screen.texture_loader = _texture_by_name
+	screen.can_exit = func() -> bool: return _can_exit_inventory_screens() and not _get_inventory_inspect_screen().is_showing()
+	screen.item_clicked.connect(func(item: String) -> void: _show_inventory_bar(item, false))
+	screen.closed.connect(_on_inventory_screens_changed)
+	layer.add_child(screen)
+	return screen
+
+func _get_inventory_inspect_screen() -> GK3InventoryInspectScreen:
+	var screen = get_node_or_null("InventoryInspectLayer/InventoryInspectScreen") as GK3InventoryInspectScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "InventoryInspectLayer"
+	layer.layer = 16
+	add_child(layer)
+	screen = GK3InventoryInspectScreen.new()
+	screen.texture_loader = _texture_by_name
+	screen.can_exit = _can_exit_inventory_screens
+	screen.clicked.connect(func(noun: String) -> void: _show_inventory_bar(noun, true))
+	screen.closed.connect(_on_inventory_screens_changed)
+	layer.add_child(screen)
+	return screen
+
+# gengine GK3UI::CanExitScreen: not while an action plays or a bar is up.
+func _can_exit_inventory_screens() -> bool:
+	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
+		return false
+	return action_bar == null or not action_bar.is_showing()
+
+func is_inventory_showing() -> bool:
+	var screen = get_node_or_null("InventoryLayer/InventoryScreen")
+	return screen != null and screen.is_showing()
+
+func is_inventory_inspect_showing() -> bool:
+	var screen = get_node_or_null("InventoryInspectLayer/InventoryInspectScreen")
+	return screen != null and screen.is_showing()
+
+func show_inventory() -> void:
+	var inventory = _inventory_node()
+	if inventory == null:
+		return
+	var ego = _ego_name()
+	_get_inventory_screen().show_inventory(ego, inventory.get_items_for(ego), str(inventory.get_active_item_for(ego)))
+	_on_inventory_screens_changed()
+
+# gengine SheepAPI HideInventory: a close-up above the inventory closes first.
+func hide_inventory() -> void:
+	if is_inventory_showing() and is_inventory_inspect_showing():
+		_get_inventory_inspect_screen().hide_inspect()
+	if is_inventory_showing():
+		_get_inventory_screen().hide_inventory()
+
+# "" = the ego's active item (gengine InventoryManager::InventoryInspect()).
+func inventory_inspect(item: String) -> void:
+	var inventory = _inventory_node()
+	if inventory == null:
+		return
+	var ego = _ego_name()
+	if item == "":
+		item = str(inventory.get_active_item_for(ego))
+	if item == "":
+		return
+	var get_flag = func(flag: String) -> bool: return scene_logic != null and scene_logic.progress != null and bool(scene_logic.progress.get_flag(flag))
+	_get_inventory_inspect_screen().show_item(item, _inventory_item_texture(item, "closeup"), inventory.has_item_for(ego, item), get_flag)
+	_on_inventory_screens_changed()
+
+func inventory_uninspect() -> void:
+	if is_inventory_inspect_showing():
+		_get_inventory_inspect_screen().hide_inspect()
+
+# Sheep IsTopLayerInventory and the action bar's PICKUP filtering follow this.
+func _on_inventory_screens_changed() -> void:
+	if scene_logic != null and scene_logic.api != null:
+		scene_logic.api.inventory_showing = is_inventory_showing() or is_inventory_inspect_showing()
+	var showing = is_inventory_showing() or is_inventory_inspect_showing()
+	if showing:
+		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	# The full-screen layers replace the HUD (the original has none there).
+	if game_hud != null:
+		game_hud.visible = not showing
+
+# Items can come and go while the grid is up (combining, eating the candy).
+func _on_inventory_contents_changed() -> void:
+	if is_inventory_showing():
+		var inventory = _inventory_node()
+		var ego = _ego_name()
+		_get_inventory_screen().refresh(inventory.get_items_for(ego), str(inventory.get_active_item_for(ego)))
+	if game_hud != null and game_hud.has_method("refresh_active_item"):
+		game_hud.refresh_active_item()
+
+# An inventory item's action bar (grid or close-up): the item's NVC verbs, the
+# active item, CANCEL, plus PICKUP/INSPECT/INSPECT_UNDO (with_inventory_verbs).
+func _show_inventory_bar(noun: String, closeup: bool) -> void:
+	if scene_logic == null or not scene_logic.is_ready():
+		return
+	var inventory = _inventory_node()
+	var ego = _ego_name()
+	var active_item = str(inventory.get_active_item_for(ego)) if inventory != null else ""
+	var inventory_action = {}
+	if active_item != "":
+		inventory_action = scene_logic.actions.get_action(noun, GK3ActionBar.INVENTORY_VERB_OVERRIDES.get(active_item.to_upper(), active_item))
+	var grid_showing = is_inventory_showing()
+	var entries = GK3ActionBar.build_entries(scene_logic.actions.get_actions(noun), noun, grid_showing, active_item, inventory_action, scene_logic.api.verb_cancel_allowed)
+	# PICKUP makes the inspected item active (for LSR stanzas, the book itself).
+	var pickup_item = _get_inventory_inspect_screen().item if closeup else noun
+	entries = GK3ActionBar.with_inventory_verbs(entries, closeup, inventory != null and inventory.has_item_for(ego, pickup_item), grid_showing)
+	var icons = []
+	for entry in entries:
+		if entry.kind == GK3ActionBar.KIND_INVENTORY:
+			icons.append(scene_logic.verbs.get_inventory_icon(entry.verb))
+		else:
+			icons.append(scene_logic.verbs.get_verb_icon(entry.verb))
+	var bar = _get_action_bar()
+	bar.set_meta("model_name", "")
+	bar.set_meta("topic_bar", false)
+	bar.set_meta("context", "closeup" if closeup else "inventory")
+	bar.set_meta("noun", noun)
+	bar.set_meta("pickup_item", pickup_item)
+	bar.allow_dismiss = not scene_logic.api.verb_modal
+	bar.show_entries(entries, icons, get_viewport().get_mouse_position())
+	if game_hud != null:
+		game_hud.show_interaction_prompt(noun.capitalize())
+
+# Handles a chosen inventory/close-up bar entry; false if it isn't one.
+func _on_inventory_bar_entry(entry: Dictionary) -> bool:
+	var context = str(action_bar.get_meta("context", "")) if action_bar.has_meta("context") else ""
+	if context != "inventory" and context != "closeup":
+		return false
+	if game_hud != null:
+		game_hud.clear_interaction_prompt()
+	var noun = str(action_bar.get_meta("noun", ""))
+	match entry.kind:
+		GK3ActionBar.KIND_PICKUP:
+			_inventory_node().set_active_item_for(_ego_name(), str(action_bar.get_meta("pickup_item", noun)))
+			return true
+		GK3ActionBar.KIND_INV_INSPECT:
+			inventory_inspect(noun)
+			return true
+		GK3ActionBar.KIND_INV_UNINSPECT:
+			inventory_uninspect()
+			return true
+	var action: Dictionary = entry.get("action", {})
+	if action.is_empty():
+		return true
+	# Inventory actions run directly, without an approach (gengine ActionBar::Show
+	# with no execute callback).
+	var inspect_screen = _get_inventory_inspect_screen()
+	var inspected = inspect_screen.item
+	var from_inventory = inspect_screen.from_inventory
+	print("Inventory action: %s" % GK3ActionManager.describe(action))
+	scene_logic.actions.execute(action, func(_finished: Dictionary) -> void:
+		# The item may be gone afterwards (eating the candy): close its close-up.
+		if context == "closeup" and noun.nocasecmp_to(inspected) == 0 and is_inventory_showing() and from_inventory \
+				and not _inventory_node().has_item_for(_ego_name(), inspected):
+			inventory_uninspect())
+	return true
+
+# Some screen (other than the action bar) is on top of the scene.
+func _ui_screen_showing() -> bool:
+	var options = get_node_or_null("OptionsLayer/OptionsPanel")
+	if options != null and options.visible:
+		return true
+	if is_inventory_showing() or is_inventory_inspect_showing() or _ingame_menu_visible() or is_binocs_showing() or is_fingerprint_showing():
+		return true
+	var save_screen = get_node_or_null("SaveLoadLayer/SaveLoadScreen")
+	return save_screen != null and save_screen.visible
+
+# ---- Fingerprint kit (gengine FingerprintScreen; Sheep ShowFingerprintInterface) ----
+
+func _get_fingerprint_screen() -> GK3FingerprintScreen:
+	var screen = get_node_or_null("FingerprintLayer/FingerprintScreen") as GK3FingerprintScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "FingerprintLayer"
+	layer.layer = 17
+	add_child(layer)
+	screen = GK3FingerprintScreen.new()
+	screen.image_loader = func(texture_name: String) -> Image: return _ui_image(texture_name if texture_name.get_extension() != "" else texture_name + ".BMP")
+	screen.run_dialogue = func(plate: String, lines: int, done: Callable) -> void:
+		scene_logic.actions.execute_custom_action("", "", "", "wait StartDialogue(\"%s\", %d)" % [plate, lines], func(_a: Dictionary) -> void:
+			if done.is_valid():
+				done.call())
+	screen.show_topic_bar = func(noun: String, on_choice: Callable) -> void:
+		_topic_choice_callback = on_choice
+		_show_topic_bar(noun)
+	screen.set_cursor = _set_game_cursor
+	screen.get_flag = func(flag: String) -> bool: return bool(scene_logic.progress.get_flag(flag))
+	screen.set_flag = func(flag: String) -> void: scene_logic.progress.set_flag(flag)
+	screen.change_score = func(label: String) -> void: scene_logic.progress.change_score(label)
+	screen.add_item = func(item: String) -> void: _inventory_node().add_item_for(_ego_name(), item)
+	screen.get_var = func(var_name: String) -> int: return int(scene_logic.progress.get_game_variable(var_name))
+	screen.set_var = func(var_name: String, value: int) -> void: scene_logic.progress.set_game_variable(var_name, value)
+	screen.ego_name = _ego_name
+	screen.can_exit = _can_exit_inventory_screens
+	screen.closed.connect(func() -> void:
+		if game_hud != null:
+			game_hud.visible = true)
+	layer.add_child(screen)
+	return screen
+
+func is_fingerprint_showing() -> bool:
+	var screen = get_node_or_null("FingerprintLayer/FingerprintScreen")
+	return screen != null and screen.is_showing()
+
+func show_fingerprint(noun: String) -> void:
+	if scene_logic == null:
+		return
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if game_hud != null:
+		game_hud.visible = false
+	_get_fingerprint_screen().show_object(noun, str(scene_logic.progress.get_timeblock()))
+
+# Mouse cursor from a GK3 .CUR file ("Hotspot=x,y", "Sprite Name=<bmp>",
+# "Frame Count=n": frames side by side); "" restores the default cursor.
+func _set_game_cursor(cursor_name: String) -> void:
+	if cursor_name == "":
+		Input.set_custom_mouse_cursor(null)
+		return
+	var key = cursor_name.to_upper()
+	if not _cursor_cache.has(key):
+		var entry = null
+		var cur_asset = key + ".CUR"
+		if not asset_loader.find_asset(current_result_data, cur_asset).is_empty():
+			var fields = {}
+			for line in asset_loader.read_asset(current_result_data, cur_asset).get_string_from_ascii().split("\n"):
+				var eq = line.find("=")
+				if eq > 0 and not line.strip_edges().begins_with(";"):
+					fields[line.substr(0, eq).strip_edges().to_lower()] = line.substr(eq + 1).strip_edges()
+			var image = _ui_image(str(fields.get("sprite name", key)).to_upper() + ".BMP")
+			if image != null:
+				var frames = maxi(1, int(fields.get("frame count", "1")))
+				if frames > 1:
+					image = image.get_region(Rect2i(0, 0, image.get_width() / frames, image.get_height()))
+				var hotspot_parts = str(fields.get("hotspot", "0,0")).split(",")
+				var hotspot = Vector2(float(hotspot_parts[0]), float(hotspot_parts[1]) if hotspot_parts.size() > 1 else 0.0)
+				entry = { "texture": ImageTexture.create_from_image(image), "hotspot": hotspot }
+		_cursor_cache[key] = entry
+	var cursor = _cursor_cache[key]
+	if cursor == null:
+		Input.set_custom_mouse_cursor(null)
+	else:
+		Input.set_custom_mouse_cursor(cursor.texture, Input.CURSOR_ARROW, cursor.hotspot)
+
+# ---- Text fonts and scaling (GameSettings; GK3UIFonts) ----
+
+func _settings() -> Node:
+	return get_node_or_null("/root/GameSettings")
+
+func _setup_ui_fonts(result_data: Dictionary) -> void:
+	if ui_fonts != null:
+		return
+	ui_fonts = GK3UIFonts.new()
+	ui_fonts.settings = _settings()
+	ui_fonts.fon_loader = func(asset: String) -> PackedByteArray:
+		return asset_loader.read_asset(result_data, asset) if not asset_loader.find_asset(result_data, asset).is_empty() else PackedByteArray()
+	ui_fonts.image_loader = func(asset: String) -> Image: return asset_loader.get_raw_texture_image(result_data, asset)
+	ui_fonts.text_loader = func(asset: String) -> String:
+		return asset_loader.read_asset(result_data, asset).get_string_from_ascii() if not asset_loader.find_asset(result_data, asset).is_empty() else ""
+	var settings = _settings()
+	if settings != null:
+		settings.changed.connect(_apply_text_settings)
+	get_viewport().size_changed.connect(_apply_text_settings)
+	get_tree().node_added.connect(_on_ui_node_added)
+	_apply_text_settings()
+
+# Themes don't pass through Node3D/CanvasLayer parents, so each UI root (a
+# Control directly under the interpreter or one of its CanvasLayers) gets it.
+func _is_ui_root(node: Node) -> bool:
+	var parent = node.get_parent()
+	return node is Control and (parent == self or (parent is CanvasLayer and parent.get_parent() == self))
+
+func _on_ui_node_added(node: Node) -> void:
+	if _ui_theme != null and _is_ui_root(node):
+		(node as Control).theme = _ui_theme
+
+func _view_height() -> float:
+	return get_viewport().get_visible_rect().size.y
+
+# Applies the font style and text scale everywhere (also on window resize).
+func _apply_text_settings() -> void:
+	if ui_fonts == null:
+		return
+	var h = _view_height()
+	_ui_theme = ui_fonts.make_theme(h)
+	get_tree().root.theme = _ui_theme
+	for child in get_children():
+		var roots = child.get_children() if child is CanvasLayer else [child]
+		for node in roots:
+			if node is Control:
+				(node as Control).theme = _ui_theme
+	var caption = get_node_or_null("CaptionLayer/Caption") as Label
+	if caption != null:
+		ui_fonts.apply(caption, GK3UIFonts.ROLE_CAPTION, h, _caption_speaker)
+	var gps = get_node_or_null("GPSLayer/GPSOverlay")
+	if gps != null:
+		gps.refresh_style()
+	# Bitmap fonts stay crisp with nearest filtering.
+	var filter = CanvasItem.TEXTURE_FILTER_NEAREST if ui_fonts.original_style() else CanvasItem.TEXTURE_FILTER_PARENT_NODE
+	for path in ["GameHUD", "IngameMenu", "SaveLoadLayer/SaveLoadScreen", "OptionsLayer/OptionsPanel"]:
+		var node = get_node_or_null(path) as CanvasItem
+		if node != null:
+			node.texture_filter = filter
+	var options = get_node_or_null("OptionsLayer/OptionsPanel")
+	if options != null:
+		options.refresh_preview()
+
+func _get_options_panel() -> GK3OptionsPanel:
+	var panel = get_node_or_null("OptionsLayer/OptionsPanel") as GK3OptionsPanel
+	if panel != null:
+		return panel
+	var layer = CanvasLayer.new()
+	layer.name = "OptionsLayer"
+	layer.layer = 51
+	add_child(layer)
+	panel = GK3OptionsPanel.new()
+	panel.settings = _settings()
+	panel.style_preview = func(label: Label) -> void:
+		if ui_fonts != null:
+			ui_fonts.apply(label, GK3UIFonts.ROLE_CAPTION, _view_height(), "MOSELY")
+	layer.add_child(panel)
+	_apply_text_settings()
+	return panel
+
+func open_options() -> void:
+	_close_ingame_menu()
+	_get_options_panel().open()
+
+# ---- GPS (gengine GPSOverlay; scene functions LER/MCF/BEC on/off) ----
+
+func _get_gps_overlay() -> GK3GPSOverlay:
+	var overlay = get_node_or_null("GPSLayer/GPSOverlay") as GK3GPSOverlay
+	if overlay != null:
+		return overlay
+	var layer = CanvasLayer.new()
+	layer.name = "GPSLayer"
+	layer.layer = 12
+	add_child(layer)
+	overlay = GK3GPSOverlay.new()
+	overlay.texture_loader = _texture_by_name
+	overlay.style_label = func(label: Label, size_suffix: String) -> void:
+		if ui_fonts != null:
+			ui_fonts.apply(label, GK3UIFonts.ROLE_GPS, _view_height(), "", size_suffix)
+	if not asset_loader.find_asset(current_result_data, "GPS.TXT").is_empty():
+		overlay.data = GK3GPSOverlay.parse_gps(asset_loader.read_asset(current_result_data, "GPS.TXT").get_string_from_ascii())
+	layer.add_child(overlay)
+	return overlay
+
+func show_gps(location: String) -> void:
+	var overlay = _get_gps_overlay()
+	if not overlay.is_powered_on():
+		overlay.power_on(location)
+
+func hide_gps() -> void:
+	var overlay = get_node_or_null("GPSLayer/GPSOverlay")
+	if overlay != null:
+		overlay.power_off()
+
+func is_gps_on() -> bool:
+	var overlay = get_node_or_null("GPSLayer/GPSOverlay")
+	return overlay != null and overlay.is_powered_on()
+
+# ---- Binoculars (gengine BinocsOverlay; Sheep ShowBinocs) ----
+# The binoculars use the game camera. It rises 10000 units so only the sky
+# shows. The arrows turn the view (1 rad/s), and zooming in swaps in the
+# target's BSP (scene override) with its camera position and angle at 30 deg
+# FOV. BINOCS.SHP functions show/hide the actors there; the current scene's SIF
+# has already loaded them, hidden.
+
+const BINOCS_RAISE := 10000.0
+
+func _get_binocs_overlay() -> GK3BinocsOverlay:
+	var overlay = get_node_or_null("BinocsLayer/BinocsOverlay") as GK3BinocsOverlay
+	if overlay != null:
+		return overlay
+	var layer = CanvasLayer.new()
+	layer.name = "BinocsLayer"
+	layer.layer = 14
+	add_child(layer)
+	overlay = GK3BinocsOverlay.new()
+	overlay.texture_loader = _texture_by_name
+	overlay.zoom_in_pressed.connect(_binocs_zoom_in)
+	overlay.zoom_out_pressed.connect(_binocs_zoom_out)
+	overlay.exit_pressed.connect(hide_binocs)
+	layer.add_child(overlay)
+	return overlay
+
+func is_binocs_showing() -> bool:
+	return not _binocs.is_empty()
+
+func _binocs_use_cases() -> Dictionary:
+	if _binocs_use_case_cache.is_empty() and not asset_loader.find_asset(current_result_data, "BINOCS.TXT").is_empty():
+		_binocs_use_case_cache = GK3BinocsOverlay.parse_use_cases(asset_loader.read_asset(current_result_data, "BINOCS.TXT").get_string_from_ascii())
+	return _binocs_use_case_cache
+
+# gengine BinocsOverlay::Show: the view starts at the camera's current angle,
+# whichever way the ego faces.
+func show_binocs() -> void:
+	if is_binocs_showing():
+		return
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if camera_node == null or scene_logic == null:
+		return
+	var location = str(scene_logic.progress.get_location()).to_upper()
+	var key = location + str(scene_logic.progress.get_timeblock()).to_upper()
+	var use_case: Dictionary = _binocs_use_cases().get(key, {})
+	if use_case.is_empty():
+		push_error("ShowBinocs: no BINOCS.TXT use case for %s" % key)
+		return
+	camera_node.position.y += BINOCS_RAISE * _get_bsp_preview_scale()
+	_binocs = {
+		"location": location, "use_case": use_case,
+		"angle": Vector2(PI - camera_yaw, -camera_pitch),   # GK3 camera angle (yaw, pitch)
+		"out_pos": Vector3.ZERO, "fov": camera_node.fov, "zoom": "", "limits": [Vector2.ZERO, Vector2.ZERO],
+	}
+	_get_binocs_overlay().open()
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if game_hud != null:
+		game_hud.visible = false
+
+# gengine BinocsOverlay::Hide: back down; the camera keeps the binoculars' angle.
+# The put-away anim plays as a (skippable) action.
+func hide_binocs(play_anim := true) -> void:
+	if not is_binocs_showing():
+		return
+	if _get_binocs_overlay().zoomed_in:
+		_binocs_zoom_out()
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if camera_node != null:
+		camera_node.position.y -= BINOCS_RAISE * _get_bsp_preview_scale()
+	var anim = str(_binocs.use_case.get("anim", ""))
+	_binocs = {}
+	_get_binocs_overlay().close()
+	if game_hud != null:
+		game_hud.visible = true
+	if play_anim and anim != "" and scene_logic != null:
+		scene_logic.actions.execute_custom_action("", "", "", "wait StartAnimation(\"%s\")" % anim)
+
+func _update_binocs(delta: float) -> void:
+	var overlay = _get_binocs_overlay()
+	var angle: Vector2 = _binocs.angle + overlay.get_arrow_direction() * delta
+	if overlay.zoomed_in:
+		angle = angle.clamp(_binocs.limits[0], _binocs.limits[1])
+	else:
+		angle.y = clampf(angle.y, GK3BinocsOverlay.PITCH_MIN, GK3BinocsOverlay.PITCH_MAX)
+		_binocs.zoom = GK3BinocsOverlay.zoom_target(_binocs.location, angle, _binocs.use_case)
+		overlay.set_can_zoom_in(_binocs.zoom != "")
+	_binocs.angle = angle
+	camera_yaw = PI - angle.x
+	camera_pitch = -angle.y
+	_apply_camera_rotation()
+
+func _binocs_zoom_in() -> void:
+	if not is_binocs_showing() or str(_binocs.zoom) == "":
+		return
+	var code = str(_binocs.zoom)
+	var entry: Dictionary = _binocs.use_case.zooms.get(code, {})
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if entry.is_empty() or camera_node == null:
+		return
+	_binocs.out_angle = _binocs.angle
+	_binocs.out_pos = camera_node.position
+	_override_scene_asset(str(entry.scene))
+	camera_node.position = _transform_to_preview_space(entry.pos)
+	var angle = Vector2(deg_to_rad(entry.angle.x), deg_to_rad(entry.angle.y))
+	_binocs.angle = angle
+	_binocs.limits = [angle - GK3BinocsOverlay.ZOOMED_IN_RANGE, angle + GK3BinocsOverlay.ZOOMED_IN_RANGE]
+	_binocs.fov = camera_node.fov
+	camera_node.fov = GK3BinocsOverlay.ZOOMED_IN_FOV
+	camera_yaw = PI - angle.x
+	camera_pitch = -angle.y
+	_apply_camera_rotation()
+	_get_binocs_overlay().set_zoomed_in(true)
+	# A previous zoom's enter script still running finishes first (gengine
+	# fast-forwards it); then "<loc>all<code>ent$" if BINOCS.SHP has it, then ENTERSHEEP.
+	var vm = scene_logic.api.vm
+	var script = scene_logic.api.load_script("BINOCS.SHP")
+	if script == null:
+		return
+	var enter = str(entry.enter)
+	var run_enter = func() -> void:
+		if enter != "" and vm._resolve_function_name(script, enter) != "":
+			vm.execute(script, enter)
+	var all_function = "%sall%sent$" % [_binocs.location, code]
+	if vm._resolve_function_name(script, all_function) != "":
+		vm.execute(script, all_function, run_enter)
+	else:
+		run_enter.call()
+
+func _binocs_zoom_out() -> void:
+	if not is_binocs_showing() or not _get_binocs_overlay().zoomed_in:
+		return
+	var code = str(_binocs.zoom)
+	var entry: Dictionary = _binocs.use_case.zooms.get(code, {})
+	_clear_scene_override()
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if camera_node != null:
+		camera_node.position = _binocs.out_pos
+		camera_node.fov = float(_binocs.fov)
+	_binocs.angle = _binocs.get("out_angle", _binocs.angle)
+	camera_yaw = PI - _binocs.angle.x
+	camera_pitch = -_binocs.angle.y
+	_apply_camera_rotation()
+	_get_binocs_overlay().set_zoomed_in(false)
+	var script = scene_logic.api.load_script("BINOCS.SHP")
+	var exit_function = str(entry.get("exit", ""))
+	if script != null and exit_function != "" and scene_logic.api.vm._resolve_function_name(script, exit_function) != "":
+		scene_logic.api.vm.execute(script, exit_function)
+
+# ---- Save / load (gengine SaveManager + Scene::OnPersist + SheepVM::OnPersist) ----
+
+func can_save_now() -> bool:
+	# gengine: no saving during actions or with the action bar up; the
+	# timeblock card is the one screen with a Save button.
+	if scene_logic == null or not scene_logic.is_ready():
+		return false
+	if changing_timeblock:
+		return _get_timeblock_screen().is_showing()
+	if is_binocs_showing() or is_fingerprint_showing():
+		return false
+	if scene_logic.actions.is_action_playing() or (action_bar != null and action_bar.is_showing()):
+		return false
+	return player_body != null
+
+func save_game(path: String, description: String, quick := false) -> bool:
+	if not can_save_now():
+		_hud_prompt("Can't save right now")
+		return false
+	var state = {
+		"progress": scene_logic.progress.get_state(),
+		"inventory": scene_logic.inventory.get_state() if scene_logic.inventory != null else {},
+		"actions": scene_logic.actions.get_state(),
+		"sheep": scene_logic.api.get_state(),
+		"scene": _capture_scene_state() if not changing_timeblock else {},
+	}
+	var screenshot = get_viewport().get_texture().get_image()
+	var header = GK3SaveManager.make_header(description, state.progress, screenshot, quick, scene_logic.progress.get_max_score())
+	if not GK3SaveManager.write(path, header, state):
+		_hud_prompt("Saving failed")
+		return false
+	print("Saved %s (%s, %s %s)" % [path, description, header.location, header.timeblock])
+	_hud_prompt("Game saved")
+	return true
+
+func _hud_prompt(text: String) -> void:
+	if game_hud != null:
+		game_hud.show_interaction_prompt(text)
+
+func _capture_scene_state() -> Dictionary:
+	var actors = {}
+	for noun in scene_actor_nodes:
+		var node = scene_actor_nodes[noun]
+		if node != null and is_instance_valid(node):
+			actors[noun] = { "pos": node.position, "yaw": node.rotation.y, "visible": node.visible }
+	var boxes = {}
+	if scene_objects != null:
+		for key in scene_objects._boxes:
+			boxes[key] = bool(scene_objects._boxes[key].visible)
+	var fidget_state = {}
+	for noun in fidgets:
+		fidget_state[noun] = { "slots": fidgets[noun].slots.duplicate(), "active": fidgets[noun].active }
+	var models = {}
+	if animator != null:
+		for key in animator._models:
+			var model = animator._models[key]
+			if model == null:
+				continue
+			var meshes = []
+			for mesh_block in model.rig.meshes:
+				var subs = []
+				for sub in mesh_block.submeshes:
+					subs.append(sub.positions)
+				meshes.append({ "transform": mesh_block.transform, "positions": subs })
+			models[key] = { "model_world": model.model_world, "meshes": meshes }
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	var soundtracks = []
+	for player in get_tree().get_nodes_in_group("gk3_soundtracks"):
+		soundtracks.append(str(player.name).trim_prefix("Soundtrack_"))
+	return {
+		"location": current_scene_key, "timeblock": start_timeblock,
+		"ego": { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) } if player_body != null else {},
+		"actors": actors,
+		"objects": { "states": scene_objects._states.duplicate(true) if scene_objects != null else {}, "undrawn": scene_objects._undrawn.duplicate() if scene_objects != null else {}, "boxes": boxes },
+		"boundary": { "regions": walker_boundary.unwalkable_regions.duplicate(), "rects": walker_boundary.unwalkable_rects.duplicate() } if walker_boundary != null else {},
+		"fidgets": fidget_state, "walk_anims": _walk_anim_overrides.duplicate(true), "moods": _moods.duplicate(),
+		"conversation": { "active": _active_conversation, "saved": _conversation_saved.duplicate(true) },
+		"models": models,
+		"camera": { "pos": camera_node.position, "yaw": camera_yaw, "pitch": camera_pitch, "fov": camera_node.fov } if camera_node != null else {},
+		"soundtracks": soundtracks,
+		"scene_override": str(_scene_override.get("name", "")),
+		"gps": is_gps_on(),   # gengine GPSOverlay::OnPersist
+		"camera_bounds": { "enabled": camera_bounds_enabled, "blocks": _camera_block_models.keys() },   # GameCamera::OnPersist
+	}
+
+# gengine SaveManager::LoadInternal: restore progress, (timeblock card if saved
+# there,) reload the location without SCENE:ENTER, apply the scene state, then
+# restart blocked Sheep threads.
+func load_game(path: String) -> bool:
+	var state = GK3SaveManager.read_state(path)
+	if state.is_empty() or scene_logic == null or not scene_logic.is_ready():
+		_hud_prompt("Loading failed")
+		return false
+	print("Loading %s" % path)
+	# Cancel a timeblock flow in progress (loading from the card).
+	_timeblock_flow_id += 1
+	var flow = _timeblock_flow_id
+	changing_timeblock = false
+	var card = get_node_or_null("TimeblockLayer/TimeblockScreen")
+	if card != null:
+		card.visible = false
+	scene_logic.api.vm.stop_all()
+	hide_binocs(false)
+	if is_fingerprint_showing():
+		_get_fingerprint_screen().hide_screen()
+	inventory_uninspect()
+	hide_inventory()
+	_get_animator().reset()
+	_stop_sounds()
+	_stop_soundtracks()
+	_npc_walks.clear()
+	if action_bar != null:
+		action_bar.hide_bar(false)
+	for screen_name in ["DeathScreen", "FinishedScreen"]:
+		var screen = get_node_or_null(screen_name)
+		if screen != null:
+			screen.queue_free()
+	if player_body != null and is_instance_valid(player_body):
+		player_body.stop_walking()
+	scene_logic.progress.set_state(state.get("progress", {}))
+	if scene_logic.inventory != null:
+		scene_logic.inventory.set_state(state.get("inventory", {}))
+	scene_logic.actions.set_state(state.get("actions", {}))
+	scene_logic.api.set_state(state.get("sheep", {}))
+	var location = str(scene_logic.progress.get_location()).to_upper()
+	var timeblock = str(scene_logic.progress.get_timeblock()).to_upper()
+	if scene_logic.progress.is_changing_timeblock():
+		# Saved on the timeblock card: show it again, then start the timeblock.
+		changing_timeblock = true
+		var screen = _get_timeblock_screen()
+		screen.show_timeblock(timeblock, true)
+		await screen.continued
+		if flow != _timeblock_flow_id:
+			return true
+		await _play_movie(timeblock + "begin")
+		if flow != _timeblock_flow_id:
+			return true
+		changing_timeblock = false
+		scene_logic.progress.end_timeblock_change(timeblock)
+		_change_scene(location, timeblock, Callable())
+		return true
+	_pending_restore = state
+	start_timeblock = timeblock
+	current_scene_key = location
+	if scene_selector != null:
+		var index = available_scenes.find(location)
+		if index >= 0:
+			scene_selector.select(index)
+	_show_selected_scene(current_result_data, current_report_label)
+	return true
+
+# Called after the restored scene loaded (from _enter_scene_logic).
+func _apply_pending_restore() -> void:
+	var state = _pending_restore
+	_pending_restore = {}
+	var scene: Dictionary = state.get("scene", {})
+	# The scene load touched location state; put the saved progress back.
+	scene_logic.progress.set_state(state.get("progress", {}))
+	scene_logic.actions.set_state(state.get("actions", {}))
+	if not scene.is_empty():
+		_apply_scene_state(scene)
+	var threads = scene_logic.api.restore_threads(state.get("sheep", {}), func(source: String, script_name: String) -> SheepScript:
+		return scene_logic.compiler.compile(source, script_name))
+	print("Restored scene state (%d Sheep threads)" % threads)
+	_hud_prompt("Game restored")
+
+func _apply_scene_state(scene: Dictionary) -> void:
+	# Fidgets started by scene init must not fight the restored state.
+	for controller in fidgets.values():
+		controller.player.stop()
+	var ego: Dictionary = scene.get("ego", {})
+	if not ego.is_empty() and player_body != null:
+		player_body.position = _world_to_player_space(ego.pos)
+		_set_player_heading(float(ego.heading))
+		player_body.stop_walking()
+	for noun in scene.get("actors", {}):
+		var node = scene_actor_nodes.get(noun)
+		if node != null and is_instance_valid(node):
+			var a = scene.actors[noun]
+			node.position = a.pos
+			node.rotation = Vector3(0.0, float(a.yaw), 0.0)
+			node.visible = bool(a.visible)
+	# SetScene first: the saved object states belong to the BSP shown then.
+	if str(scene.get("scene_override", "")) != "":
+		_override_scene_asset(str(scene.scene_override))
+	var objects: Dictionary = scene.get("objects", {})
+	if scene_objects != null and not objects.is_empty():
+		for id in objects.get("states", {}):
+			scene_objects._states[id] = objects.states[id]
+		scene_objects._undrawn = (objects.get("undrawn", {}) as Dictionary).duplicate()
+		for key in objects.get("boxes", {}):
+			if scene_objects._boxes.has(key):
+				scene_objects.set_model_visible(key, bool(objects.boxes[key]))
+		scene_objects._update_mask()
+		_rebuild_bsp_collision()
+	var boundary: Dictionary = scene.get("boundary", {})
+	if walker_boundary != null and not boundary.is_empty():
+		walker_boundary.unwalkable_regions = (boundary.regions as Dictionary).duplicate()
+		walker_boundary.unwalkable_rects = (boundary.rects as Dictionary).duplicate()
+	_walk_anim_overrides = (scene.get("walk_anims", {}) as Dictionary).duplicate(true)
+	_moods = (scene.get("moods", {}) as Dictionary).duplicate()
+	var conversation: Dictionary = scene.get("conversation", {})
+	_active_conversation = str(conversation.get("active", ""))
+	_conversation_saved = (conversation.get("saved", {}) as Dictionary).duplicate(true)
+	# Model poses (gengine GKObject::OnPersist saves mesh transforms + vertices).
+	var anim_player = _get_animator()
+	for key in scene.get("models", {}):
+		var model = anim_player._model(key)
+		if model == null:
+			continue
+		var saved = scene.models[key]
+		var meshes: Array = saved.meshes
+		if meshes.size() == model.rig.meshes.size():
+			for m in meshes.size():
+				model.rig.meshes[m].transform = meshes[m].transform
+				var subs: Array = meshes[m].positions
+				if subs.size() == model.rig.meshes[m].submeshes.size():
+					for s in subs.size():
+						if (subs[s] as PackedVector3Array).size() == (model.rig.meshes[m].submeshes[s].positions as PackedVector3Array).size():
+							model.rig.meshes[m].submeshes[s].positions = subs[s]
+			model.rig.dirty = true
+		model.model_world = saved.model_world
+		model._commit()
+	for noun in scene.get("fidgets", {}):
+		var controller = fidgets.get(noun)
+		if controller == null:
+			continue
+		var f = scene.fidgets[noun]
+		controller.slots = (f.slots as Dictionary).duplicate()
+		controller.active = ""
+		if str(f.active) != "":
+			controller.start(str(f.active))
+	var cam: Dictionary = scene.get("camera", {})
+	var camera_node = get_node_or_null("Camera3D") as Camera3D
+	if camera_node != null and not cam.is_empty():
+		camera_node.position = cam.pos
+		camera_yaw = float(cam.yaw)
+		camera_pitch = float(cam.pitch)
+		camera_node.fov = float(cam.fov)
+		_apply_camera_rotation()
+	for soundtrack in scene.get("soundtracks", []):
+		_play_soundtrack(str(soundtrack))
+	var bounds: Dictionary = scene.get("camera_bounds", {})
+	if not bounds.is_empty():
+		camera_bounds_enabled = bool(bounds.get("enabled", true))
+		for model_name in bounds.get("blocks", []):
+			_set_camera_block_model(str(model_name), true)
+	if bool(scene.get("gps", false)):
+		show_gps(str(scene.get("location", current_scene_key)))
+
+func _get_save_load_screen() -> GK3SaveLoadScreen:
+	var screen = get_node_or_null("SaveLoadLayer/SaveLoadScreen") as GK3SaveLoadScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "SaveLoadLayer"
+	layer.layer = 50
+	add_child(layer)
+	screen = GK3SaveLoadScreen.new()
+	layer.add_child(screen)
+	screen.save_requested.connect(func(path: String, description: String) -> void: save_game(path, description))
+	screen.load_requested.connect(func(path: String) -> void: load_game(path))
+	return screen
+
+func open_save_screen() -> void:
+	if not can_save_now():
+		_hud_prompt("Can't save right now")
+		return
+	_close_ingame_menu()
+	_get_save_load_screen().open(GK3SaveLoadScreen.MODE_SAVE)
+
+func open_load_screen() -> void:
+	_close_ingame_menu()
+	_get_save_load_screen().open(GK3SaveLoadScreen.MODE_LOAD)
+
+# gengine SaveManager::HandleQuickSaveQuickLoad: F5 quick save, F6 quick load.
+func quick_save() -> void:
+	if changing_timeblock:
+		return
+	save_game(GK3SaveManager.quick_save_path(), "(Quick Save)", true)
+
+func quick_load() -> void:
+	if scene_logic != null and (scene_logic.actions.is_action_playing() or (action_bar != null and action_bar.is_showing())):
+		return
+	if FileAccess.file_exists(GK3SaveManager.quick_save_path()):
+		load_game(GK3SaveManager.quick_save_path())
+
+# ---- Scene functions, walker obstacles, blinks ----
+
+# Positions of every walker except `noun` (gengine paths around other walkers).
+func _walker_obstacles(noun: String) -> PackedVector3Array:
+	var out = PackedVector3Array()
+	if noun != ego_noun and player_body != null and is_instance_valid(player_body):
+		out.append(_player_world_feet())
+	for key in scene_actor_nodes:
+		var node = scene_actor_nodes[key]
+		if key != noun and node != null and is_instance_valid(node) and node.visible:
+			out.append(node.position)
+	return out
+
+# Sheep CallSceneFunction and each scene's "init" (gengine SceneFunctions: keyed
+# "<location>-<name>"). The init ones are gengine's own data workarounds; the
+# puzzle mechanisms (CS2 lasers, CHU angels, TE1 chessboard, TE3 pendulum, TE5
+# bridge, TE6 demon fight) and the GPS overlay are not implemented yet.
+func _on_scene_function(function_name: String, done: Callable, location_override := "") -> void:
+	var location = location_override if location_override != "" else (str(scene_logic.progress.get_location()) if scene_logic != null and scene_logic.progress != null else current_scene_key)
+	var key = ("%s-%s" % [location, function_name]).to_lower()
+	var timeblock = start_timeblock.to_upper()
+	match key:
+		"ms3-init":
+			# Clears a flag the original can leave set, soft-locking the eavesdrop scene.
+			scene_logic.progress.clear_flag("TE6Topics")
+		"cse-init":
+			# A one-pixel boundary gap lets Montreaux walk through a door.
+			if (timeblock == "202P" or timeblock == "303P") and walker_boundary != null:
+				walker_boundary.set_region_blocked(6, 6, true)
+		"lby-init":
+			# Buchelli's wine glass on the table after he left for the dining room.
+			if timeblock == "205P" and scene_logic.progress.get_game_variable("LSRState") > 2:
+				var anim = _get_animator().load_animation("VITLBYSTANDWBRB")
+				if anim != null:
+					for model_name in ["bglass", "bourbon"]:
+						var node = anim.first_vertex_node_for_model(model_name, func(act: String) -> String:
+							var a = animator.load_vertex_animation(act)
+							return GK3Animator.model_key(a.model_name) if a != null else "")
+						var act = animator.load_vertex_animation(node.act) if not node.is_empty() else null
+						var model = animator._model(model_name) if act != null else null
+						if model != null:
+							model.sample(act, act.frame_count - 1, bool(node.absolute), GK3Animation.absolute_transform(node) if node.absolute else Transform3D.IDENTITY)
+		"cd1-init":
+			# Emilio's seat at Chateau de Blanchfort in 104P (gengine's measured spot).
+			if timeblock == "104P":
+				var emilio = scene_actor_nodes.get("EMILIO")
+				if emilio != null and is_instance_valid(emilio):
+					emilio.position = Vector3(1272.0, 723.0, -616.0)
+					_notify_animated_actor_moved(_model_name_of(emilio))
+		# gengine SceneFunctions GPS_On/GPS_Off: the GPS has no Sheep call of its own.
+		"ler-on", "mcf-on", "bec-on":
+			show_gps(location)
+		"ler-off", "mcf-off", "bec-off":
+			hide_gps()
+		_:
+			if key.begins_with("cs2-") or key.begins_with("chu-") or key.begins_with("te1-") or key in ["te3-init", "te5-init", "te6-init"]:
+				push_warning("Scene mechanism %s is not implemented yet" % key)
+	if done.is_valid():
+		done.call()
+
+# gengine FaceController blinks: every Blink Frequency (ms, FACES.TXT, default
+# section as fallback) an actor plays one of its Blink Anims (weighted).
+func _update_blinks(delta: float) -> void:
+	if animator == null or _face_configs().is_empty():
+		return
+	var nouns = scene_actor_nodes.keys()
+	if ego_noun != "":
+		nouns.append(ego_noun)
+	for noun in nouns:
+		var face_id = _face_id_for(noun)
+		var config = _face_configs().get(face_id, {})
+		var anims_text = str(config.get("blink anims", ""))
+		if anims_text == "":
+			continue
+		if noun != ego_noun:
+			var node = scene_actor_nodes.get(noun)
+			if node == null or not is_instance_valid(node) or not node.visible:
+				continue
+		var t = float(_blink_timers.get(noun, -1.0))
+		if t < 0.0:
+			_blink_timers[noun] = _roll_blink_time(config)
+			continue
+		t -= delta
+		if t > 0.0:
+			_blink_timers[noun] = t
+			continue
+		_blink_timers[noun] = _roll_blink_time(config)
+		var parts = anims_text.split(",")
+		var choices = []
+		var total = 0
+		for i in range(0, parts.size() - 1, 2):
+			var weight = parts[i + 1].strip_edges().to_int()
+			choices.append([parts[i].strip_edges(), weight])
+			total += weight
+		if total <= 0:
+			continue
+		var roll = randi_range(1, total)
+		for choice in choices:
+			roll -= int(choice[1])
+			if roll <= 0:
+				if animator.load_animation(choice[0]) != null:
+					animator.start(choice[0])
+				break
+
+func _roll_blink_time(config: Dictionary) -> float:
+	var text = str(config.get("blink frequency", _face_configs().get("DEFAULT", {}).get("blink frequency", "5000,12000")))
+	var parts = text.split(",")
+	var lo = parts[0].strip_edges().to_float()
+	var hi = parts[1].strip_edges().to_float() if parts.size() > 1 else lo
+	return randf_range(lo, max(lo, hi)) / 1000.0
 
 # ---- Fidgets (GAS autoscripts; gengine GasPlayer / GKActor fidgets) ----
 
@@ -3034,6 +4751,15 @@ func _create_fidget_controller(noun: String, model_name: String) -> GK3FidgetCon
 			scene_logic.progress.set_actor_location(controller.noun, location)
 	player.set_idle = func(gas_name: String) -> void:
 		controller.set_slot(GK3FidgetController.IDLE, gas_name)
+	# GAS DLG: a localized YAK line (gengine DialogueGasNode).
+	player.play_dialogue = func(yak: String, done: Callable) -> bool:
+		var anim_player = _get_animator()
+		var name = GK3DialogueManager.LOCALE_PREFIX + yak + ".YAK"
+		if anim_player.load_animation(name) == null:
+			name = yak + ".YAK"
+			if anim_player.load_animation(name) == null:
+				return false
+		return anim_player.start(name, { "is_yak": true, "finish": done })
 	controller.player = player
 	fidgets[controller.noun] = controller
 	if model_name != "":
@@ -3744,7 +5470,44 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 	scene_logic.api.walk_anims_requested.connect(_on_sheep_walk_anims)
 	scene_logic.api.conversation_changed.connect(_on_conversation_changed)
 	scene_logic.api.camera_angle_requested.connect(_on_sheep_camera_angle)
+	scene_logic.api.scene_request.connect(_on_scene_request)
+	scene_logic.api.scene_function_requested.connect(_on_scene_function)
+	scene_logic.api.scene_query = _scene_query
+	_setup_inventory(result_data)
+	_setup_ui_fonts(result_data)
 	scene_logic.actions.action_finished.connect(func(_action: Dictionary) -> void: call_deferred("_resume_idle_fidgets"))
+
+func _setup_inventory(result_data: Dictionary) -> void:
+	var inventory = _inventory_node()
+	if inventory == null:
+		return
+	if inventory.has_method("load_sprite_table") and not asset_loader.find_asset(result_data, "INVENTORYSPRITES.TXT").is_empty():
+		inventory.load_sprite_table(asset_loader.read_asset(result_data, "INVENTORYSPRITES.TXT").get_string_from_ascii())
+	# gengine InventoryManager::Init gives the starting items; a loaded save replaces them.
+	if inventory.has_method("give_starting_items") and inventory.is_empty():
+		inventory.give_starting_items()
+	for sig in ["item_added", "item_removed", "active_item_changed"]:
+		inventory.connect(sig, func(_actor: String, _item: String) -> void: _on_inventory_contents_changed())
+	scene_logic.api.inventory_requested.connect(func(show: bool) -> void:
+		if show:
+			show_inventory()
+		else:
+			hide_inventory())
+	scene_logic.api.inventory_inspect_requested.connect(func(item: String) -> void:
+		if item == "":
+			inventory_uninspect()
+		else:
+			inventory_inspect(item))
+	scene_logic.api.lsr_page_turn_requested.connect(func(direction: int) -> void:
+		if is_inventory_inspect_showing():
+			_get_inventory_inspect_screen().turn_lsr_page(direction))
+	_on_inventory_contents_changed()
+
+# The scene is active: no action, bar or other screen in the way.
+func _can_open_inventory() -> bool:
+	if scene_logic == null or not scene_logic.is_ready() or changing_timeblock or _ui_screen_showing():
+		return false
+	return not scene_logic.actions.is_action_playing()
 
 # Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
 # script yields control (deferred), then release its wait.
@@ -3784,6 +5547,12 @@ func _enter_scene_logic(result_data: Dictionary, report: Label, location_key: St
 		timeblock_actions = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, timeblock_sif)).get("actions", [])
 	scene_logic.load_actions(general_actions, timeblock_actions, start_timeblock)
 	var loaded_sets = scene_logic.actions.get_loaded_action_sets()
+	# gengine Scene::Init runs SceneFunctions "Init" before SCENE:ENTER.
+	_on_scene_function("Init", Callable(), location_key)
+	if not _pending_restore.is_empty():
+		# Loading a save: no location count / SCENE:ENTER (gengine LoadScene(..., false)).
+		_apply_pending_restore()
+		return
 	var enter = scene_logic.enter_scene(location_key)
 	var enter_text = GK3ActionManager.describe(enter) if not enter.is_empty() else "none"
 	print("Scene actions: %d NVC sets (%s); SCENE:ENTER -> %s" % [loaded_sets.size(), ", ".join(loaded_sets), enter_text])

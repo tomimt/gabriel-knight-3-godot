@@ -22,6 +22,10 @@ var offset := Vector2.ZERO           # added to world X/Z before scaling
 var unwalkable_regions := {}         # region -> true
 var unwalkable_rects := {}           # lower name -> Rect2 (texture space, inclusive)
 var _node_skip := 4
+# Other walkers during a path search (gengine WalkerBoundary::mWalkers): pixels
+# within WALKER_RADIUS of them are not walkable.
+const WALKER_RADIUS := 20.0
+var _obstacles := PackedVector3Array()
 
 
 # 8-bit BMP -> { width, height, indices } (rows top-down), or {} if unsupported.
@@ -93,6 +97,11 @@ func is_texture_pos_walkable(p: Vector2i) -> bool:
 	for rect: Rect2 in unwalkable_rects.values():
 		if p.x >= rect.position.x and p.x <= rect.end.x and p.y >= rect.position.y and p.y <= rect.end.y:
 			return false
+	if not _obstacles.is_empty():
+		var w := texture_to_world(p)
+		for o in _obstacles:
+			if Vector2(w.x - o.x, w.z - o.z).length_squared() <= WALKER_RADIUS * WALKER_RADIUS:
+				return false
 	return true
 
 func is_world_pos_walkable(world: Vector3) -> bool:
@@ -182,7 +191,13 @@ func find_nearest_walkable_position(world: Vector3) -> Vector3:
 # World path from `from` to `to` (both snapped onto walkable pixels), start
 # first. If no full path exists it ends at the reachable node closest to the
 # goal; `reached` in the result says which. Returns { points, reached }.
-func find_path(from: Vector3, to: Vector3) -> Dictionary:
+func find_path(from: Vector3, to: Vector3, obstacles := PackedVector3Array()) -> Dictionary:
+	_obstacles = obstacles
+	var result := _find_path(from, to)
+	_obstacles = PackedVector3Array()
+	return result
+
+func _find_path(from: Vector3, to: Vector3) -> Dictionary:
 	var goal := world_to_texture(to) if is_world_pos_walkable(to) else find_nearest_walkable_texture_pos(to)
 	var start := world_to_texture(from) if is_world_pos_walkable(from) else find_nearest_walkable_texture_pos(from)
 	var path := PackedVector2Array()

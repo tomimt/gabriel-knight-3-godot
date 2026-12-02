@@ -74,6 +74,7 @@ func compile(source: String, script_name := "Sheep") -> SheepScript:
 		return null
 	var script := SheepScript.new()
 	script.script_name = script_name
+	script.source_text = source
 	script.bytecode = _code
 	script.sys_imports = _imports
 	script.string_consts = _strings

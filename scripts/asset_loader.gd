@@ -470,6 +470,14 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			var separator2 = line.find("=")
 			if separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "scene":
 				result["scene"] = _strip_gk3_sif_quotes(line.substr(separator2 + 1).strip_edges())
+			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "camerabounds":
+				# cameraBounds=<model>[, type=...]: geometry the player camera can't pass
+				# (gengine SceneInitFile [GENERAL] "cameraBounds"; several allowed).
+				var bounds_model = _strip_gk3_sif_quotes(line.substr(separator2 + 1).split(",")[0].strip_edges())
+				if bounds_model != "":
+					if not result.has("camera_bounds"):
+						result["camera_bounds"] = []
+					result["camera_bounds"].append(bounds_model)
 			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "boundary":
 				# boundary=<texture>, size={w, h}, offset={x, z}: the walker boundary map
 				# laid over the X/Z plane (gengine SceneInitFile [GENERAL] "boundary").
@@ -1664,6 +1672,38 @@ func decode_gk3_texture(data: PackedByteArray) -> Image:
 			image.set_pixel(x, y, Color(red, green, blue, alpha))
 		cursor += row_padding
 	return _fix_transparent_edge_rgb(image)
+
+# The texture's pixels as stored: no chroma key, no edge fixing, alpha 1
+# (bitmap fonts need the exact background/marker colors; GK3BitmapFont).
+func decode_gk3_texture_raw(data: PackedByteArray) -> Image:
+	if data.size() < 8:
+		return null
+	var image := Image.new()
+	if _read_u16_le(data, 0) != 0x3136 or _read_u16_le(data, 2) != 0x4D6E:
+		if image.load_bmp_from_buffer(data) != OK and image.load_tga_from_buffer(data) != OK and image.load_png_from_buffer(data) != OK:
+			return null
+		image.convert(Image.FORMAT_RGB8)
+		image.convert(Image.FORMAT_RGBA8)
+		return image
+	var height = _read_u16_le(data, 4)
+	var width = _read_u16_le(data, 6)
+	var row_padding = 2 if (width & 1) != 0 else 0
+	if width <= 0 or height <= 0 or 8 + height * (width * 2 + row_padding) > data.size():
+		return null
+	image = Image.create(width, height, false, Image.FORMAT_RGBA8)
+	var cursor = 8
+	for y in range(height):
+		for x in range(width):
+			var pixel = _read_u16_le(data, cursor)
+			cursor += 2
+			image.set_pixel(x, y, Color(((pixel >> 11) & 0x1f) / 31.0, ((pixel >> 5) & 0x3f) / 63.0, (pixel & 0x1f) / 31.0, 1.0))
+		cursor += row_padding
+	return image
+
+func get_raw_texture_image(game_data: Dictionary, asset_name: String) -> Image:
+	if find_asset(game_data, asset_name).is_empty():
+		return null
+	return decode_gk3_texture_raw(read_asset(game_data, asset_name))
 
 func _apply_gk3_chroma_key(image: Image) -> Image:
 	if image == null:

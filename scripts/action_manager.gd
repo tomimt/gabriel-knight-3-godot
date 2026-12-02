@@ -370,6 +370,26 @@ func is_case_met(noun: String, verb: String, case_label: String, topic := false)
 func _noun_verb_count(noun: String, verb: String, topic: bool) -> int:
 	return api.progress.get_topic_count(noun, verb) if topic else api.progress.get_noun_verb_count(noun, verb)
 
+# Save games: which topic cases were already played (gengine mPlayedTopics).
+func get_state() -> Dictionary:
+	return { "played_topics": _played_topics.duplicate() }
+
+func set_state(state: Dictionary) -> void:
+	_played_topics = (state.get("played_topics", {}) as Dictionary).duplicate()
+
+# Enum -> name (gengine ActionManager::GetNoun/GetVerb; n$/v$ and the *Int sysfuncs).
+func get_noun_name(index: int) -> String:
+	for noun: String in _noun_enum:
+		if int(_noun_enum[noun]) == index:
+			return noun
+	return ""
+
+func get_verb_name(index: int) -> String:
+	for verb: String in _verb_enum:
+		if int(_verb_enum[verb]) == index:
+			return verb
+	return ""
+
 func has_topics_left(noun: String) -> bool:
 	for verb: String in _actions.get(noun.to_lower(), {}):
 		if is_topic.call(verb) and not get_highest_priority_action(noun, verb).is_empty():

@@ -19,6 +19,7 @@ config/icon="res://icon.svg"
 
 GameProgress="*res://scripts/game_progress.gd"
 InventoryManager="*res://scripts/inventory_manager.gd"
+GameSettings="*res://scripts/game_settings.gd"
 
 [rendering]
 

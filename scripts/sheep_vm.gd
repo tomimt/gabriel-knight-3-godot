@@ -332,6 +332,13 @@ func stop_execution(tag: String) -> void:
 			thread.running = false
 			_release_thread(thread)
 
+# Stops every thread (loading a save game).
+func stop_all() -> void:
+	for thread: SheepThread in _threads.values().duplicate():
+		thread.running = false
+		_release_thread(thread)
+	_yielded.clear()
+
 func is_thread_running(thread_id: int) -> bool:
 	var thread: SheepThread = _threads.get(thread_id)
 	return thread != null and thread.running
@@ -376,6 +383,56 @@ func _resolve_function_name(script: SheepScript, function_name: String) -> Strin
 			if fname.nocasecmp_to(candidate) == 0:
 				return fname
 	return ""
+
+# ---- Save games (gengine SheepVM::OnPersist) ----
+
+static func _value_to_array(v: SheepValue) -> Array:
+	return [v.type, v.int_value, v.float_value, v.string_value]
+
+static func _value_from_array(a: Array) -> SheepValue:
+	var v := SheepValue.new()
+	v.type = int(a[0])
+	v.int_value = int(a[1])
+	v.float_value = float(a[2])
+	v.string_value = str(a[3])
+	return v
+
+# Running threads blocked in a wait: enough to restart each from the start of
+# its wait block (script, wait block offset, function, tag, stack; variables too).
+func get_persist_threads() -> Array:
+	var out := []
+	for thread: SheepThread in _threads.values():
+		if not (thread.running and thread.blocked) or thread.instance == null or thread.instance.sheep_script == null:
+			continue
+		var script := thread.instance.sheep_script
+		out.append({
+			"script_name": script.script_name, "source_text": script.source_text,
+			"code_offset": thread.wait_block_code_offset, "function_name": thread.function_name, "tag": thread.tag,
+			"stack": thread.stack.map(func(v: SheepValue) -> Array: return _value_to_array(v)),
+			"variables": thread.instance.variables.map(func(v: SheepValue) -> Array: return _value_to_array(v)),
+		})
+	return out
+
+# Recreates saved threads and continues them (they re-enter their wait block).
+# `script_loader(script_name, source_text) -> SheepScript`.
+func restore_threads(states: Array, script_loader: Callable) -> int:
+	var restored := 0
+	for state: Dictionary in states:
+		var script: SheepScript = script_loader.call(str(state.get("script_name", "")), str(state.get("source_text", "")))
+		if script == null:
+			push_warning("SheepVM: can't restore thread %s:%s (script not found)" % [state.get("script_name", ""), state.get("function_name", "")])
+			continue
+		var instance := _get_instance(script)
+		var saved_vars: Array = state.get("variables", [])
+		if saved_vars.size() == instance.variables.size():
+			for i in saved_vars.size():
+				instance.variables[i] = _value_from_array(saved_vars[i])
+		var thread := _create_thread(instance, int(state.get("code_offset", 0)), str(state.get("function_name", "")), Callable(), str(state.get("tag", "")))
+		for a: Array in state.get("stack", []):
+			thread.stack.append(_value_from_array(a))
+		_continue_execution(thread)
+		restored += 1
+	return restored
 
 func _get_instance(script: SheepScript) -> SheepInstance:
 	if script == null:

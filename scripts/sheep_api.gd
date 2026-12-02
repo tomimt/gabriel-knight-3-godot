@@ -38,6 +38,7 @@ signal verb_modal_changed(is_modal: bool)
 signal verb_cancel_changed(allowed: bool)
 signal inventory_requested(show: bool)
 signal inventory_inspect_requested(item: String)  # "" = uninspect
+signal lsr_page_turn_requested(direction: int)     # -1 left, +1 right (close-up of LSR)
 # Scene objects (handled by the interpreter): ego/actor placement and model visibility.
 signal actor_position_requested(actor: String, position: String, init_ego: bool)
 signal model_visibility_requested(model: String, visible: bool)
@@ -49,7 +50,8 @@ signal uninspect_requested(done: Callable)
 # Animation (SheepAPI_Animation.cpp). mode: "start" (waits), "move" (waits; the
 # actor keeps its final position), "loop", "stop", "stop_all".
 signal animation_requested(anim: String, mode: String, done: Callable)
-signal conversation_changed(conversation: String)
+# done: release the caller once enter/exit anims finished.
+signal conversation_changed(conversation: String, done: Callable)
 # Walker boundary edits (SheepAPI_Scene.cpp): kind = block_model, unblock_model,
 # block_region, unblock_region.
 signal walker_boundary_requested(kind: String, model: String, region: int, boundary_region: int)
@@ -68,6 +70,10 @@ signal walk_requested(kind: String, actor: String, target: String, done: Callabl
 signal walk_anims_requested(actor: String, start: String, cont: String, turn_left: String, turn_right: String)
 # Camera angles (SheepAPI_Camera.cpp): kind cut / glide (glide waits).
 signal camera_angle_requested(kind: String, camera: String, done: Callable)
+# Everything else the scene handles (moods, soundtracks, shadows, model lighting,
+# camera flags, movies, clear-region walks, UI screens). `done` is valid for
+# waitable requests and must be called when they finish.
+signal scene_request(kind: String, args: Array, done: Callable)
 
 # gengine tags threads with layer names; scene changes stop the top layer's threads.
 const GLOBAL_TAG := "Global"
@@ -86,6 +92,11 @@ var verb_cancel_allowed := true   # gengine ActionBar mAllowCancel defaults to t
 # Active conversation (SetConversation/EndConversation; gengine DialogueManager).
 # Enter/exit anims and conversation cameras are not played yet.
 var conversation := ""
+# (kind, args) -> Variant for scene queries: actor_exists, model_exists,
+# actor_near (actor, position, distance), walking_actor_near (same).
+var scene_query := Callable()
+# (kind "noun"/"verb", index) -> name, from the action manager's enums.
+var enum_name := Callable()
 # Set by the UI while the inventory (or inventory inspect) screen is on top.
 var inventory_showing := false
 # (query: "exists" | "visible", model name) -> bool, answered by the scene.
@@ -168,6 +179,36 @@ func advance_time(delta: float) -> void:
 
 func get_pending_timer_count() -> int:
 	return _timers.size()
+
+# ---- Save games ----
+
+# Script-level state: game timers, blocked threads, verb bar flags, conversation.
+func get_state() -> Dictionary:
+	var game_timers := []
+	for t: Dictionary in _timers:
+		if t.has("game_timer"):
+			game_timers.append({ "noun": t.game_timer[0], "verb": t.game_timer[1], "remaining": t.remaining })
+	return {
+		"game_timers": game_timers, "threads": vm.get_persist_threads(),
+		"verb_modal": verb_modal, "verb_cancel_allowed": verb_cancel_allowed, "conversation": conversation,
+	}
+
+# Restores timers and flags; threads are restored separately (after the scene
+# has loaded, like gengine) with restore_threads().
+func set_state(state: Dictionary) -> void:
+	_timers = _timers.filter(func(t: Dictionary) -> bool: return not t.has("game_timer"))
+	for t: Dictionary in state.get("game_timers", []):
+		_set_game_timer(str(t.noun), str(t.verb), int(float(t.remaining) * 1000.0))
+	verb_modal = bool(state.get("verb_modal", false))
+	verb_cancel_allowed = bool(state.get("verb_cancel_allowed", true))
+	conversation = str(state.get("conversation", ""))
+
+# `compile_source(source, name) -> SheepScript` for runtime-compiled scripts.
+func restore_threads(state: Dictionary, compile_source: Callable) -> int:
+	return vm.restore_threads(state.get("threads", []), func(script_name: String, source_text: String) -> SheepScript:
+		if source_text != "" and compile_source.is_valid():
+			return compile_source.call(source_text, script_name)
+		return load_script(script_name))
 
 func _add_timer(seconds: float, callback: Callable) -> void:
 	_timers.append({ "remaining": seconds, "callback": callback })
@@ -289,6 +330,9 @@ func _register_all() -> void:
 	r.call("CutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
 	r.call("ForceCutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
 	r.call("GlideToCameraAngle", func(camera: String) -> void: _camera_angle("glide", camera, true), true)
+	# Not in gengine: X variants with a glide duration / an explicit angle+position.
+	r.call("GlideToCameraAngleX", func(camera: String, _seconds: float) -> void: _camera_angle("glide", camera, true), true)
+	r.call("CutToCameraAngleX", func(yaw: float, pitch: float, x: float, y: float, z: float) -> void: _request("camera_cut_x", [yaw, pitch, x, y, z], false))
 	# Sound (SheepAPI_Sound.cpp)
 	r.call("PlaySound", func(sound: String) -> void: _sound("play", sound, true), true)
 	r.call("StopSound", func(sound: String) -> void: _sound("stop", sound, false))
@@ -303,18 +347,76 @@ func _register_all() -> void:
 	r.call("SetWalkAnim", func(actor: String, start: String, cont: String, turn_left: String, turn_right: String) -> void:
 		walk_anims_requested.emit(actor, start, cont, turn_left, turn_right))
 	r.call("TurnToModel", func(_actor: String, _model: String) -> void: pass, true)  # stub in gengine too
+	# Stubs in gengine as well (head turning, look-at, glances, morphs, camera
+	# angle types, lightmap upload, dev scene-building functions).
+	r.call("TurnHead", func(_actor: String, _x: int, _y: int, _ms: int) -> void: pass, true)
+	r.call("Glance", func(_actor: String, _x: int, _y: int, _ms: int) -> void: pass, true)
+	r.call("LookitActor", func(_actor: String, _other: String, _spec: String, _secs: float) -> void: pass)
+	r.call("LookitModel", func(_actor: String, _model: String, _spec: String, _secs: float) -> void: pass)
+	r.call("LookitPoint", func(_actor: String, _x: float, _y: float, _z: float, _spec: String, _secs: float) -> void: pass)
+	r.call("LookitCancel", func(_actor: String) -> void: pass)
+	r.call("StartMorphAnimation", func(_anim: String, _start: int, _frames: int) -> void: pass, true)
+	r.call("SetCameraAngleType", func(_camera: String, _type: String) -> void: pass)
+	r.call("UploadSceneLightmaps", func(_scene: String) -> void: pass)
+	r.call("ClearDefaultDialogueCamera", func() -> void: pass)
+	r.call("AddActor", func(_name: String) -> void: pass)
+	r.call("AddModel", func(_name: String) -> void: pass)
+	r.call("AddPosition", func(_name: String) -> void: pass)
+	r.call("IsCameraGlideEnabled", func() -> int: return 1)
+	# Enum-based counters (SheepAPI_GameLogic.cpp)
+	r.call("GetNounVerbCountInt", func(noun: int, verb: int) -> int:
+		return progress.get_noun_verb_count(_enum_name("noun", noun), _enum_name("verb", verb)))
+	r.call("GetTopicCountInt", func(noun: int, verb: int) -> int:
+		return progress.get_topic_count(_enum_name("noun", noun), _enum_name("verb", verb)))
+	r.call("LookitSceneModel", func(_actor: String, _model: String, _spec: String, _secs: float) -> void: pass)
+	r.call("DoesSidneyFileExist", func(_file: String) -> int: return 0)  # no Sidney yet
+	# gengine SheepAPI_GK3 TurnLSRPage*: flip the LSR close-up's page.
+	r.call("TurnLSRPageLeft", func() -> void: lsr_page_turn_requested.emit(-1))
+	r.call("TurnLSRPageRight", func() -> void: lsr_page_turn_requested.emit(1))
+	# Scene queries (SheepAPI_Scene.cpp)
+	r.call("DoesActorExist", func(actor: String) -> int: return 1 if _query("actor_exists", [actor]) else 0)
+	r.call("DoesModelExist", func(model: String) -> int: return 1 if _query("model_exists", [model]) else 0)
+	r.call("IsActorNear", func(actor: String, position: String, distance: float) -> int: return 1 if _query("actor_near", [actor, position, distance]) else 0)
+	r.call("IsWalkingActorNear", func(actor: String, position: String, distance: float) -> int: return 1 if _query("walking_actor_near", [actor, position, distance]) else 0)
+	# Scene requests
+	r.call("SetMood", func(actor: String, mood: String) -> void: _request("set_mood", [actor, mood], false))
+	r.call("ClearMood", func(actor: String) -> void: _request("clear_mood", [actor], false))
+	r.call("SetForcedCameraCuts", func(flag: int) -> void: _request("forced_camera_cuts", [flag != 0], false))
+	r.call("ClearForcedCameraCuts", func() -> void: _request("forced_camera_cuts", [false], false))
+	r.call("EnableCameraBoundaries", func() -> void: _request("camera_boundaries", [true], false))
+	r.call("DisableCameraBoundaries", func() -> void: _request("camera_boundaries", [false], false))
+	r.call("CameraBoundaryBlockModel", func(model: String) -> void: _request("camera_boundary_model", [model, true], false))
+	r.call("CameraBoundaryUnblockModel", func(model: String) -> void: _request("camera_boundary_model", [model, false], false))
+	r.call("SetCameraFOV", func(fov: float) -> void: _request("camera_fov", [fov], false))
+	r.call("SetModelLighting", func(model: String, ambient_range: float, red: int, green: int, blue: int) -> void: _request("model_lighting", [model, ambient_range, red, green, blue], false))
+	r.call("EnableModelShadow", func(model: String) -> void: _request("model_shadow", [model, true], false))
+	r.call("DisableModelShadow", func(model: String) -> void: _request("model_shadow", [model, false], false))
+	r.call("PlaySoundTrack", func(name: String) -> void: _request("play_soundtrack", [name], false))
+	r.call("StopSoundTrack", func(name: String) -> void: _request("stop_soundtrack", [name], true), true)
+	r.call("StopAllSoundTracks", func() -> void: _request("stop_all_soundtracks", [], false))
+	r.call("ActionWaitClearRegion", func(actor: String, region: int, accuracy: float, exit_position: String) -> void: _request("clear_region", [actor, region, accuracy, exit_position], true), true)
+	r.call("ClearRegion", func(actor: String, region: int, accuracy: float, exit_position: String) -> void: _request("clear_region", [actor, region, accuracy, exit_position], true), true)
+	r.call("PlayFullScreenMovie", func(movie: String) -> void: _request("movie", [movie, 1], true), true)
+	r.call("PlayFullScreenMovieX", func(movie: String, autoclose: int) -> void: _request("movie", [movie, autoclose], true), true)
+	r.call("ShowDeathLayer", func() -> void: _request("death_screen", [], false))
+	r.call("FinishedScreen", func() -> void: _request("finished_screen", [], false))
+	r.call("SetScene", func(scene: String) -> void: _request("set_scene", [scene], false))
+	r.call("SetSceneNoPreloadTextures", func(scene: String) -> void: _request("set_scene", [scene], false))
+	r.call("SetBoundaryMap", func(texture: String, w: float, h: float, x: float, z: float) -> void: _request("boundary_map", [texture, w, h, x, z], false))
+	# GK3 UI subsystems that don't exist yet (Sidney, binoculars, fingerprints, driving map).
+	r.call("ShowSidney", func() -> void: _request("unsupported_ui", ["Sidney"], false))
+	r.call("ShowBinocs", func() -> void: _request("binocs", [], false))
+	r.call("ShowFingerprintInterface", func(noun: String) -> void: _request("fingerprint", [noun], false))
+	r.call("ShowDrivingInterface", func() -> void: _request("unsupported_ui", ["Driving map"], false))
+	r.call("FollowOnDrivingMap", func(_follow: int) -> void: _request("unsupported_ui", ["Driving map (follow)"], false))
 	# Walker boundary (SheepAPI_Scene.cpp)
 	r.call("WalkerBoundaryBlockModel", func(model: String) -> void: walker_boundary_requested.emit("block_model", model, 0, 0))
 	r.call("WalkerBoundaryUnblockModel", func(model: String) -> void: walker_boundary_requested.emit("unblock_model", model, 0, 0))
 	r.call("WalkerBoundaryBlockRegion", func(region: int, boundary_region: int) -> void: walker_boundary_requested.emit("block_region", "", region, boundary_region))
 	r.call("WalkerBoundaryUnblockRegion", func(region: int, boundary_region: int) -> void: walker_boundary_requested.emit("unblock_region", "", region, boundary_region))
 	# Dialogue (SheepAPI_Dialogue.cpp)
-	r.call("SetConversation", func(conversation_name: String) -> void:
-		conversation = conversation_name
-		conversation_changed.emit(conversation), true)
-	r.call("EndConversation", func() -> void:
-		conversation = ""
-		conversation_changed.emit(""), true)
+	r.call("SetConversation", func(conversation_name: String) -> void: _set_conversation(conversation_name), true)
+	r.call("EndConversation", func() -> void: _set_conversation(""), true)
 	# Animation (SheepAPI_Animation.cpp)
 	r.call("StartAnimation", func(anim: String) -> void: _animation(anim, "start"), true)
 	r.call("StartMoveAnimation", func(anim: String) -> void: _animation(anim, "move"), true)
@@ -408,6 +510,7 @@ func _set_verb_cancel(allowed: bool) -> void:
 # A timer that triggers a noun-verb action later (gengine GameTimers).
 func _set_game_timer(noun: String, verb: String, milliseconds: int) -> void:
 	_add_timer(milliseconds * 0.001, func() -> void: game_timer_fired.emit(noun, verb))
+	_timers.back()["game_timer"] = [noun, verb]   # saved with the game (gengine GameTimers)
 
 # SetTimerMs/SetTimerSeconds: only meaningful inside a wait block.
 func _set_wait_timer(seconds: float) -> void:
@@ -482,6 +585,31 @@ func _dialogue(kind: String, name: String, lines: int, waits: bool) -> void:
 		_complete(done)
 	else:
 		dialogue_requested.emit(kind, name, lines, done)
+
+func _enum_name(kind: String, index: int) -> String:
+	return str(enum_name.call(kind, index)) if enum_name.is_valid() else ""
+
+# gengine DialogueManager::SetConversation / EndConversation (waitable: enter /
+# exit anims of the participants).
+func _set_conversation(conversation_name: String) -> void:
+	if conversation_name == "" and conversation == "":
+		return
+	conversation = conversation_name
+	var done := vm.add_wait()
+	if conversation_changed.get_connections().is_empty():
+		_complete(done)
+	else:
+		conversation_changed.emit(conversation, done)
+
+func _query(kind: String, args: Array) -> bool:
+	return bool(scene_query.call(kind, args)) if scene_query.is_valid() else false
+
+func _request(kind: String, args: Array, waits: bool) -> void:
+	var done := vm.add_wait() if waits else Callable()
+	if scene_request.get_connections().is_empty():
+		_complete(done)
+	else:
+		scene_request.emit(kind, args, done)
 
 func _camera_angle(kind: String, camera: String, waits: bool) -> void:
 	var done := vm.add_wait() if waits else Callable()

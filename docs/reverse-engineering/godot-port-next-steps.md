@@ -72,8 +72,9 @@ Variables, Functions, Code, line numbers).
     variable types), all 1,481 functions executed with stubbed sysfuncs, 0 problems.
     17 background-loop functions hit the instruction budget, as expected under
     non-blocking stubs. GK3.SHP is uncompiled Sheep source (barn build script), skipped.
-  - Not yet: save/restore of blocked threads (gengine `OnPersist` restarts them from
-    `wait_block_code_offset`; the field is tracked already).
+  - Save games: `get_persist_threads()` / `restore_threads()` persist blocked threads
+    and restart them from `wait_block_code_offset` (gengine SheepVM::OnPersist), with
+    their variables and stack; runtime-compiled NVC/SIF scripts are saved as source.
 - [x] `scripts/sheep_api.gd` — SysFunc registry (`class_name SheepAPI`, a Node that
   owns a `SheepVM` and drives its timers/`tick()` from `_process`)
   - 70 sysfuncs with real semantics, ported from gengine SheepAPI*.cpp:
@@ -99,16 +100,14 @@ Variables, Functions, Code, line numbers).
     978 points); all 275 literal ChangeScore labels in shipped scripts are in it;
     1,470 of 1,481 functions finish through the real API with simulated timer time,
     11 are endless background loops (maids, drive-bys, followers) as expected.
-  - Shipped scripts import 139 distinct sysfuncs; 47 of those are implemented. The
-    other 92 (animation, camera, dialogue, walking, models, sound) need the scene
-    runtime; the VM warns once per name and counts calls in `vm.unimplemented_calls`.
-    Most called: StartAnimation, CutToCameraAngle, SetMood, ContinueDialogue,
-    ClearMood, StartMoveAnimation, StartDialogue(NoFidgets), TurnHead, WalkTo.
+  - Shipped scripts import 139 distinct sysfuncs; all are registered now (Phase 3,
+    "The remaining sysfuncs"). The VM still warns once per unknown name and counts
+    calls in `vm.unimplemented_calls`.
   - Not yet: call kind 2 (attach-or-start) from FUN_005a0e92 isn't used by any
     sysfunc gengine implements; location/actor name validation (gengine uses
     hand-made Locations.txt/Actors.txt — the real tables are likely in GK3.exe too).
-  - Note: scripts use explicit "Gabriel"/"Grace" inventories; the HUD still shows the
-    default ("" actor) inventory and should switch to the ego's when scenes run Sheep.
+  - The HUD inventory strip shows the current ego's inventory (scripts use explicit
+    "Gabriel"/"Grace" inventories).
 
 ## Phase 3 — Scene logic integration
 
@@ -211,7 +210,8 @@ runtime, so a Sheep compiler was the prerequisite.
     `CodeCallEndConv$` (gengine OnActionBarCanceled).
   - SetVerbModal (modal bars can't be dismissed), StartVerbCancel/StopVerbCancel
     (CANCEL button; on by default, as in gengine), SetConversation/EndConversation
-    (conversation state only — enter/exit anims and conversation cameras not yet).
+    (participant fidgets, initial/final dialogue cameras, enter/exit anims — the
+    caller waits for them).
   - Verified in LBY 110A: JEAN:TALK walks to To_Desk, SetConversation(GABEJEAN0), topic
     bar [RLC, two men/trunk, CANCEL]; T_RENNES_L_C plays and the bar returns with the
     remaining topic; CANCEL ends the conversation.
@@ -244,7 +244,8 @@ runtime, so a Sheep compiler was the prerequisite.
     dresser/nightstand/bathroom approaches end on their exact spots.
   - Tested: `tests/test_walker_boundary.gd` — 17 checks, 0 failures;
     `tests/test_approach_planner.gd` — 19 checks.
-  - Not yet: other walkers as obstacles (gengine avoids them), WalkTo for NPCs.
+  - Other walkers are path obstacles (20-unit radius, gengine WalkerBoundary
+    mWalkers); NPCs walk too (see "Dialogue, sounds, ...").
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
@@ -333,8 +334,8 @@ runtime, so a Sheep compiler was the prerequisite.
     resumes after.
   - Tested: `tests/test_gas.gd` — 28 checks, 0 failures; `test_animation_real.gd`
     parses every GAS file.
-  - Not yet: NPC walking (WALKTO for non-ego actors continues immediately), DLG lines,
-    conversation talk/listen fidget switching (DialogueManager).
+  - Later done: NPC walking, DLG lines (localized YAKs), conversation talk/listen
+    fidget switching.
 - [x] Dialogue, sounds, textures, parenting, interpolation, walking (rest of the animation step)
   - Dialogue (`scripts/dialogue_manager.gd`, `GK3DialogueManager`; gengine
     DialogueManager): license plates -> localized YAKs (E + plate + 0-9/A-Z line),
@@ -373,8 +374,9 @@ runtime, so a Sheep compiler was the prerequisite.
     it began. Fidget (GAS) anims no longer block walk anims (the walk stops the fidget,
     gengine GKActor::StartAnimation); walking is detected by the walk target, not
     velocity, so waypoint switches don't restart the start/stop anims.
-  - Not yet: eye/blink face animation, moods/expressions/glances, LookAt, soundtracks
-    (STK/PlaySoundTrack), other walkers as path obstacles.
+  - Later done: blinks (FACES.TXT Blink Anims/Frequency), moods (FACETEX layers),
+    soundtracks, walker obstacles. Not yet: eye jitter/eye textures, expressions,
+    LookAt/TurnHead (stubs in gengine too).
 - [x] Timeblock screen and end-of-timeblock flow (gengine GameProgress
   EndCurrentTimeblock / StartTimeblock, TimeblockScreen)
   - SetTime: stop the scene's scripts and sounds, play "<old>end" movie, change the
@@ -382,21 +384,246 @@ runtime, so a Sheep compiler was the prerequisite.
     the location, release the caller.
   - `scripts/timeblock_screen.gd` (`GK3TimeblockScreen`): TBT<tb> background, D<tb>.SEQ
     text animation at the per-timeblock offset, CLOCKTIMEBLOCK.WAV, Continue (C/Esc)
-    and Save (disabled until a save screen exists); 640x480 layout scaled to fit.
+    and Save (S; opens the save screen); 640x480 layout scaled to fit.
   - Movies: Bink in DataDir via the launch sequence's bridge/FFmpeg conversion
     (cached .ogv; the first conversion blocks ~20 s), click/Esc skips.
   - Verified: SetTime("102P") from R25 110A shows "Day 1, 2pm - 4", Continue reloads R25
     in 102P; 202aend.bik converts and plays.
   - Tested: `tests/test_timeblock_screen.gd` — 9 checks, 0 failures.
-  - Not yet: the timeblock screen at new-game start, save from the screen.
-- [ ] The remaining unimplemented sysfuncs (camera, dialogue, walking, sound) —
-  scripts already reach them, e.g. CutToCameraAngle, WalkTo.
+  - New game (main menu Play) shows the 110A card first, continuing by itself after 5 s
+    (gengine GEngine::StartGame).
+- [x] The remaining sysfuncs: every sysfunc the shipped .shp scripts import is
+  registered (139/139; `test_sheep_api_real.gd`), plus the ones only NVC/SIF
+  fragments use (GetNounVerbCountInt/GetTopicCountInt via the action manager's
+  noun/verb enums, LookitSceneModel, DoesSidneyFileExist, TurnLSRPage*).
+  - Real: DoesActorExist, DoesModelExist, IsActorNear, IsWalkingActorNear (walk
+    destination), SetMood/ClearMood (<face><mood>on/off anims; FACETEX/UNFACETEX now
+    layer forehead/eyelid/mouth bitmaps onto the face, lip sync is the mouth layer),
+    SetModelLighting (fixed unshaded color), Enable/DisableModelShadow, SetCameraFOV,
+    CutToCameraAngleX / GlideToCameraAngleX (not in gengine), PlaySoundTrack /
+    StopSoundTrack / StopAllSoundTracks (.STK sounds played in sequence, looping — a
+    simplification of gengine's SoundtrackPlayer), ActionWaitClearRegion / ClearRegion
+    (walk out of a boundary region), PlayFullScreenMovie(X), ShowDeathLayer
+    (DEATHSCREEN with Retry -> <location>:PostDeath$, Restore (load screen), Quit),
+    FinishedScreen, SetBoundaryMap.
+  - Stubs, as in gengine: TurnHead, Glance, Lookit*, StartMorphAnimation,
+    SetCameraAngleType, UploadSceneLightmaps, ClearDefaultDialogueCamera, Add*,
+    IsCameraGlideEnabled (= 1); camera boundaries and forced cuts are recorded only
+    (the camera is free and cinematic cuts are always on).
+  - Not implemented (warn + continue): SetScene/SetSceneNoPreloadTextures (BSP swap),
+    and the GK3 UI subsystems Sidney, binoculars, fingerprint kit, driving map, the Le
+    Serpent Rouge book.
+  - Tested: `tests/test_sheep_api.gd` — 74 checks, 0 failures.
+
+## Save / load
+
+- [x] `scripts/save_manager.gd` (`GK3SaveManager`, gengine SaveManager) and
+  `scripts/save_load_screen.gd` (`GK3SaveLoadScreen`). Our own format: the original
+  saves are an RTTI dump and aren't readable.
+  - Files: `user://saves/saveNNNN.gk3sav` and `quicksave.gk3sav`, laid out as "GK3S"
+    + header variant (description, location, timeblock, score, date, 160x120 PNG
+    thumbnail) + state variant.
+  - State, following gengine's split: GameProgress + inventory + played topics +
+    Sheep state (game timers, blocked threads, verb bar flags, conversation) + the
+    scene. The scene part covers ego/actor positions, object states/undrawn/boxes,
+    boundary regions, fidget slots, walk anims, moods, conversation cameras, model
+    poses (mesh transforms + vertices, like GKObject::OnPersist), camera, soundtracks.
+  - Loading (SaveManager::LoadInternal) runs these steps:
+    1. Stop all threads, sounds and walks.
+    2. Restore progress.
+    3. If saved on the timeblock card, show the card again, then play the begin
+       movie. Otherwise reload the location without SCENE:ENTER / location count,
+       apply the scene state and restart the blocked threads.
+  - UI and hooks:
+    - F5 quick save, F6 quick load (HandleQuickSaveQuickLoad).
+    - Save/Restore buttons in the in-game menu.
+    - Save on the timeblock card.
+    - Restore on the death screen.
+    - Main menu Restore opens the load screen when saves exist.
+  - Saving is refused while an action plays or the action bar is up. A load
+    cancels an in-flight timeblock flow.
+  - Verified on real data (R25):
+    - Flags, score, position and heading restore exactly.
+    - Quick save/load works.
+    - A runtime-compiled thread blocked in `wait` resumes after load and finishes
+      with its saved variables.
+    - Save on the 102P card → load → card → Continue → R25 in 102P.
+  - Tested: `tests/test_save_manager.gd` — 32 checks, 0 failures.
+
+## GK3 UI subsystems
+
+- [x] Inventory screen and close-up: `scripts/inventory_screen.gd`
+  (`GK3InventoryScreen`, gengine InventoryScreen) and
+  `scripts/inventory_inspect_screen.gd` (`GK3InventoryInspectScreen`,
+  InventoryInspectScreen).
+  - INVENTORYSPRITES.TXT is the item table: an item is valid if listed, and the value
+    is its texture prefix. Textures by kind:
+    - list: `<p>9` / `<p>_9`, with alpha from the red channel of `<p>9_OP`
+    - icon: `<p>3` / `<p>_3`
+    - close-up: `<p>6` / `<p>6_ALPHA` / `<p>_6_ALPHA`
+  - Starting items are hard-coded in the engine (gengine InventoryManager::Init),
+    given when all inventories are empty.
+  - Grid layout, scrolling and exit match the original:
+    - Rows from (60, 90), 10 px gaps, up to 90% width / 75% height, scrolled by whole
+      rows. INV_HIGHLIGHT marks the active item; EXITN or Esc exits.
+    - The layout uses a 640x480 canvas scaled to the window.
+    - The scene shows behind a 50% black tint.
+  - An item click shows its action bar: NVC verbs + active item + CANCEL, plus
+    PICKUP after LOOK and INSPECT at the front (`GK3ActionBar.with_inventory_verbs`).
+    Inventory actions run without an approach.
+  - The close-up is black with the centered `<p>6` texture. Its bar has INSPECT_UNDO,
+    plus PICKUP if the item is owned; SCANNER is dropped outside the inventory. The
+    close-up closes if the action consumed the item.
+  - The LSR book: LSR_PG<n>_BASE with stanza buttons. Each stanza is
+    hidden/lit/finished by the zodiac flags and its noun is LSR_<SIGN>.
+    TurnLSRPageLeft/Right flip the pages, and the book opens at the current part.
+  - Opening and closing:
+    - The I key toggles the inventory when no action plays (GameCamera).
+    - HUD buttons stand in for the option bar: Inventory (I), and the active item
+      icon (close-up, or close it). The HUD is hidden while these screens are up.
+  - Sheep: ShowInventory, HideInventory (closes a close-up above it first),
+    InventoryInspect, InventoryUninspect, IsTopLayerInventory.
+  - Verified in R25: the 8 starting items with art; the WALLET bar is INSPECT, LOOK,
+    PICKUP, CANCEL; PICKUP makes it active (HUD icon) and it then shows on other
+    items' bars; the dagger close-up; LOOK plays "My Schattenjäger dagger."
+  - Tested: `tests/test_inventory_ui.gd` — 53 checks, 0 failures.
+- [x] Scene BSP override (gengine Scene::OverrideSceneAsset; Sheep SetScene /
+  SetSceneNoPreloadTextures):
+  - Swaps only the BSP mesh, materials (incl. the scene's .MUL lightmap),
+    collision and BSP objects. The BSPPreview transform stays, so actors and
+    positions keep lining up.
+  - Props/actors stay pickable, and the scene's hit tests stay enabled in the new
+    BSP. SetScene(<own scene>) restores the original.
+  - The override is saved with the game; a new scene clears it.
+- [x] Binoculars: `scripts/binocs_overlay.gd` (`GK3BinocsOverlay`, gengine
+  BinocsOverlay); Sheep ShowBinocs.
+  - Overlay: BINOCMASK frame with black outside, four held arrow buttons (or the
+    arrow keys) turning the view at 1 rad/s, Exit, and Zoom 50x/5x.
+  - The camera rises 10000 units so only the sky shows, starting at the camera's
+    current angle. Zoomed out, the pitch is clamped to [-0.163, 0.240] rad.
+  - BINOCS.TXT gives the use cases per location+timeblock: LOC sections (scene,
+    CAMPOS, CAMANGLE, FLOOR, ENTER/EXITSHEEP) and ANIM. gengine couldn't decode
+    ZOOMRECT; zoom is offered by its recorded angle ranges (CD1 -> PL3/LHM/CSD/MA3,
+    MA3 -> CD1).
+  - Zoom in:
+    1. Override the BSP with the target scene and move to its camera at 30° FOV,
+       with ±(0.5, 0.2) rad of turning.
+    2. Run BINOCS.SHP `<loc>all<code>ent$` if it exists, then ENTERSHEEP.
+  - Zoom out restores the BSP, camera and FOV, then runs EXITSHEEP. Exit is disabled
+    while zoomed. Leaving plays the ANIM (put the binoculars away) as an action.
+  - Verified at CD1 102P: aiming at 182°/4° enables zoom; zooming shows MA3_a with
+    the BINOCS.SHP actor on the tower; zoom out and exit restore the scene and play
+    GabPutBinoc.
+  - Tested: `tests/test_binocs.gd` — 24 checks, 0 failures.
+- [x] Fingerprint kit: `scripts/fingerprint_screen.gd` (`GK3FingerprintScreen`,
+  gengine FingerprintScreen); Sheep ShowFingerprintInterface(noun).
+  - Layout: FP_BASE with the brush, dust, tape and card areas on the left and the
+    object panel on the right.
+  - States: brush → dust → scrub (alpha += movement × dt × 0.2; fully uncovered
+    plays its VO) → tape → print → card.
+  - The card grants the print's item, flag (Grace's own where there is one) and
+    score, and plays the object's collected VO in order; with every print in, the
+    screen closes. An already-collected print gets 2FL8S27SG1.
+  - Objects without prints say their line after 800 px of scrubbing.
+  - The dirty glasses (DirtyGlassPrint) go through the Crow/Dagger topic bar
+    choice, via a topic-bar callback in the interpreter.
+  - Cursors come from .CUR files (Hotspot, Sprite Name, Frame Count) as custom mouse
+    cursors.
+  - The object table is gengine's reconstruction: GK3.exe builds it in code, so
+    it can't be read from the exe (see CLAUDE.md).
+  - Verified in-game: HAND_MIRROR → print uncovered on the handle, 2O8A805PF1 plays,
+    HOWARDS_FINGERPRINT + GotMirrorHowardPrint + 2 points, screen closes.
+  - Tested: `tests/test_fingerprint.gd` — 27 checks, 0 failures.
+- [x] GPS: `scripts/gps_overlay.gd` (`GK3GPSOverlay`, gengine GPSOverlay), shown by
+  the LER/MCF/BEC `on`/`off` scene functions.
+  - GPS.TXT locations + small/medium/large layouts (picked by window width). The map
+    shows with a 1 s power-on/off delay, a reticle on the ego, lat/long text, and a
+    power button.
+  - gengine's world→map and lat/long math is ported as is. The on state is saved.
+  - The text uses F_GPS_<S/M/L> (or the modern font), per the text settings.
+  - Verified: the MCF map, reticle, coordinates and power button render.
+  - Tested: `tests/test_gps.gd` — 20 checks, 0 failures.
+
+- [x] Text: GK3 bitmap fonts plus a font/text-size option.
+  - `scripts/gk3_bitmap_font.gd` (`GK3BitmapFont`, gengine Font) turns .FON + glyph-strip
+    BMPs into Godot FontFiles:
+    - Glyph scan ported from Font::Load (marker colors, multi-line strips, missing
+      last marker). Text is decoded as Windows-1252.
+    - Colors are baked: background transparent; Color Replacement pixel (0,1) → Color;
+      Alpha Blend multiplies; an Alpha Channel BMP gives alpha.
+    - The fonts scale by whole multiples only, with nearest filtering. Raw pixels come
+      from `asset_loader.get_raw_texture_image`, because the normal texture path
+      color-keys and rewrites transparent pixels.
+  - `scripts/ui_fonts.gd` (`GK3UIFonts`) resolves each role:
+    - captions use F_<color> by speaker (FONTCOLOR.TXT; NOTLISTED is the default)
+    - tooltips use DEFAULT.TIP (font, background, border and margins styled)
+    - the GPS uses F_GPS_<S/M/L>
+    - other UI uses F_STATUS_FADE
+    The modern style uses Godot's default font with the same colors (outlined
+    captions). Missing bitmap fonts fall back to it.
+  - `scripts/game_settings.gd` (autoload `GameSettings`, user://settings.cfg) stores
+    font_style original/modern and text_scale: auto (window height / 480) or
+    1/1.5/2/3/4x. Original fonts round the scale down to whole steps.
+  - `scripts/options_panel.gd` (`GK3OptionsPanel`): in-game menu → Options, with a
+    caption preview. Changes apply at once (and on window resize).
+  - The theme is given to every UI root (themes don't pass through Node3D/CanvasLayer).
+  - Verified: an original Goudy caption at 1x and 2x (crisp, speaker color), the modern
+    caption, and the HUD/menu in the original font.
+  - Tested: `tests/test_fonts.gd` — 41 checks, 0 failures (incl. the speed settings).
+
+- [x] Mouse look: `M` or the middle mouse button switches between normal mouse
+  interaction and mouse look, where the captured mouse turns the camera at 0.0035
+  rad/px with pitch clamped and clicks don't interact (not in gengine; a port
+  convenience).
+  - Escape or the same toggle goes back, and anything that needs the pointer (menus,
+    screens, the action bar, the timeblock flow) switches it off.
+  - Scripted camera glides aren't disturbed.
+  - Verified in R25 (M, motion turns the camera, left click ignored, Esc, middle
+    click, auto-off on the menu and inventory).
+  - Options sliders (0.1x-5x, saved in GameSettings `[controls]`, own
+    `controls_changed` signal): mouse look speed and camera move speed (WASD/Space/
+    Ctrl; Shift still sprints). Verified: 2x look turns twice as far, 3x move ≈ 3.1x
+    distance/s. `tests/test_fonts.gd` now 41 checks.
+
+- [x] Camera bounds (gengine GameCamera::ResolveCollisions; SIF `cameraBounds=<model>`).
+  - The player-moved camera (WASD/Space/Ctrl) is a 16-unit sphere (a CharacterBody3D
+    on its own physics layer) swept against the scene's bounds models, with two
+    slide passes. It keeps its height above the floor while moving (mHeight).
+  - Scenes without a bounds model fall back to the room's BSP collision. The camera
+    passes through characters.
+  - Scripted cameras (SIF cameras, cuts, glides, inspect, binoculars) aren't
+    constrained.
+  - Sheep: Enable/DisableCameraBoundaries (until the next scene) and
+    CameraBoundaryBlock/UnblockModel (a BSP object or prop mesh becomes an obstacle).
+    Both are saved with the game.
+  - Verified: R25 (R25CameraBounds, 208 tris) and CD1 (cd1cambnds, 789 tris). Holding
+    W/S at 3x speed stops at the bounds; Space stops at the bounds' ceiling.
+  - Debug option (Options → "Debug: free camera", GameSettings `[debug] free_camera`):
+    camera movement ignores bounds and floor following. Verified: on → W leaves R25;
+    off → it stays inside. `tests/test_fonts.gd` now 44 checks.
+
+## Still open from Phases 1-3
+- GK3 UI subsystems: the driving map (DrivingScreen; needed to travel on days 1-3)
+  and Sidney (the computer: email, search, analyze, translate, suspects; ~11k
+  lines in gengine).
+- CD1 at 102P showed a night sky in a probe (seen with and without the binoculars):
+  check which SCN variant / skybox the scene picks.
+- Scene mechanisms (gengine SceneFunctions): CS2 laser heads, CHU angel lasers, TE1
+  chessboard, TE3 pendulum, TE5 bridge, TE6 demon fight. The data-workaround inits
+  (MS3, CSE, LBY, CD1) are done.
+- Eye jitter/eye textures, location/actor name
+  validation (gengine uses hand-made lists).
+- Performance: automated runs render at ~6 fps here (also at the previous commit;
+  headless runs are fine) — unconfirmed whether this happens in normal play.
 
 ## Phase 4 — Dialogue + cinematics hooks
 
-- [ ] `scripts/dialogue_manager.gd` — YAK/topic playback; topic counts in game_progress.
-- [ ] `scripts/cinematic_player.gd` — start/stop videos from Sheep (existing
-  launch-sequence player code is reusable).
+- [x] `scripts/dialogue_manager.gd` — YAK/topic playback; topic counts in
+  game_progress (done in Phase 3: dialogue, captions, lip sync, conversations).
+- [x] Videos from Sheep — PlayFullScreenMovie(X) and timeblock begin/end movies via
+  `interpreter._play_movie` (launch-sequence conversion helpers). A separate
+  `cinematic_player.gd` turned out unnecessary. Not yet: movie captions, which the
+  launch sequence has for the intro.
 
 ## Phase 5 — Debug/parity tooling
 
@@ -422,9 +649,9 @@ runtime, so a Sheep compiler was the prerequisite.
   reads start with an LZO frame (`\x1aGK3Shee…` at offset 9); decompressed bytes
   begin with the `GK3Sheep` magic. They read through the existing
   `gk3_lzo_extract.exe` bridge (verified by `tests/test_sheep_real.gd`).
-- **asset_loader.find_asset gaps**: `.shp` is not in its extension fallback list,
-  and only exact lowercase names resolve. When Sheep is wired into the interpreter,
-  add `.shp` to the fallback list (see asset_loader.gd `find_asset`).
+- **asset_loader.find_asset gaps** (fixed): `.shp` is in the extension fallback list.
+  Extensionless BSP names must be looked up as `.BSP` explicitly (HAL.MUL would match
+  first).
 - **Real script shape**: e.g. `ARM202P.SHP` = 43 sysimports, 166 string constants,
   32 functions, 8,791 bytes of bytecode. Small `*_all.shp` files = 1 sysimport,
   1 function, ~22 bytes of bytecode (likely stub/init scripts).

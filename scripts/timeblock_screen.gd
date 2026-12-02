@@ -10,6 +10,7 @@ class_name GK3TimeblockScreen
 # The clock sound plays when it opens (unless loading a save).
 
 signal continued
+signal save_pressed
 
 const LAYOUT_SIZE := Vector2(640, 480)
 const SEQUENCE_FPS := 15.0
@@ -34,6 +35,7 @@ var _continue: TextureButton
 var _save: TextureButton
 var _frames: Array = []
 var _anim_time := 0.0
+var _timer := 0.0                   # > 0: continues by itself, buttons disabled
 
 
 func _init() -> void:
@@ -65,13 +67,15 @@ func _init() -> void:
 	_canvas.add_child(_continue)
 	_save = TextureButton.new()
 	_save.name = "Save"
+	_save.pressed.connect(func() -> void: save_pressed.emit())
 	_canvas.add_child(_save)
 
 func is_showing() -> bool:
 	return visible
 
 # Shows the card for `timeblock` (e.g. "102P"); emits `continued` on Continue.
-func show_timeblock(timeblock: String, loading_save := false) -> void:
+# `timer` > 0 (new game: 5 s, gengine GEngine::StartGame) continues automatically.
+func show_timeblock(timeblock: String, loading_save := false, timer := 0.0) -> void:
 	var tb := timeblock.to_upper()
 	_background.texture = _tex("TBT%s" % tb)
 	_frames = _load_sequence("D%s.SEQ" % tb)
@@ -83,7 +87,9 @@ func show_timeblock(timeblock: String, loading_save := false) -> void:
 	_text.position = Vector2(offset.x, LAYOUT_SIZE.y - offset.y - text_size.y)
 	_setup_button(_continue, "TB_CONT", Vector2(90, 16))
 	_setup_button(_save, "TB_SAVE", Vector2(180, 16))
-	_save.disabled = not save_available
+	_save.disabled = not save_available or timer > 0.0
+	_timer = timer
+	_continue.disabled = timer > 0.0
 	if not loading_save and play_sound.is_valid():
 		play_sound.call("CLOCKTIMEBLOCK.WAV")
 	visible = true
@@ -129,6 +135,10 @@ func _process(delta: float) -> void:
 	if not _frames.is_empty():
 		_anim_time += SEQUENCE_FPS * delta
 		_set_text_frame()
+	if _timer > 0.0:
+		_timer -= delta
+		if _timer <= 0.0:
+			_on_continue()
 
 # Scale the 640x480 layout to fit, centered (letterboxed).
 func _layout() -> void:
@@ -140,7 +150,10 @@ func _layout() -> void:
 func _unhandled_key_input(event: InputEvent) -> void:
 	if visible and event.is_pressed() and not event.is_echo():
 		var key := (event as InputEventKey).physical_keycode
-		if key == KEY_C or key == KEY_ESCAPE:
+		if key == KEY_S and not _save.disabled:
+			get_viewport().set_input_as_handled()
+			save_pressed.emit()
+		elif (key == KEY_C or key == KEY_ESCAPE) and not _continue.disabled:
 			get_viewport().set_input_as_handled()
 			_on_continue()
 

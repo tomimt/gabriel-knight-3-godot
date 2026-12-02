@@ -297,6 +297,37 @@ func get_location_count_all_timeblocks(actor: String, location: String) -> int:
 
 # ---- Persistence ----
 
+# Whole progress state as a Dictionary (save games; GK3SaveManager).
+func get_state() -> Dictionary:
+	return {
+		"score": _score, "score_events": _score_events.duplicate(true), "flags": _flags.duplicate(true),
+		"game_variables": _game_variables.duplicate(true), "chat_counts": _chat_counts.duplicate(true),
+		"topic_counts": _topic_counts.duplicate(true), "noun_verb_counts": _noun_verb_counts.duplicate(true),
+		"timeblock": _timeblock, "last_timeblock": _last_timeblock, "changing_timeblock": _changing_timeblock,
+		"ego": _ego, "location": _location, "last_location": _last_location,
+		"actor_locations": _actor_locations.duplicate(true), "location_counts": _location_counts.duplicate(true),
+		"location_timeblock_counts": _location_timeblock_counts.duplicate(true),
+	}
+
+func set_state(state: Dictionary) -> void:
+	_score = int(state.get("score", 0))
+	_score_events = (state.get("score_events", {}) as Dictionary).duplicate(true)
+	_flags = (state.get("flags", {}) as Dictionary).duplicate(true)
+	_game_variables = (state.get("game_variables", {}) as Dictionary).duplicate(true)
+	_chat_counts = (state.get("chat_counts", {}) as Dictionary).duplicate(true)
+	_topic_counts = (state.get("topic_counts", {}) as Dictionary).duplicate(true)
+	_noun_verb_counts = (state.get("noun_verb_counts", {}) as Dictionary).duplicate(true)
+	_timeblock = str(state.get("timeblock", ""))
+	_last_timeblock = str(state.get("last_timeblock", ""))
+	_changing_timeblock = bool(state.get("changing_timeblock", false))
+	_ego = str(state.get("ego", DEFAULT_EGO))
+	_location = str(state.get("location", ""))
+	_last_location = str(state.get("last_location", ""))
+	_actor_locations = (state.get("actor_locations", {}) as Dictionary).duplicate(true)
+	_location_counts = (state.get("location_counts", {}) as Dictionary).duplicate(true)
+	_location_timeblock_counts = (state.get("location_timeblock_counts", {}) as Dictionary).duplicate(true)
+	score_changed.emit(_score)
+
 func save_state(path: String = "user://game_progress.cfg") -> bool:
 	var cfg := ConfigFile.new()
 	cfg.set_value("score", "score", _score)

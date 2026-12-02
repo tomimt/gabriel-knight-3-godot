@@ -17,6 +17,9 @@ const KIND_ACTION := "action"
 const KIND_INVENTORY := "inventory"
 const KIND_CANCEL := "cancel"
 const KIND_INSPECT := "inspect"   # built-in INSPECT / INSPECT_UNDO (camera inspect)
+const KIND_PICKUP := "pickup"               # inventory: make the item active
+const KIND_INV_INSPECT := "inv_inspect"     # inventory: show the item's close-up
+const KIND_INV_UNINSPECT := "inv_uninspect" # close-up: back out of it
 
 # Inventory items whose verb differs from the item name (hard-coded in GK3;
 # gengine ActionBar::Show).
@@ -76,6 +79,31 @@ static func with_inspect(entries: Array, inspecting: bool) -> Array:
 		out.append(entry)
 	if not has_wanted:
 		out.push_front({ "verb": wanted, "kind": KIND_INSPECT, "action": {} })
+	return out
+
+# Verbs the inventory screens add to an item's bar.
+# - Inventory grid (gengine InventoryScreen::OnItemClicked): PICKUP ("make
+#   active") right after LOOK (or first), then INSPECT (close-up) at the front.
+# - Close-up (InventoryInspectScreen::OnClicked): PICKUP likewise if the item is
+#   owned and the bar has none, and INSPECT_UNDO at the front. SCANNER is removed
+#   when the close-up isn't on top of the inventory screen.
+static func with_inventory_verbs(entries: Array, closeup: bool, item_owned: bool, inventory_showing: bool) -> Array:
+	var out := entries.duplicate()
+	var has_verb := func(verb: String) -> bool:
+		return out.any(func(e: Dictionary) -> bool: return e.verb == verb)
+	if closeup and not inventory_showing:
+		out = out.filter(func(e: Dictionary) -> bool: return e.verb != "SCANNER")
+	if not closeup or (item_owned and not has_verb.call("PICKUP")):
+		var look := -1
+		for i in out.size():
+			if out[i].verb == "LOOK":
+				look = i
+				break
+		out.insert(look + 1, { "verb": "PICKUP", "kind": KIND_PICKUP, "action": {} })
+	if not closeup:
+		out.push_front({ "verb": "INSPECT", "kind": KIND_INV_INSPECT, "action": {} })
+	elif not has_verb.call("INSPECT_UNDO"):
+		out.push_front({ "verb": "INSPECT_UNDO", "kind": KIND_INV_UNINSPECT, "action": {} })
 	return out
 
 # INSPECT/INSPECT_UNDO first, then by verb (gengine SortActions).

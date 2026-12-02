@@ -75,10 +75,17 @@ Also done: scene objects (`scene_objects.gd`), the VERBS.TXT action bar (`verb_m
 boundary (`walker_boundary.gd`, pathfinding), GAS fidgets (`gas_script.gd`,
 `gas_player.gd`, `fidget_controller.gd`), dialogue/lip sync/sounds
 (`dialogue_manager.gd`), NPC walking, and the timeblock flow (`timeblock_screen.gd`).
-Open items are in the roadmap (eyes/moods, soundtracks, save/load, inventory UI). Debug overlays are hidden;
-P toggles them. The biggest remaining gap is the ~84 unimplemented sysfuncs (animation, camera,
-dialogue, walking); scene scripts already call them. `tests/test_sheep_api_real.gd` prints
-which are called most.
+All sysfuncs the shipped scripts use are registered (a few are stubs, as in gengine).
+Save/load is done too (`save_manager.gd`, `save_load_screen.gd`; F5/F6 quick save/load).
+GK3 UI subsystems done: inventory + close-up/LSR book (`inventory_screen.gd`,
+`inventory_inspect_screen.gd`; I key), binoculars (`binocs_overlay.gd`) with the
+SetScene BSP override, fingerprint kit (`fingerprint_screen.gd`) and GPS (`gps_overlay.gd`).
+Text uses GK3's .FON bitmap fonts or a modern font, with a scalable text size
+(`gk3_bitmap_font.gd`, `ui_fonts.gd`, `game_settings.gd` autoload `GameSettings`,
+`options_panel.gd`). Open items are in the roadmap (driving map, Sidney). Debug overlays are hidden; P toggles them.
+`tests/test_sheep_api_real.gd` reports sysfunc coverage against the shipped scripts.
 
 Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime
-from the user's exe (`gk3_exe_tables.gd`); don't commit extracted game data.
+from the user's exe (`gk3_exe_tables.gd`); don't commit extracted game data. Exception: values
+the exe only embeds as code immediates (fingerprint kit objects, starting inventory) are ported
+from gengine's reconstruction, with a citation.

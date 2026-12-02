@@ -1,0 +1,172 @@
+extends Control
+class_name GK3OptionsPanel
+
+# GK3OptionsPanel — game options (GameSettings): font style (original GK3
+# bitmap fonts / modern) and text size (auto or a fixed scale), with a caption
+# preview, plus mouse-look and camera movement speeds. Changes apply and save
+# at once.
+
+signal closed
+
+const SCALE_LABELS := ["Auto (window size)", "1x (original)", "1.5x", "2x", "3x", "4x"]
+
+var settings: Node = null                # GameSettings
+var style_preview := Callable()          # (label: Label) -> void: style like a caption
+
+var _font: OptionButton
+var _scale: OptionButton
+var _preview: Label
+var _note: Label
+var _look_speed: HSlider
+var _move_speed: HSlider
+var _look_value: Label
+var _move_value: Label
+var _free_camera: CheckBox
+
+
+func _init() -> void:
+	name = "OptionsPanel"
+	set_anchors_preset(Control.PRESET_FULL_RECT)
+	mouse_filter = Control.MOUSE_FILTER_STOP
+	visible = false
+	var shade := ColorRect.new()
+	shade.color = Color(0, 0, 0, 0.6)
+	shade.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(shade)
+	var center := CenterContainer.new()
+	center.set_anchors_preset(Control.PRESET_FULL_RECT)
+	add_child(center)
+	var panel := PanelContainer.new()
+	center.add_child(panel)
+	var box := VBoxContainer.new()
+	box.add_theme_constant_override("separation", 10)
+	panel.add_child(box)
+	var title := Label.new()
+	title.text = "Options"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(title)
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 16)
+	box.add_child(grid)
+	var font_label := Label.new()
+	font_label.text = "Font"
+	grid.add_child(font_label)
+	_font = OptionButton.new()
+	_font.add_item("Original (GK3)")
+	_font.add_item("Modern")
+	_font.item_selected.connect(_on_font_selected)
+	grid.add_child(_font)
+	var scale_label := Label.new()
+	scale_label.text = "Text size"
+	grid.add_child(scale_label)
+	_scale = OptionButton.new()
+	for t in SCALE_LABELS:
+		_scale.add_item(t)
+	_scale.item_selected.connect(_on_scale_selected)
+	grid.add_child(_scale)
+	_look_speed = _add_speed_row(grid, "Mouse look speed")
+	_look_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
+	_look_speed.value_changed.connect(func(v: float) -> void:
+		_look_value.text = "%.1fx" % v
+		if settings != null:
+			settings.set_mouse_look_speed(v))
+	_move_speed = _add_speed_row(grid, "Camera move speed (WASD)")
+	_move_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
+	_move_speed.value_changed.connect(func(v: float) -> void:
+		_move_value.text = "%.1fx" % v
+		if settings != null:
+			settings.set_camera_move_speed(v))
+	_free_camera = CheckBox.new()
+	_free_camera.text = "Debug: free camera (ignore camera bounds)"
+	_free_camera.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_debug_free_camera(on))
+	box.add_child(_free_camera)
+	_note = Label.new()
+	_note.text = "Original fonts scale in whole steps to stay sharp."
+	_note.modulate = Color(1, 1, 1, 0.7)
+	box.add_child(_note)
+	var preview_box := PanelContainer.new()
+	var preview_bg := StyleBoxFlat.new()
+	preview_bg.bg_color = Color(0.08, 0.08, 0.1)
+	preview_bg.set_content_margin_all(12)
+	preview_box.add_theme_stylebox_override("panel", preview_bg)
+	box.add_child(preview_box)
+	_preview = Label.new()
+	_preview.text = "Mosely, what are you doing here?"
+	_preview.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	preview_box.add_child(_preview)
+	var close := Button.new()
+	close.text = "Close"
+	close.pressed.connect(close_panel)
+	box.add_child(close)
+
+# A label + [slider, value] row; returns the slider (0.1x-5x, default 1x).
+func _add_speed_row(grid: GridContainer, text: String) -> HSlider:
+	var label := Label.new()
+	label.text = text
+	grid.add_child(label)
+	var row := HBoxContainer.new()
+	var slider := HSlider.new()
+	slider.min_value = 0.1
+	slider.max_value = 5.0
+	slider.step = 0.1
+	slider.value = 1.0
+	slider.custom_minimum_size = Vector2(160, 0)
+	slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	row.add_child(slider)
+	var value := Label.new()
+	value.text = "1.0x"
+	value.custom_minimum_size = Vector2(44, 0)
+	row.add_child(value)
+	grid.add_child(row)
+	return slider
+
+func open() -> void:
+	if settings != null:
+		_look_speed.set_value_no_signal(float(settings.mouse_look_speed))
+		_move_speed.set_value_no_signal(float(settings.camera_move_speed))
+		_look_value.text = "%.1fx" % float(settings.mouse_look_speed)
+		_move_value.text = "%.1fx" % float(settings.camera_move_speed)
+		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
+		_font.select(0 if settings.is_original_font() else 1)
+		var index := 0
+		for i in GameSettingsScales.values().size():
+			if is_equal_approx(float(GameSettingsScales.values()[i]), float(settings.text_scale)):
+				index = i
+		_scale.select(index)
+	refresh_preview()
+	visible = true
+
+func close_panel() -> void:
+	if visible:
+		visible = false
+		closed.emit()
+
+func refresh_preview() -> void:
+	if style_preview.is_valid():
+		style_preview.call(_preview)
+	_note.visible = settings == null or settings.is_original_font()
+
+func _on_font_selected(index: int) -> void:
+	if settings != null:
+		settings.set_font_style("original" if index == 0 else "modern")
+	refresh_preview()
+
+func _on_scale_selected(index: int) -> void:
+	if settings != null:
+		settings.set_text_scale(float(GameSettingsScales.values()[index]))
+	refresh_preview()
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if visible and event.is_pressed() and (event as InputEventKey).physical_keycode == KEY_ESCAPE:
+		get_viewport().set_input_as_handled()
+		close_panel()
+
+
+# The scale steps offered (GameSettings.TEXT_SCALES; kept here so the panel
+# works without the autoload in tests).
+class GameSettingsScales:
+	static func values() -> Array:
+		return [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]

@@ -31,6 +31,7 @@ var string_consts := {}            # data offset (int) -> String
 var variables: Array = []          # [{name, type:int, int_value, float_value, string_value}]
 var functions := {}                # name (String) -> bytecode offset (int)
 var bytecode := PackedByteArray()
+var source_text := ""               # Sheep source when compiled at runtime (NVC/SIF), for save games
 
 
 static func is_compiled_sheep(data: PackedByteArray) -> bool:
