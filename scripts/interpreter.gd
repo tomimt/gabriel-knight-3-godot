@@ -76,6 +76,10 @@ var _camera_collider: CharacterBody3D = null
 var _camera_block_models = {}       # CameraBoundaryBlockModel names (lower)
 var _ambient_lights = []          # [{ pos (world), radius, color }] BSP lights for actor ambient
 var _global_light_world = Vector3(0, 1000, 0)   # SIF globalLight
+var _timeblock_rules: GK3TimeblockRules = null   # when a timeblock is complete (timeblock_rules.gd)
+var _timeblock_change_pending = false        # Sheep SetTime seen, flow not started yet
+var _driving_follow = 0                      # follow mode for the next driving map open
+var _strings = {}                            # STRINGS.TXT key (lower) -> text, loaded on first use
 var mouse_look = false
 var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
@@ -330,6 +334,8 @@ func _input(event: InputEvent) -> void:
 			return
 		var keycode = event.keycode
 		var physical_keycode = event.physical_keycode
+		if is_driving_screen_showing() and physical_keycode in [KEY_M, KEY_TAB, KEY_I]:
+			return
 		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
 			if mouse_look:
 				set_mouse_look(false)
@@ -875,6 +881,8 @@ func _get_or_create_ingame_menu() -> Control:
 	return menu
 
 func _process(delta: float) -> void:
+	if game_hud != null and game_hud.visible and is_sidney_showing():
+		game_hud.visible = false
 	if player_body != null and is_instance_valid(player_body):
 		_ground_player_body()
 		_update_ego_walk_animation()
@@ -3800,6 +3808,11 @@ func _on_scene_request(kind: String, args: Array, done: Callable) -> void:
 			_show_finished_screen()
 		"binocs":
 			show_binocs()
+		"sidney":
+			show_sidney()
+		"driving":
+			# gengine ShowDrivingInterface / FollowOnDrivingMap: returns at once.
+			show_driving_screen(int(args[0]))
 		"fingerprint":
 			show_fingerprint(str(args[0]))
 		"set_scene":
@@ -4270,10 +4283,265 @@ func _ui_screen_showing() -> bool:
 	var options = get_node_or_null("OptionsLayer/OptionsPanel")
 	if options != null and options.visible:
 		return true
-	if is_inventory_showing() or is_inventory_inspect_showing() or _ingame_menu_visible() or is_binocs_showing() or is_fingerprint_showing():
+	if is_inventory_showing() or is_inventory_inspect_showing() or _ingame_menu_visible() or is_binocs_showing() or is_fingerprint_showing() or is_driving_screen_showing() or is_sidney_showing():
 		return true
 	var save_screen = get_node_or_null("SaveLoadLayer/SaveLoadScreen")
 	return save_screen != null and save_screen.visible
+
+# ---- Driving map (gengine DrivingScreen; Sheep ShowDrivingInterface / FollowOnDrivingMap) ----
+# "MAP" is a UI location. Showing the map changes the location to MAP (which
+# runs CheckTimeblockComplete$, see _change_location); if that starts a
+# timeblock change, the map opens after the timeblock card (the timeblock flow
+# "loads" MAP). A button changes the location again; the map closes once the
+# new scene starts loading. The 3D scene behind it stays loaded but covered.
+
+func _get_driving_screen() -> GK3DrivingScreen:
+	var screen = get_node_or_null("DrivingLayer/DrivingScreen") as GK3DrivingScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "DrivingLayer"
+	layer.layer = 13   # below captions (15) and the menus
+	add_child(layer)
+	screen = GK3DrivingScreen.new()
+	if not asset_loader.find_asset(current_result_data, "PATHDATA.TXT").is_empty():
+		screen.path_data = GK3DrivingScreen.parse_path_data(asset_loader.read_asset(current_result_data, "PATHDATA.TXT").get_string_from_ascii())
+	screen.texture_loader = _texture_by_name
+	screen.text_lookup = _localized_string
+	var progress = scene_logic.progress
+	screen.get_timeblock = func() -> String: return str(progress.get_timeblock())
+	screen.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+	screen.get_nv_count = func(noun: String, verb: String) -> int: return int(progress.get_noun_verb_count(noun, verb))
+	screen.inc_nv_count = func(noun: String, verb: String) -> void: progress.inc_noun_verb_count(noun, verb)
+	screen.is_actor_at = func(actor: String, location: String) -> bool: return bool(progress.is_actor_at_location(actor, location))
+	screen.set_actor_location = func(actor: String, location: String) -> void: progress.set_actor_location(actor, location)
+	screen.set_game_variable = func(var_name: String, value: int) -> void: progress.set_game_variable(var_name, value)
+	screen.run_sheep = func(source: String, done: Callable) -> void:
+		scene_logic.actions.execute_custom_action("", "", "", source, func(_a: Dictionary) -> void:
+			if done.is_valid():
+				done.call())
+	screen.play_soundtrack = _play_soundtrack
+	screen.stop_soundtrack = func(soundtrack_name: String) -> void: _stop_soundtracks(soundtrack_name)
+	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
+	screen.location_chosen.connect(func(location: String) -> void: _change_location(location.to_upper()))
+	screen.closed.connect(func() -> void:
+		if game_hud != null:
+			game_hud.visible = true)
+	layer.add_child(screen)
+	return screen
+
+func is_driving_screen_showing() -> bool:
+	var screen = get_node_or_null("DrivingLayer/DrivingScreen")
+	return screen != null and screen.is_showing()
+
+# gengine GK3UI::FollowingOnDrivingScreen.
+func is_driving_following() -> bool:
+	var screen = get_node_or_null("DrivingLayer/DrivingScreen")
+	return screen != null and screen.is_following()
+
+# gengine DrivingScreen::Show: remember where we drive from, then change to MAP.
+func show_driving_screen(follow_mode: int) -> void:
+	if scene_logic == null:
+		return
+	var location = str(scene_logic.progress.get_location()).to_upper()
+	var screen = _get_driving_screen()
+	if location != "MAP" and location != "":
+		screen.driving_from = location
+	_driving_follow = follow_mode
+	_change_location("MAP")
+
+func _open_driving_screen(follow_mode: int) -> void:
+	set_mouse_look(false)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if action_bar != null and action_bar.is_showing():
+		action_bar.dismiss()
+	if player_body != null and is_instance_valid(player_body):
+		player_body.stop_walking()
+	# The scene is "unloaded": its soundtracks stop (the map plays its own).
+	_stop_soundtracks()
+	if game_hud != null:
+		game_hud.visible = false
+	var screen = _get_driving_screen()
+	screen.open(follow_mode, screen.driving_from)
+
+# STRINGS.TXT (gengine Localizer; locale prefix E = ESTRINGS.TXT first).
+func _localized_string(key: String) -> String:
+	if _strings.is_empty():
+		_strings["#loaded"] = ""
+		for asset in ["ESTRINGS.TXT", "STRINGS.TXT"]:
+			if asset_loader.find_asset(current_result_data, asset).is_empty():
+				continue
+			for raw in asset_loader.read_asset(current_result_data, asset).get_string_from_ascii().split("\n"):
+				var line = raw.strip_edges()
+				if line == "" or line.begins_with(";") or line.begins_with("//") or line.begins_with("["):
+					continue
+				var eq = line.find("=")
+				if eq > 0:
+					_strings[line.substr(0, eq).strip_edges().to_lower()] = line.substr(eq + 1).strip_edges().replace("\\n", "\n")
+			break
+	return str(_strings.get(key.to_lower(), ""))
+
+# ---- Sidney (gengine Sidney; Sheep ShowSidney / DoesSidneyFileExist) ----
+# The computer in R25. Its file system (GK3SidneyFiles) lives as long as the
+# game and is saved with it; the screen is built on first use. Exiting returns
+# to R25 and runs R25_ALL ExitSidney$ (gengine Sidney::Hide).
+
+var _sidney_files: GK3SidneyFiles = null
+var _sidney_email: GK3SidneyEmail = null
+var _sidney_translate: GK3SidneyTranslate = null
+var _sidney_make_id: GK3SidneyMakeId = null
+var _sidney_suspects: GK3SidneySuspects = null
+var _sidney_text = {}
+
+func _sidney_file_system() -> GK3SidneyFiles:
+	if _sidney_files == null:
+		_sidney_files = GK3SidneyFiles.new()
+		_sidney_files.text_lookup = _sidney_string
+		_sidney_files.change_score = func(event: String) -> void:
+			if scene_logic != null:
+				scene_logic.progress.change_score(event)
+	return _sidney_files
+
+func _sidney_mail() -> GK3SidneyEmail:
+	if _sidney_email == null:
+		_sidney_email = GK3SidneyEmail.new()
+		if not asset_loader.find_asset(current_result_data, "ESIDNEYEMAIL.TXT").is_empty():
+			_sidney_email.emails = GK3SidneyEmail.parse_emails(asset_loader.read_asset(current_result_data, "ESIDNEYEMAIL.TXT").get_string_from_ascii())
+		var progress = scene_logic.progress
+		_sidney_email.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+		_sidney_email.set_flag = func(flag: String) -> void: progress.set_flag(flag)
+		_sidney_email.get_var = func(var_name: String) -> int: return int(progress.get_game_variable(var_name))
+		_sidney_email.change_score = func(event: String) -> void: progress.change_score(event)
+		_sidney_email.timeblock_order = func() -> int: return GK3TimeblockRules.order_of(str(progress.get_timeblock()))
+		_sidney_email.is_grace = func() -> bool: return _ego_name().nocasecmp_to("Grace") == 0
+	return _sidney_email
+
+func _sidney_translator() -> GK3SidneyTranslate:
+	if _sidney_translate == null:
+		_sidney_translate = GK3SidneyTranslate.new()
+		var progress = scene_logic.progress
+		_sidney_translate.files = _sidney_file_system()
+		_sidney_translate.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+		_sidney_translate.set_flag = func(flag: String) -> void: progress.set_flag(flag)
+		_sidney_translate.change_score = func(event: String) -> void: progress.change_score(event)
+		_sidney_translate.ego_name = _ego_name
+	return _sidney_translate
+
+func _sidney_id_maker() -> GK3SidneyMakeId:
+	if _sidney_make_id == null:
+		_sidney_make_id = GK3SidneyMakeId.new()
+		var progress = scene_logic.progress
+		_sidney_make_id.ego_name = _ego_name
+		_sidney_make_id.get_timeblock = func() -> String: return str(progress.get_timeblock())
+		_sidney_make_id.has_item = func(item: String) -> bool:
+			return scene_logic.inventory != null and scene_logic.inventory.has_item_for(_ego_name(), item)
+		_sidney_make_id.add_item = func(item: String) -> void:
+			if scene_logic.inventory != null:
+				scene_logic.inventory.add_item_for(_ego_name(), item)
+		_sidney_make_id.change_score = func(event: String) -> void: progress.change_score(event)
+	return _sidney_make_id
+
+func _sidney_suspect_list() -> GK3SidneySuspects:
+	if _sidney_suspects == null:
+		_sidney_suspects = GK3SidneySuspects.new()
+		var progress = scene_logic.progress
+		_sidney_suspects.files = _sidney_file_system()
+		_sidney_suspects.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+		_sidney_suspects.set_flag = func(flag: String) -> void: progress.set_flag(flag)
+		_sidney_suspects.change_score = func(event: String) -> void: progress.change_score(event)
+		_sidney_suspects.ego_name = _ego_name
+		_sidney_suspects.get_timeblock = func() -> String: return str(progress.get_timeblock())
+	return _sidney_suspects
+
+# ESIDNEY.TXT (gengine SidneyUtil localizers; the E prefix is always used).
+func _sidney_string(section: String, key: String) -> String:
+	if _sidney_text.is_empty():
+		_sidney_text = {"#": {}}
+		if not asset_loader.find_asset(current_result_data, "ESIDNEY.TXT").is_empty():
+			_sidney_text.merge(GK3SidneyFiles.parse_text(asset_loader.read_asset(current_result_data, "ESIDNEY.TXT").get_string_from_ascii()))
+	return str(_sidney_text.get(section.to_lower(), {}).get(key.to_lower(), ""))
+
+# A Sidney .FON in the current font style: the bitmap font itself, or the
+# modern font in that font's color.
+func _sidney_font(font_name: String) -> Dictionary:
+	if ui_fonts == null:
+		return {}
+	if ui_fonts.original_style():
+		var font = ui_fonts.bitmap_font(font_name)
+		if font != null:
+			return { "font": font, "size": GK3BitmapFont.glyph_height(font), "height": GK3BitmapFont.glyph_height(font), "color": Color.WHITE }
+	var parsed = ui_fonts.fon(font_name)
+	var height = 12
+	var bitmap = ui_fonts.bitmap_font(font_name)
+	if bitmap != null:
+		height = GK3BitmapFont.glyph_height(bitmap)
+	# Layout keeps the original glyph height ("height"); the text is a bit smaller.
+	return { "font": ui_fonts._modern(), "size": maxi(8, int(round(height * 0.85))), "height": height, "color": parsed.get("color", Color(1, 0.85, 0.3)) }
+
+func _get_sidney_screen() -> GK3SidneyScreen:
+	var screen = get_node_or_null("SidneyLayer/SidneyScreen") as GK3SidneyScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "SidneyLayer"
+	layer.layer = 11   # below the inventory / captions (15) and the action bar (20)
+	add_child(layer)
+	screen = GK3SidneyScreen.new()
+	screen.files = _sidney_file_system()
+	screen.email = _sidney_mail()
+	screen.translate = _sidney_translator()
+	screen.make_id = _sidney_id_maker()
+	screen.suspects = _sidney_suspect_list()
+	screen.texture_loader = _texture_by_name
+	screen.font_info = _sidney_font
+	screen.text_lookup = _sidney_string
+	var progress = scene_logic.progress
+	screen.run_sheep = func(source: String, done: Callable) -> void:
+		scene_logic.actions.execute_custom_action("", "", "", source, func(_a: Dictionary) -> void:
+			if done.is_valid():
+				done.call())
+	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
+	screen.ego_name = _ego_name
+	screen.get_timeblock = func() -> String: return str(progress.get_timeblock())
+	screen.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+	screen.set_flag = func(flag: String, on: bool) -> void:
+		if on:
+			progress.set_flag(flag)
+		else:
+			progress.clear_flag(flag)
+	screen.get_var = func(var_name: String) -> int: return int(progress.get_game_variable(var_name))
+	screen.set_var = func(var_name: String, value: int) -> void: progress.set_game_variable(var_name, value)
+	screen.is_busy = func() -> bool:
+		return is_inventory_showing() or is_inventory_inspect_showing() or scene_logic.actions.is_action_playing()
+	screen.closed.connect(_on_sidney_closed)
+	screen.subscreen_requested.connect(func(subscreen: String, _file_id: int) -> void:
+		if subscreen != "":
+			screen.show_notice("(%s is not available yet)" % subscreen))
+	layer.add_child(screen)
+	return screen
+
+func is_sidney_showing() -> bool:
+	var screen = get_node_or_null("SidneyLayer/SidneyScreen")
+	return screen != null and screen.is_showing()
+
+func show_sidney() -> void:
+	if scene_logic == null:
+		return
+	set_mouse_look(false)
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	if action_bar != null and action_bar.is_showing():
+		action_bar.dismiss()
+	if game_hud != null:
+		game_hud.visible = false
+	_get_sidney_screen().open()
+
+# gengine Sidney::Hide: back to R25, then R25_ALL ExitSidney$ (stand up from
+# the desk; some timeblock logic runs there too).
+func _on_sidney_closed() -> void:
+	if game_hud != null:
+		game_hud.visible = true
+	_change_location("R25", func() -> void:
+		scene_logic.actions.execute_custom_action("", "", "", "wait CallSheep(\"R25_ALL\", \"ExitSidney$\")", Callable()))
 
 # ---- Fingerprint kit (gengine FingerprintScreen; Sheep ShowFingerprintInterface) ----
 
@@ -4646,6 +4914,10 @@ func save_game(path: String, description: String, quick := false) -> bool:
 	var state = {
 		"progress": scene_logic.progress.get_state(),
 		"inventory": scene_logic.inventory.get_state() if scene_logic.inventory != null else {},
+		"sidney": _sidney_file_system().get_state(),   # gengine Sidney::OnPersist (files)
+		"sidney_email": _sidney_mail().get_state(),
+		"sidney_translate": _sidney_translator().get_state(),
+		"sidney_suspects": _sidney_suspect_list().get_state(),
 		"actions": scene_logic.actions.get_state(),
 		"sheep": scene_logic.api.get_state(),
 		"scene": _capture_scene_state() if not changing_timeblock else {},
@@ -4746,6 +5018,13 @@ func load_game(path: String) -> bool:
 	scene_logic.progress.set_state(state.get("progress", {}))
 	if scene_logic.inventory != null:
 		scene_logic.inventory.set_state(state.get("inventory", {}))
+	_sidney_file_system().set_state(state.get("sidney", {}))
+	_sidney_mail().set_state(state.get("sidney_email", {}))
+	_sidney_translator().set_state(state.get("sidney_translate", {}))
+	_sidney_suspect_list().set_state(state.get("sidney_suspects", {}))
+	if is_sidney_showing():
+		_get_sidney_screen().visible = false
+		_get_sidney_screen()._showing = false
 	scene_logic.actions.set_state(state.get("actions", {}))
 	scene_logic.api.set_state(state.get("sheep", {}))
 	var location = str(scene_logic.progress.get_location()).to_upper()
@@ -4765,6 +5044,12 @@ func load_game(path: String) -> bool:
 		scene_logic.progress.end_timeblock_change(timeblock)
 		_change_scene(location, timeblock, Callable())
 		return true
+	if location == "MAP":
+		start_timeblock = timeblock
+		_open_driving_screen(0)
+		return true
+	if is_driving_screen_showing():
+		_get_driving_screen().close()
 	_pending_restore = state
 	start_timeblock = timeblock
 	current_scene_key = location
@@ -5861,6 +6146,7 @@ func _setup_inventory(result_data: Dictionary) -> void:
 		inventory.give_starting_items()
 	for sig in ["item_added", "item_removed", "active_item_changed"]:
 		inventory.connect(sig, func(_actor: String, _item: String) -> void: _on_inventory_contents_changed())
+	scene_logic.api.sidney_file_exists = func(file: String) -> bool: return _sidney_file_system().has_file_named(file)
 	scene_logic.api.inventory_requested.connect(func(show: bool) -> void:
 		if show:
 			show_inventory()
@@ -5885,14 +6171,67 @@ func _can_open_inventory() -> bool:
 # Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
 # script yields control (deferred), then release its wait.
 func _on_sheep_location_change(location: String, done: Callable) -> void:
-	call_deferred("_change_scene", location.to_upper(), start_timeblock, done)
+	call_deferred("_change_location", location.to_upper(), done)
 
 func _on_sheep_timeblock_change(timeblock: String, done: Callable) -> void:
+	# Seen at once, so a location change waiting on CheckTimeblockComplete knows.
+	_timeblock_change_pending = true
 	# Deferred: the calling script yields first (gengine waits on the whole
 	# end-of-timeblock flow).
 	call_deferred("_run_timeblock_change", timeblock.to_upper(), done)
 
+# gengine LocationManager::ChangeLocationInternal: set the location, run the
+# timeblock completion check (GK3TimeblockRules). If that
+# started a timeblock change, the timeblock flow loads the location; otherwise
+# load it (unless already there). Following on the driving map skips the check
+# (gengine HACK: no premature 102P completion).
+func _change_location(location: String, done := Callable()) -> void:
+	var progress = scene_logic.progress
+	var same = str(progress.get_location()).nocasecmp_to(location) == 0 and location != "MAP"
+	progress.set_location(location)
+	if is_driving_following():
+		_change_scene(location, start_timeblock, done)
+		return
+	_timeblock_change_pending = false
+	_run_timeblock_check(func() -> void:
+		if _timeblock_change_pending or changing_timeblock or progress.is_changing_timeblock():
+			if done.is_valid():
+				done.call()
+			return
+		if same:
+			if done.is_valid():
+				done.call()
+			return
+		_change_scene(location, start_timeblock, done))
+
+func _run_timeblock_check(finish: Callable) -> void:
+	if _timeblock_rules == null:
+		_timeblock_rules = GK3TimeblockRules.new()
+		_timeblock_rules.progress = scene_logic.progress
+		_timeblock_rules.has_item = func(item: String) -> bool:
+			return scene_logic.inventory != null and scene_logic.inventory.has_item_for(_ego_name(), item)
+	var result = _timeblock_rules.check()
+	if not result.is_empty():
+		# Like Sheep SetLocationTime / SetTime: the timeblock flow loads the location.
+		print("Timeblock complete: %s -> %s" % [scene_logic.progress.get_timeblock(), result.timeblock])
+		if str(result.location) != "":
+			scene_logic.progress.set_location(str(result.location))
+		_timeblock_change_pending = true
+		call_deferred("_run_timeblock_change", str(result.timeblock), Callable())
+	finish.call()
+
 func _change_scene(location: String, timeblock: String, done: Callable) -> void:
+	if location == "MAP":
+		# The driving map is a UI location (gengine DrivingScreen::Show); also when a
+		# timeblock change happened on the way to it (TimeblockScreen::Hide).
+		start_timeblock = timeblock
+		_open_driving_screen(_driving_follow)
+		_driving_follow = 0
+		if done.is_valid():
+			done.call()
+		return
+	if is_driving_screen_showing():
+		_get_driving_screen().close()
 	print("Scene change requested by Sheep: %s / %s" % [location, timeblock])
 	# Scene-layer threads end with the scene (gengine stops the layer's Sheep).
 	scene_logic.api.vm.stop_execution(scene_logic.api.top_layer_tag)

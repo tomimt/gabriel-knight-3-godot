@@ -52,6 +52,7 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - `Space` and `Ctrl` move vertically.
 - Camera movement stays inside the scene's camera bounds (from the scene's SIF, or the room walls), keeping its height above the floor. Options → "Debug: free camera" turns this off. During cutscenes (any scripted action) the camera follows the script and can't be moved, as in the original.
 - Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays.
+- On the driving map, click a location to go there. `Escape` or right click drives back to where you came from. That isn't in the original, which only lets you pick a location.
 - Right click → Options sets the display (windowed/fullscreen), UI size, font, text size, mouse look speed and camera move speed.
 - Options also has two experimental graphics settings: modern (real-time) character lighting and real-time character shadows. Both are off by default, which keeps the original look.
 - `F11` or `Alt+Enter` toggles fullscreen. The game renders at the screen's native resolution; the UI (verb icons, HUD, screens) scales up automatically on larger screens (2x at 1080p), or by the chosen UI size.

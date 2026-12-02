@@ -50,8 +50,8 @@ func _load_tables() -> void:
 		var comment := line.find("//")
 		if comment >= 0:
 			line = line.substr(0, comment).strip_edges()
-		if line.begins_with("[") and line.ends_with("]"):
-			section = line.substr(1, line.length() - 2).to_upper()
+		if line.begins_with("[") and line.length() > 2:   # a missing ']' is accepted (gengine IniReader)
+			section = line.substr(1, (line.rfind("]") if line.rfind("]") > 0 else line.length()) - 1).to_upper()
 			continue
 		var eq := line.find("=")
 		if section != "FONTCOLORS" or eq <= 0:

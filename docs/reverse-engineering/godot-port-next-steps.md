@@ -349,7 +349,7 @@ runtime, so a Sheep compiler was the prerequisite.
     conversation's initial/final camera. CutToCameraAngle / ForceCutToCameraAngle /
     GlideToCameraAngle (gengine Scene::SetCameraPosition).
   - Lip sync (gengine FaceController): LIPSYNCH blends <face>_MOUTHnn onto the
-    actor's <face>_FACE texture at FACES.TXT "Mouth Offset" (eyes/blinks not yet).
+    actor's <face>_FACE texture at FACES.TXT "Mouth Offset" (blinks were added later).
   - Sounds: ANM [SOUNDS] (2D, or 3D at a model or x/y/z with min/max distance; YAK
     VO lines), PlaySound (waits) / StopSound / StopAllSounds; WAVs decode with the
     FFmpeg fallback, cached.
@@ -363,7 +363,8 @@ runtime, so a Sheep compiler was the prerequisite.
     > 30 units away, gengine Walker) then the loop, stop anim on arrival; SetWalkAnim
     overrides. NPCs walk along walker-boundary paths at their walk cycle's stride
     speed (WalkTo, WalkToAnimation; WalkNear/WalkNearModel/WalkToSeeModel best effort
-    — stubs in gengine). DOR facing helpers aren't needed: walk cycles play anchored.
+    — stubs in gengine). Walk cycles play anchored; DOR facing helpers were added
+    later (see "Walking facing").
   - Verified in LBY 110A: JEAN:TALK cuts to DESK_TWO_1, Jean's two lines play with VO,
     captions and lip sync, then the topic bar; Jean walks 280 units across the lobby
     with her walk cycle.
@@ -412,11 +413,11 @@ runtime, so a Sheep compiler was the prerequisite.
     FinishedScreen, SetBoundaryMap.
   - Stubs, as in gengine: TurnHead, Glance, Lookit*, StartMorphAnimation,
     SetCameraAngleType, UploadSceneLightmaps, ClearDefaultDialogueCamera, Add*,
-    IsCameraGlideEnabled (= 1); camera boundaries and forced cuts are recorded only
-    (the camera is free and cinematic cuts are always on).
-  - Not implemented (warn + continue): SetScene/SetSceneNoPreloadTextures (BSP swap),
-    and the GK3 UI subsystems Sidney, binoculars, fingerprint kit, driving map, the Le
-    Serpent Rouge book.
+    IsCameraGlideEnabled (= 1). Camera boundaries were implemented later (see
+    "Camera bounds"); forced cuts lock the camera (see "Camera lock").
+  - Not implemented (warn + continue): ShowSidney. SetScene, the binoculars, the
+    fingerprint kit, the LSR book and the driving map (ShowDrivingInterface /
+    FollowOnDrivingMap) were added later (GK3 UI subsystems).
   - Tested: `tests/test_sheep_api.gd` — 74 checks, 0 failures.
 
 ## Save / load
@@ -732,19 +733,188 @@ runtime, so a Sheep compiler was the prerequisite.
   - FPS in the automated run: 52 with shadows, 38 with modern lighting as well.
   - `tests/test_fonts.gd` now 53 checks (settings + panel).
 
+- [x] SIF/INI section headers without a closing `]` (gengine IniReader: "GK3
+  sometimes forgets to put a ']'").
+  - 61 headers in 18 SIFs (mostly outdoor locations: CD1, CDB, CSD, LER, LHE, LHI,
+    LHM, MAG, OFF, PL5, POU, RC2, RL1, RL2, TR1, TR2, WDB, WOD) were not seen as
+    sections. Their conditional blocks (scene variant, camera bounds, actors, models)
+    applied regardless of the time. For example, CD1 at 102P loaded CD1_N.SCN (night
+    sky) instead of CD1_A.
+  - asset_loader, binocs, GPS and font parsers now accept a missing `]`.
+  - Verified: CD1 102P → CD1_A.SCN, daytime sky.
+- [x] Performance: the automated runs that used to render at ~6 fps now hold 60 fps
+  (R25, CD1). The likely cause was per-actor multipass lighting from the 64 Omni
+  lights, which actors no longer use.
+
+- [x] Timeblock completion: `scripts/timeblock_rules.gd` (`GK3TimeblockRules`),
+  run on every location change.
+  - **Recovered from GK3.exe:** SetLocation → location request → `FUN_005206ad`,
+    which loops `FUN_00492266` (one switch case per timeblock). Details and decoded
+    indices are in the analysis doc, "Timeblock completion". Before this, our port
+    only advanced time through scripted SetTime calls, so most timeblocks never ended.
+  - The rules are a declarative table of the decoded conditions:
+    - location gate
+    - noun/verb and topic counts (≥ or ==)
+    - flags, ego's inventory, game variables
+    - 210A also moves to CSE
+  - Like the exe, it chains through consecutive complete timeblocks and changes once.
+    It never completes a timeblock before the last completed one.
+  - The exe differs from gengine's reconstruction (`Timeblocks.shp`) in 9 timeblocks;
+    the exe wins. One gap: 306P reads an undecoded field (+0x87c); gengine's "visited
+    R27" stands in for it.
+  - No gengine code or Sheep source is in the repo (an earlier version ran gengine's
+    .shp verbatim; removed).
+  - Sheep SetLocation → `interpreter._change_location`: set the location, run the
+    check, then load the scene, unless a timeblock change started (the timeblock flow
+    then loads the location after the card) or the location didn't change. Following
+    on the driving map skips the check (gengine's 102P hack). The timeblock flow and
+    save loading load directly.
+  - Driving map, checked against the exe: CSD/LHM/LER appear at FOLLOW > 1, and
+    finishing the Buthane/Wilkes chase increments FOLLOW.
+  - Verified in game: at 110A with the requirements met, entering RC1 starts the
+    110A → 112P card. Without them, or from R25, the scene just loads.
+  - `tests/test_timeblock_rules.gd` — 53 checks, 0 failures.
+- [x] Driving map: `scripts/driving_screen.gd` (`GK3DrivingScreen`, gengine
+  DrivingScreen / DrivingScreenBlip; Sheep ShowDrivingInterface, FollowOnDrivingMap).
+  - "MAP" is a UI location. Showing the map changes the location to MAP, so the
+    timeblock check runs; if a timeblock change starts, the map opens after the card.
+    The 3D scene behind it stays loaded but covered, and its soundtracks stop.
+  - DM_BASE fit to the window on black. 16 location buttons (DM_<id>_UL / DM_<id>
+    hover, MAPSWOOSH hover sound, STRINGS "dm_<id>" tooltips).
+  - Button rules ported from gengine (exe code tables, per the project policy):
+    - when each button is enabled (timeblock, MarkedTheSite, FOLLOW / BINOCULARS counts)
+    - TRE → PLO
+    - PL6 → CSE inside the gate at 202P/212P
+    - the BikeLocation game variable
+    - TR1 refused on day 3, LHE refused at 106P/202A
+  - Blips move along PATHDATA.TXT, one point per 0.2 s:
+    - Ego is green and blinks.
+    - Idle NPC loops at 102P, 104P, 106P and 202P.
+    - In follow mode (1 Buthane, 2 Wilkes, 4 Lady Howard, 5 Prince James' men,
+      6 Estelle), ego trails the NPC and the buttons are inactive. Each route ends
+      with gengine's dialogue, button and actor-location updates; Lady Howard drives
+      back automatically.
+  - Music: MAP302A at 202A, otherwise MAPGABEGENDAY1; MAPFOLLOWGEN when following;
+    MAPHARLEYAWAY on open, MAPHARLEYARRIVE on close. The 202A sedan line plays once.
+  - Additions not in gengine: Esc or right-click drives back to where you came from
+    (gengine has Cancel but never calls it). A save made on the map reopens it.
+  - Not done: FlashLocation is implemented, but the hint system that calls it isn't.
+  - Verified in game: R25 → map → PLO loads PLO with BikeLocation 12. Following
+    Wilkes at 102P ends at PL4, and LER appears with Wilkes at LER.
+  - `tests/test_driving_screen.gd` — 71 checks, 0 failures.
+
+- [x] Sidney, stage 1 (shell): `scripts/sidney_screen.gd` (`GK3SidneyScreen`) and
+  `scripts/sidney_files.gd` (`GK3SidneyFiles`); gengine Sidney, SidneyFiles,
+  SidneyAddData, SidneyButton, SidneyFakeInputPopup. Sheep ShowSidney and
+  DoesSidneyFileExist.
+  - The 640x480 desktop (S_MAIN_SCN) is scaled to fit (whole-number scale from
+    1x up), with the room decoration around it; the lama photo shows only above
+    480 lines.
+  - Eight-button bar (B_<id>_U/H/D/X) and Exit. Gabriel refuses Search, E-Mail and
+    Analyze (gengine's dialogue ids).
+  - Exit returns to R25 and runs R25_ALL ExitSidney$.
+  - Text comes from ESIDNEY.TXT, fonts from the SID_*.FON bitmap fonts (or the
+    modern font in their colors).
+  - File system: 41 files in 6 directories, with score events and save state. The
+    table is exe-embedded and was rebuilt from data where possible:
+    - ids and inventory items from the inventory NVCs' SCANNER actions
+      (`SidScanner` = id + 1)
+    - display names from ESIDNEY.TXT `ScanItem<n>`
+    - internal names from the exe strings and the `sidneyMgr.h` comment in
+      INV_ALL.NVC, otherwise gengine's
+    - The NVCs correct gengine's swapped inventory items for files 9 and 10.
+  - Files: the file list window, with Grace's one-time empty-list hint. Picking a
+    file asks for the matching subscreen (image → Analyze, text/audio → Translate,
+    print/license → Suspects).
+  - Add Data runs on the shipped NVCs: UsingScanner + SidScanner, then the
+    IN_SIDNEY_ADD_DATA case (INV_ALL.NVC). It covers abort, already scanned, the
+    blinking "scanning", and the typed "input complete" popup. The 207A refusal is
+    included.
+  - Verified in game (R25, 110A): ShowSidney → Files → Add Data → the inventory
+    MAP/SCANNER action (case IN_SIDNEY_ADD_DATA) → file 19 added (+score) →
+    popup → Exit back to R25 with the HUD restored.
+  - `tests/test_sidney.gd` — 87 checks, 0 failures.
+  - Note for Analyze: INV_ALL.NVC's quoted original notes say `LSRState` is the
+    highest *contiguous* completed LSR step, while gengine counts the set flags.
+
+- [x] Sidney, stage 2: E-Mail (`scripts/sidney_email.gd`, `GK3SidneyEmail`), ported from
+  GK3.exe (analysis doc, "Sidney E-Mail"); gengine gave the structure.
+  - Shared pieces in `sidney_screen.gd`: the subscreen menu bar (`SidMenuBar`, from
+    gengine SidneyMenuBar), the subscreen background, MAIN MENU / close buttons,
+    windows, and wrapped labels.
+  - Mail from ESIDNEYEMAIL.TXT. EMail1-3 always; EMail4 from 312P; EMail5 from 306P
+    once the Serres symbols file is analyzed (SidAnalyzed bit 26); EMail6 with Egg.
+  - NEW E-MAIL sound and label blinking on every subscreen.
+  - List: unread in green. View: header fields, scrolling body, the
+    NEXT/PREVIOUS/REPLY/COMPOSE/PRINT/CLOSE buttons and the OPEN > E-MAIL FILE menu.
+  - Flags, score events and the delayed hermetic line match the exe.
+  - EMail4/5 layouts follow the exe's arithmetic.
+  - Also from the same exe function: Mosely's print is added on opening
+    (GotPMoselyPrint, from 205P).
+  - For Analyze: `SidAnalyzed` (bitfield, file numbers from 1) is what the exe
+    reads for analyzed files.
+  - Verified in game as Grace (306P, symbols analyzed): five mails listed in
+    green; EMail1/4/5 render; flags and scores set; Grace's line plays after 3 s.
+  - `tests/test_sidney_email.gd` — 38 checks, 0 failures.
+
+- [x] Sidney, stage 3: Translate (`scripts/sidney_translate.gd`, `GK3SidneyTranslate`),
+  ported from GK3.exe (analysis doc, "Sidney Translate").
+  - Shared: the Sidney popup (`SidPopup`, from gengine SidneyPopup): OK, YES/NO,
+    three choices, and text input.
+  - Files: SUM note, both tapes and the Arcadia text, with their languages and
+    score events. FROM/TO buttons; WrongFrom / "in English" / NoFurther.
+  - The Arcadia missing-word flow: the string must match SUMScript1. Completing
+    it sets ArcadiaComplete and scores. Gabriel's tape remarks set the
+    TranslatedXTape flags after 2 s.
+  - The view scrolls to the newly added text. Main FILES → a tape or text file
+    opens Translate with it.
+  - Verified in game as Grace: Abbe tape French → English; Arcadia → add text
+    "sum" → ArcadiaComplete, Grace's line, score.
+  - `tests/test_sidney_translate.gd` — 32 checks, 0 failures.
+
+- [x] Sidney, stage 4: Make ID (`scripts/sidney_make_id.gd`) and Suspects
+  (`scripts/sidney_suspects.gd`), ported from GK3.exe (analysis doc, "Sidney Make
+  ID" / "Sidney Suspects").
+  - Make ID:
+    - 15 jobs in five menus, the header and preview, Gabriel/Grace mugshots;
+    - PRINT with the exe's outcome table. Every printable ID scores; reprints
+      don't.
+  - Suspects:
+    - the suspect list grows (Montreaux at 202P; Mosely with his print at 205P);
+    - links with the exe's rules (one print / one license per suspect, shared
+      LH/Estelle license and parchments, six slots);
+    - correct links score and can't be unlinked;
+    - licenses fill in their plate and set the IDed…Vehicle flags;
+    - match analysis matches through the linked prints and sets Matched…,
+      scores, and plays the lines;
+    - notes; first-visit lines per ego; Gabriel's parchment remark.
+  - Not ported: the match-analysis scan videos (EstLSRScan etc.).
+  - Verified in game: Gabriel prints the N.Y. Times ID at 202P (item + score).
+    Grace links Buchelli's print and license, then matches blood print 1 to
+    Buchelli (MatchedBuchelli, IDedBuchelliVehicle, line, score).
+  - `tests/test_sidney_make_id.gd` — 17 checks; `tests/test_sidney_suspects.gd` —
+    37 checks; 0 failures.
+
 ## Still open from Phases 1-3
-- GK3 UI subsystems: the driving map (DrivingScreen; needed to travel on days 1-3)
-  and Sidney (the computer: email, search, analyze, translate, suspects; ~11k
-  lines in gengine).
-- CD1 at 102P showed a night sky in a probe (seen with and without the binoculars):
-  check which SCN variant / skybox the scene picks.
-- Scene mechanisms (gengine SceneFunctions): CS2 laser heads, CHU angel lasers, TE1
-  chessboard, TE3 pendulum, TE5 bridge, TE6 demon fight. The data-workaround inits
-  (MS3, CSE, LBY, CD1) are done.
-- Eye jitter/eye textures, location/actor name
-  validation (gengine uses hand-made lists).
-- Performance: automated runs render at ~6 fps here (also at the previous commit;
-  headless runs are fine) — unconfirmed whether this happens in normal play.
+
+Gameplay-blocking:
+- Sidney subscreens (the shell, Files, Add Data, E-Mail, Translate, Make ID and Suspects
+  are done), in this order: Search (~1400 lines in gengine), then Analyze (~3.3k: image/text/map; the LSR puzzles,
+  and it sets MarkedTheSite, which the driving map's TRE button needs).
+- Scene mechanisms (gengine SceneFunctions/Mechanisms): CS2 laser heads, CHU angel
+  lasers, TE1 chessboard, TE3 pendulum, TE5 bridge, TE6 demon fight. The
+  data-workaround inits (MS3, CSE, LBY, CD1) are done.
+
+Fidelity / polish:
+- Eyes: FACES.TXT eye textures and jitter (Left/Right Eye Name/Offset, Jitter
+  Frequency/Distance); LookAt/TurnHead/Glance are stubs (as in gengine).
+- Movie captions (the launch sequence has them for the intro; PlayFullScreenMovie
+  and timeblock movies don't).
+- Soundtracks: .STK sounds loop in sequence, a simplification of gengine's
+  SoundtrackPlayer (no per-sound timing/volume/fades).
+- Location/actor name validation (gengine uses hand-made lists).
+- Sheep call kind 2 (attach-or-start, FUN_005a0e92): unused by gengine-implemented
+  sysfuncs.
 
 ## Phase 4 — Dialogue + cinematics hooks
 

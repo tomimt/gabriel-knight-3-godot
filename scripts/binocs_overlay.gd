@@ -74,8 +74,8 @@ static func parse_use_cases(text: String) -> Dictionary:
 			line = line.substr(0, comment).strip_edges()
 		if line == "":
 			continue
-		if line.begins_with("[") and line.ends_with("]"):
-			current = line.substr(1, line.length() - 2).strip_edges().to_upper()
+		if line.begins_with("[") and line.length() > 2:   # a missing ']' is accepted (gengine IniReader)
+			current = line.substr(1, (line.rfind("]") if line.rfind("]") > 0 else line.length()) - 1).strip_edges().to_upper()
 			sections[current] = {}
 			continue
 		var eq := line.find("=")

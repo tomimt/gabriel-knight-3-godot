@@ -329,8 +329,8 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 		var line = raw_line.strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
-		if line.begins_with("[") and line.ends_with("]"):
-			section = line.substr(1, line.length() - 2).strip_edges().to_lower()
+		if line.begins_with("[") and line.length() > 2:
+			section = _ini_section_header(line).strip_edges().to_lower()
 			continue
 		var separator = line.find("=")
 		if separator < 0:
@@ -366,8 +366,9 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 		var line = _strip_sif_comment(raw_line).strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
-		if line.begins_with("[") and line.ends_with("]"):
-			var header = line.substr(1, line.length() - 2)
+		if line.begins_with("[") and line.length() > 2:
+			# GK3 sometimes forgets the closing ']' (CD1.SIF; gengine IniReader accepts it).
+			var header = _ini_section_header(line)
 			var condition = ""
 			var condition_at = header.find("={")
 			if condition_at >= 0:
@@ -498,6 +499,14 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 	result["ok"] = true
 	return result
 
+# "[NAME]" or "[NAME={cond}]" -> inner text; a missing ']' is accepted
+# (gengine IniReader: "GK3 sometimes forgets to put a ']'").
+static func _ini_section_header(line: String) -> String:
+	var end = line.rfind("]")
+	if end <= 0:
+		return line.substr(1)
+	return line.substr(1, end - 1)
+
 static func _parse_gk3_sif_vector2_text(text: String) -> Vector2:
 	var parts = text.replace("{", "").replace("}", "").split(",")
 	if parts.size() < 2:
@@ -613,8 +622,8 @@ func decode_gk3_soundtrack(data: PackedByteArray) -> Dictionary:
 		var line = raw_line.strip_edges()
 		if line == "" or line.begins_with(";") or line.begins_with("#"):
 			continue
-		if line.begins_with("[") and line.ends_with("]"):
-			section = line.substr(1, line.length() - 2).strip_edges().to_lower()
+		if line.begins_with("[") and line.length() > 2:
+			section = _ini_section_header(line).strip_edges().to_lower()
 			continue
 		var separator = line.find("=")
 		if separator < 0:
