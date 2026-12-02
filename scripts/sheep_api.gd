@@ -99,6 +99,7 @@ var scene_query := Callable()
 var enum_name := Callable()
 # Set by the UI while the inventory (or inventory inspect) screen is on top.
 var inventory_showing := false
+var sidney_file_exists := Callable()   # (internal file name) -> bool (GK3SidneyFiles)
 # (query: "exists" | "visible", model name) -> bool, answered by the scene.
 var scene_model_query := Callable()
 
@@ -369,7 +370,7 @@ func _register_all() -> void:
 	r.call("GetTopicCountInt", func(noun: int, verb: int) -> int:
 		return progress.get_topic_count(_enum_name("noun", noun), _enum_name("verb", verb)))
 	r.call("LookitSceneModel", func(_actor: String, _model: String, _spec: String, _secs: float) -> void: pass)
-	r.call("DoesSidneyFileExist", func(_file: String) -> int: return 0)  # no Sidney yet
+	r.call("DoesSidneyFileExist", func(file: String) -> int: return 1 if sidney_file_exists.is_valid() and bool(sidney_file_exists.call(file)) else 0)
 	# gengine SheepAPI_GK3 TurnLSRPage*: flip the LSR close-up's page.
 	r.call("TurnLSRPageLeft", func() -> void: lsr_page_turn_requested.emit(-1))
 	r.call("TurnLSRPageRight", func() -> void: lsr_page_turn_requested.emit(1))
@@ -403,12 +404,13 @@ func _register_all() -> void:
 	r.call("SetScene", func(scene: String) -> void: _request("set_scene", [scene], false))
 	r.call("SetSceneNoPreloadTextures", func(scene: String) -> void: _request("set_scene", [scene], false))
 	r.call("SetBoundaryMap", func(texture: String, w: float, h: float, x: float, z: float) -> void: _request("boundary_map", [texture, w, h, x, z], false))
-	# GK3 UI subsystems that don't exist yet (Sidney, binoculars, fingerprints, driving map).
-	r.call("ShowSidney", func() -> void: _request("unsupported_ui", ["Sidney"], false))
+	# GK3 UI subsystems.
+	r.call("ShowSidney", func() -> void: _request("sidney", [], false))
 	r.call("ShowBinocs", func() -> void: _request("binocs", [], false))
 	r.call("ShowFingerprintInterface", func(noun: String) -> void: _request("fingerprint", [noun], false))
-	r.call("ShowDrivingInterface", func() -> void: _request("unsupported_ui", ["Driving map"], false))
-	r.call("FollowOnDrivingMap", func(_follow: int) -> void: _request("unsupported_ui", ["Driving map (follow)"], false))
+	r.call("ShowDrivingInterface", func() -> void: _request("driving", [0], false))
+	# WAITABLE in gengine, but ShowDrivingScreen returns at once.
+	r.call("FollowOnDrivingMap", func(follow: int) -> void: _request("driving", [follow], false))
 	# Walker boundary (SheepAPI_Scene.cpp)
 	r.call("WalkerBoundaryBlockModel", func(model: String) -> void: walker_boundary_requested.emit("block_model", model, 0, 0))
 	r.call("WalkerBoundaryUnblockModel", func(model: String) -> void: walker_boundary_requested.emit("unblock_model", model, 0, 0))
