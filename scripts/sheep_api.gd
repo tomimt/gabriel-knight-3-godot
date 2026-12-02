@@ -49,6 +49,7 @@ signal uninspect_requested(done: Callable)
 # Animation (SheepAPI_Animation.cpp). mode: "start" (waits), "move" (waits; the
 # actor keeps its final position), "loop", "stop", "stop_all".
 signal animation_requested(anim: String, mode: String, done: Callable)
+signal conversation_changed(conversation: String)
 
 # gengine tags threads with layer names; scene changes stop the top layer's threads.
 const GLOBAL_TAG := "Global"
@@ -63,7 +64,10 @@ var rng := RandomNumberGenerator.new()
 var top_layer_tag := "Scene"
 var time_multiplier := 1.0
 var verb_modal := false
-var verb_cancel_allowed := false
+var verb_cancel_allowed := true   # gengine ActionBar mAllowCancel defaults to true
+# Active conversation (SetConversation/EndConversation; gengine DialogueManager).
+# Enter/exit anims and conversation cameras are not played yet.
+var conversation := ""
 # Set by the UI while the inventory (or inventory inspect) screen is on top.
 var inventory_showing := false
 # (query: "exists" | "visible", model name) -> bool, answered by the scene.
@@ -240,6 +244,13 @@ func _register_all() -> void:
 	r.call("DefaultInspect", func(noun: String) -> void: _inspect(noun, ""), true)
 	r.call("InspectModelUsingAngle", func(noun: String, camera: String) -> void: _inspect(noun, camera))
 	r.call("Uninspect", _uninspect, true)
+	# Dialogue (SheepAPI_Dialogue.cpp)
+	r.call("SetConversation", func(conversation_name: String) -> void:
+		conversation = conversation_name
+		conversation_changed.emit(conversation), true)
+	r.call("EndConversation", func() -> void:
+		conversation = ""
+		conversation_changed.emit(""), true)
 	# Animation (SheepAPI_Animation.cpp)
 	r.call("StartAnimation", func(anim: String) -> void: _animation(anim, "start"), true)
 	r.call("StartMoveAnimation", func(anim: String) -> void: _animation(anim, "move"), true)

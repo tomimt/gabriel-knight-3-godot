@@ -22,6 +22,9 @@ class_name GK3ActionManager
 
 signal action_started(action: Dictionary)
 signal action_finished(action: Dictionary)
+# After a user action: show the topic bar for this noun (gengine ShowTopicBar).
+# The owner shows the bar, or calls end_conversation() if no topics are left.
+signal topic_bar_requested(noun: String)
 
 enum ActionType { GLOBAL, DAY, TIMEBLOCK_RANGE, TIMEBLOCK }
 
@@ -49,6 +52,9 @@ var is_inventory_item := func(_verb: String) -> bool: return false
 var is_verb := func(verb: String) -> bool: return not is_topic.call(verb)
 
 var current_action: Dictionary = {}
+var _current_user_initiated := false
+# Name of the active conversation ("" = none; Sheep SetConversation/EndConversation).
+var in_conversation := func() -> bool: return false
 var last_action: Dictionary = {}
 
 var _nvc_cache := {}           # NVC name (upper) -> parsed { actions, cases }
@@ -386,11 +392,22 @@ func execute_action(noun: String, verb: String, finish := Callable()) -> bool:
 		return false
 	return execute(action, finish)
 
-func execute(action: Dictionary, finish := Callable()) -> bool:
+# Game timers (gengine ExecuteBackgroundAction): highest-priority action for the
+# exact noun/verb, not user-initiated (no topic bar chaining afterwards).
+func execute_background_action(noun: String, verb: String) -> bool:
+	var action := get_highest_priority_action(noun, verb)
+	if action.is_empty():
+		return false
+	return execute(action, Callable(), false)
+
+# `user_initiated` actions chain into talkTo/topic bars when they finish
+# (gengine ExecuteActionInternal / OnActionExecuteFinished).
+func execute(action: Dictionary, finish := Callable(), user_initiated := true) -> bool:
 	if is_action_playing():
 		push_warning("GK3ActionManager: skipping %s - another action is in progress" % describe(action))
 		return false
 	current_action = action
+	_current_user_initiated = user_initiated
 	action_started.emit(action)
 	var script: SheepScript = action.get("script")
 	if script != null:
@@ -422,6 +439,53 @@ func _on_action_finished(finish: Callable) -> void:
 	action_finished.emit(last_action)
 	if finish.is_valid():
 		finish.call(last_action)
+	if _current_user_initiated:
+		_chain_after(last_action)
+
+# gengine OnActionExecuteFinished, after a user action:
+#   TALK                 -> topic bar for the noun
+#   talkTo=X             -> X's TALK action if X has topics left, else X's topic bar
+#   a topic (T_*)        -> topic bar for the noun again
+#   Z_CHAT               -> end the conversation
+#   in a conversation    -> topic bar for talkTo (or the noun)
+func _chain_after(action: Dictionary) -> void:
+	if is_action_playing():
+		return  # the finish callback already started something
+	var noun := String(action.get("noun", ""))
+	var verb := String(action.get("verb", ""))
+	var talk_to := String(action.get("talk_to", ""))
+	if verb.to_upper() == "TALK":
+		topic_bar_requested.emit(noun)
+	elif talk_to != "":
+		var talk := get_action(talk_to, "TALK")
+		if not talk.is_empty() and has_topics_left(talk_to):
+			execute(talk)
+		else:
+			topic_bar_requested.emit(talk_to)
+	elif is_topic.call(verb):
+		topic_bar_requested.emit(noun)
+	elif verb.to_upper() == "Z_CHAT":
+		end_conversation()
+	elif in_conversation.call():
+		topic_bar_requested.emit(talk_to if talk_to != "" else noun)
+
+# gengine OnActionBarCanceled: every dismissed bar (and a topic bar with nothing
+# left) runs GLB_ALL's CodeCallEndConv$, which ends any conversation.
+func end_conversation() -> bool:
+	if is_action_playing():
+		return false
+	return execute_custom_action("SHEEP_COMMAND", "NONE", "NONE", "wait CallSheep(\"GLB_ALL\", \"CodeCallEndConv$\")")
+
+# Topic bar contents (gengine ShowTopicBar): the noun's topics, plus a custom
+# CANCEL action if the NVC defines one. Empty = nothing left to discuss.
+func get_topic_bar_actions(noun: String) -> Array:
+	var topics := get_actions(noun, VERB_KIND_TOPIC)
+	if topics.is_empty():
+		return []
+	var cancel := get_action(noun, "CANCEL")
+	if not cancel.is_empty():
+		topics.append(cancel)
+	return topics
 
 static func describe(action: Dictionary) -> String:
 	return "%s:%s:%s" % [action.get("noun", ""), action.get("verb", ""), action.get("case", "")]

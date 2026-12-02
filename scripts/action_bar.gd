@@ -26,7 +26,8 @@ const INVENTORY_VERB_OVERRIDES := {
 }
 
 var icon_loader := Callable()
-var allow_dismiss := true
+var allow_dismiss := true      # Sheep SetVerbModal(0/1): click outside / keys may dismiss
+var _last_center := Vector2(-1, -1)
 
 var _holder: HBoxContainer
 var _entries: Array = []
@@ -36,7 +37,7 @@ var _entries: Array = []
 # { verb, kind, action } entries. `actions` are action dictionaries
 # (GK3ActionManager.get_actions); `inventory_action` is the noun's action for
 # the active item's verb ({} if none).
-static func build_entries(actions: Array, noun: String, inventory_showing := false, active_item := "", inventory_action := {}) -> Array:
+static func build_entries(actions: Array, noun: String, inventory_showing := false, active_item := "", inventory_action := {}, allow_cancel := true) -> Array:
 	var sorted := actions.duplicate()
 	sorted.sort_custom(_sort_actions)
 	var entries := []
@@ -54,7 +55,9 @@ static func build_entries(actions: Array, noun: String, inventory_showing := fal
 	var item := active_item.to_upper()
 	if item != "" and item != noun.to_upper():
 		entries.append({ "verb": INVENTORY_VERB_OVERRIDES.get(item, item), "kind": KIND_INVENTORY, "action": inventory_action })
-	entries.append({ "verb": "CANCEL", "kind": KIND_CANCEL, "action": cancel_action })
+	# Always last; Sheep StopVerbCancel removes it (gengine mAllowCancel).
+	if allow_cancel:
+		entries.append({ "verb": "CANCEL", "kind": KIND_CANCEL, "action": cancel_action })
 	return entries
 
 # gengine Scene::Interact adds the camera inspect button to every bar: INSPECT
@@ -101,8 +104,10 @@ func is_showing() -> bool:
 	return visible
 
 # `entries` from build_entries; `icons` maps entry index -> icon dictionary
-# (VERBS.TXT up/down/hover/disable). The bar is centered on `at`, kept on screen.
-func show_entries(entries: Array, icons: Array, at: Vector2) -> void:
+# (VERBS.TXT up/down/hover/disable). The bar is centered on `at`, kept on screen;
+# without `at` (topic bars) it reappears where the last bar was, or mid-screen
+# (gengine ActionBar::Show with centerOnPointer = false).
+func show_entries(entries: Array, icons: Array, at: Variant = null) -> void:
 	hide_bar(false)
 	_entries = entries
 	for i in entries.size():
@@ -115,7 +120,15 @@ func show_entries(entries: Array, icons: Array, at: Vector2) -> void:
 	_holder.reset_size()
 	var size_now := _holder.get_combined_minimum_size()
 	var view := get_viewport_rect().size if is_inside_tree() else Vector2(INF, INF)
-	var pos := at - size_now * 0.5
+	var center: Vector2
+	if at is Vector2:
+		center = at
+	elif _last_center.x >= 0.0:
+		center = _last_center
+	else:
+		center = view * 0.5 if view.x < INF else Vector2.ZERO
+	_last_center = center
+	var pos := center - size_now * 0.5
 	pos.x = clampf(pos.x, 0.0, maxf(0.0, view.x - size_now.x))
 	pos.y = clampf(pos.y, 0.0, maxf(0.0, view.y - size_now.y))
 	_holder.position = pos

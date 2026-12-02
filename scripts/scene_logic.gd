@@ -44,6 +44,11 @@ func setup(asset_loader: Node, game_data: Dictionary, data_dir: String, progress
 	actions = GK3ActionManager.new(api, compiler, _read_text)
 	if inventory != null:
 		actions.is_inventory_item = func(verb: String) -> bool: return inventory.has_item_for(progress.get_ego(), verb)
+	actions.in_conversation = func() -> bool: return api.conversation != ""
+	# Game timers run background actions; TriggerNounVerb a normal one (gengine
+	# GameTimers / SheepAPI TriggerNounVerb).
+	api.game_timer_fired.connect(func(noun: String, verb: String) -> void: actions.execute_background_action(noun, verb))
+	api.noun_verb_triggered.connect(func(noun: String, verb: String) -> void: actions.execute_action(noun, verb))
 	verbs = GK3VerbManager.new()
 	verbs.parse(_read_text("VERBS.TXT"))
 	if verbs.get_counts()[GK3VerbManager.KIND_VERB] > 0:

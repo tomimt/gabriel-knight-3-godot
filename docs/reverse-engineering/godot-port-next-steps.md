@@ -162,7 +162,7 @@ runtime, so a Sheep compiler was the prerequisite.
     right-click or any key cancels; hidden when a background action starts. A SIF
     model's predefined `verb=` runs its action without the bar (gengine Scene::Interact).
     Scene clicks are ignored while an action plays.
-  - Tested: `tests/test_action_bar.gd` — 37 checks (incl. INSPECT), 0 failures.
+  - Tested: `tests/test_action_bar.gd` — 40 checks (incl. INSPECT, modal/cancel), 0 failures.
 - [x] Approaches (`scripts/approach_planner.gd`, `class_name GK3ApproachPlanner`;
   carried out by `interpreter._execute_scene_action` and the walker in
   `player_character.gd`), gengine Scene::ExecuteAction:
@@ -199,8 +199,24 @@ runtime, so a Sheep compiler was the prerequisite.
   - Verified in R25: DRESSER glides to its SIF camera (armoire framed), INSPECT_UNDO
     glides back to the exact start view, BED (no camera) gets a computed view.
   - Tested in `tests/test_action_bar.gd` (now 37 checks, 0 failures).
-- [ ] Topic bar and `talkTo` chaining, walker boundary (nearest walkable point,
-  pathfinding).
+- [x] Topic bar and `talkTo` chaining (gengine ActionManager::OnActionExecuteFinished,
+  ShowTopicBar, OnActionBarCanceled)
+  - After a user-initiated action: TALK -> topic bar for the noun; `talkto=X` -> X's
+    TALK if X has topics left, else X's topic bar; a topic (T_*) -> topic bar again;
+    Z_CHAT -> end conversation; any action during a conversation -> topic bar.
+    Game timers run background actions (no chaining); TriggerNounVerb runs a normal one.
+  - Topic bar: the noun's remaining topics (topic icons from VERBS.TXT) + an NVC
+    custom CANCEL, shown where the last bar was; topics run without approach. No
+    topics left -> end conversation. Every dismissed bar runs GLB_ALL's
+    `CodeCallEndConv$` (gengine OnActionBarCanceled).
+  - SetVerbModal (modal bars can't be dismissed), StartVerbCancel/StopVerbCancel
+    (CANCEL button; on by default, as in gengine), SetConversation/EndConversation
+    (conversation state only — enter/exit anims and conversation cameras not yet).
+  - Verified in LBY 110A: JEAN:TALK walks to To_Desk, SetConversation(GABEJEAN0), topic
+    bar [RLC, two men/trunk, CANCEL]; T_RENNES_L_C plays and the bar returns with the
+    remaining topic; CANCEL ends the conversation.
+  - Tested: `tests/test_action_manager.gd` — 45 checks, 0 failures.
+- [ ] Walker boundary (nearest walkable point, pathfinding).
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader

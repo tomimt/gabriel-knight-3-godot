@@ -795,6 +795,10 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 		placeholder.visible = false
 
 	var scene_bsp_name = scene_name if scene_name != "" else _resolve_scene_bsp_name(result_data)
+	# SCN files name the BSP without an extension ("hal"); find_asset's extension
+	# fallback would match HAL.MUL (the lightmaps) before HAL.BSP, leaving an empty scene.
+	if scene_bsp_name != "" and scene_bsp_name.get_extension() == "":
+		scene_bsp_name += ".BSP"
 	var entry = asset_loader.find_asset(result_data, scene_bsp_name) if scene_bsp_name != "" else {}
 	if entry.is_empty():
 		entry = asset_loader.find_first_asset_with_extension(result_data, ".BSP")
@@ -1848,7 +1852,7 @@ func _show_action_bar(noun: String, model_name: String) -> void:
 	var inventory_action = {}
 	if active_item != "":
 		inventory_action = scene_logic.actions.get_action(noun, GK3ActionBar.INVENTORY_VERB_OVERRIDES.get(active_item.to_upper(), active_item))
-	var entries = GK3ActionBar.build_entries(actions, noun, scene_logic.api.inventory_showing, active_item, inventory_action)
+	var entries = GK3ActionBar.build_entries(actions, noun, scene_logic.api.inventory_showing, active_item, inventory_action, scene_logic.api.verb_cancel_allowed)
 	entries = GK3ActionBar.with_inspect(entries, inspect_noun != "" and inspect_noun.nocasecmp_to(noun) == 0)
 	var icons = []
 	for entry in entries:
@@ -1858,11 +1862,44 @@ func _show_action_bar(noun: String, model_name: String) -> void:
 			icons.append(scene_logic.verbs.get_verb_icon(entry.verb))
 	var bar = _get_action_bar()
 	bar.set_meta("model_name", model_name)
+	bar.set_meta("topic_bar", false)
+	bar.allow_dismiss = not scene_logic.api.verb_modal
 	# The camera captures the mouse; release it so the bar can be used.
 	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
 	bar.show_entries(entries, icons, get_viewport().get_mouse_position())
 	if game_hud != null:
 		game_hud.show_interaction_prompt(noun.capitalize())
+
+# gengine ActionManager::ShowTopicBar: after TALK / a topic / talkTo, offer the
+# noun's remaining topics (VERBS.TXT topic icons) where the last bar was; with
+# nothing left the conversation ends instead.
+func _show_topic_bar(noun: String) -> void:
+	if scene_logic == null or not scene_logic.is_ready():
+		return
+	var topics = scene_logic.actions.get_topic_bar_actions(noun)
+	if topics.is_empty():
+		print("Topic bar: %s has nothing left to discuss" % noun)
+		scene_logic.actions.end_conversation()
+		return
+	var entries = GK3ActionBar.build_entries(topics, noun, false, "", {}, scene_logic.api.verb_cancel_allowed)
+	var icons = []
+	for entry in entries:
+		if entry.kind == GK3ActionBar.KIND_ACTION:
+			icons.append(scene_logic.verbs.get_topic_icon(entry.verb))
+		else:
+			icons.append(scene_logic.verbs.get_verb_icon(entry.verb))
+	var bar = _get_action_bar()
+	bar.set_meta("model_name", "")
+	bar.set_meta("topic_bar", true)
+	bar.allow_dismiss = not scene_logic.api.verb_modal
+	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+	bar.show_entries(entries, icons)
+	var verbs = []
+	for entry in entries:
+		verbs.append(entry.verb)
+	print("Topic bar for %s: %s" % [noun, verbs])
+	if game_hud != null:
+		game_hud.show_interaction_prompt("Talk to %s" % noun.capitalize())
 
 func _get_action_bar() -> GK3ActionBar:
 	if action_bar != null and is_instance_valid(action_bar):
@@ -1877,7 +1914,10 @@ func _get_action_bar() -> GK3ActionBar:
 	action_bar.entry_chosen.connect(_on_action_bar_entry)
 	action_bar.canceled.connect(func() -> void:
 		if game_hud != null:
-			game_hud.clear_interaction_prompt())
+			game_hud.clear_interaction_prompt()
+		# gengine OnActionBarCanceled: any dismissed bar ends the conversation.
+		if scene_logic != null and scene_logic.is_ready():
+			scene_logic.actions.end_conversation())
 	return action_bar
 
 func _on_action_bar_entry(entry: Dictionary) -> void:
@@ -1893,9 +1933,15 @@ func _on_action_bar_entry(entry: Dictionary) -> void:
 		if game_hud != null:
 			game_hud.clear_interaction_prompt()
 		return
-	if entry.kind == GK3ActionBar.KIND_CANCEL:
-		# A custom CANCEL runs without an approach (gengine ActionBar::Show).
-		scene_logic.actions.execute(action)
+	if entry.kind == GK3ActionBar.KIND_CANCEL or action_bar.get_meta("topic_bar", false):
+		# A custom CANCEL and topics run without an approach (gengine ActionBar::Show
+		# executes them through ActionManager::ExecuteAction directly).
+		if game_hud != null:
+			game_hud.show_interaction_prompt("%s: %s" % [str(action.get("noun", "")).capitalize(), str(action.get("verb", "")).trim_prefix("T_").capitalize()])
+		print("Topic: %s" % GK3ActionManager.describe(action))
+		scene_logic.actions.execute(action, func(_finished: Dictionary) -> void:
+			if game_hud != null:
+				game_hud.clear_interaction_prompt())
 		return
 	_execute_scene_action(action, str(action_bar.get_meta("model_name", "")))
 
@@ -2681,6 +2727,7 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 	scene_logic.api.inspect_requested.connect(_inspect_object)
 	scene_logic.api.uninspect_requested.connect(_uninspect)
 	scene_logic.api.animation_requested.connect(_on_sheep_animation)
+	scene_logic.actions.topic_bar_requested.connect(_show_topic_bar)
 
 # Sheep SetLocation("HAL") / SetTime("102P"): change scene once the calling
 # script yields control (deferred), then release its wait.
