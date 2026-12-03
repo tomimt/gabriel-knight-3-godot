@@ -41,6 +41,8 @@ var font_info := Callable()        # (FON name) -> { font, size, color }
 var text_lookup := Callable()      # (section, key) -> String
 var run_sheep := Callable()        # (source, done)
 var play_sound := Callable()       # (name)
+var loop_sound := Callable()       # (name): play it looped until stop_sound
+var stop_sound := Callable()       # (name)
 var ego_name := Callable()         # () -> String
 var get_timeblock := Callable()    # () -> String
 var get_flag := Callable()         # (name) -> bool
@@ -55,6 +57,8 @@ var email: GK3SidneyEmail = null   # set up by the host (needs game state hooks)
 var translate: GK3SidneyTranslate = null
 var make_id: GK3SidneyMakeId = null
 var suspects: GK3SidneySuspects = null
+var search: GK3SidneySearch = null
+var analyze: GK3SidneyAnalyze = null
 
 var _desktop: Control
 var _main_buttons := {}
@@ -75,6 +79,7 @@ var _popup_done := Callable()
 var _showing := false
 var _notice: Label
 var _notice_timer := 0.0
+var exit_location := ""            # set by exit_by_message(): where closing leads ("" = R25)
 
 
 # ---- Reusable pieces ----
@@ -298,6 +303,14 @@ class SidMenuBar:
 			c.size.x = w
 		(d.background as Control).size = Vector2(w - 2, float(d.next_y) - 1.0)
 		return button
+
+	func clear_choices(index: int) -> void:
+		var d: Dictionary = _dropdowns[index]
+		for c in d.choices:
+			(c as Control).queue_free()
+		(d.choices as Array).clear()
+		d.next_y = 0.0
+		(d.background as Control).size = Vector2.ZERO
 
 	func add_separator(index: int) -> void:
 		_dropdowns[index].next_y = float(_dropdowns[index].next_y) + 13.0
@@ -851,6 +864,7 @@ func is_showing() -> bool:
 func open() -> void:
 	_build()
 	_showing = true
+	exit_location = ""
 	visible = true
 	_layout()
 	if email != null:
@@ -883,6 +897,14 @@ func close() -> void:
 	_popup.visible = false
 	closed.emit()
 
+# Message 9999 to the shell (GK3.exe handler at 0x631935, sent when certain
+# Analyze map / Search dialogues finish): Sidney closes; with LockedHexagram set
+# it's the normal exit to R25, otherwise SetLocation("hal").
+func exit_by_message() -> void:
+	var locked := get_flag.is_valid() and bool(get_flag.call("LockedHexagram"))
+	exit_location = "" if locked else "HAL"
+	close()
+
 func _hide_subscreens() -> void:
 	if email != null:
 		email.hide()
@@ -892,6 +914,10 @@ func _hide_subscreens() -> void:
 		make_id.hide()
 	if suspects != null:
 		suspects.hide()
+	if search != null:
+		search.hide()
+	if analyze != null:
+		analyze.hide()
 
 func subscreen_showing() -> String:
 	if email != null and email.is_showing():
@@ -902,6 +928,10 @@ func subscreen_showing() -> String:
 		return "MAKEID"
 	if suspects != null and suspects.is_showing():
 		return "SUSPT"
+	if search != null and search.is_showing():
+		return "SEARCH"
+	if analyze != null and analyze.is_showing():
+		return "ANALYZE"
 	return ""
 
 # Opens a subscreen (optionally with a file); false if it isn't ported yet.
@@ -925,6 +955,19 @@ func open_subscreen(id: String, file_id := -1) -> bool:
 			_hide_subscreens()
 			make_id.screen = self
 			make_id.show()
+		"ANALYZE":
+			if analyze == null:
+				return false
+			_hide_subscreens()
+			analyze.screen = self
+			analyze.files = files
+			analyze.show(file_id)
+		"SEARCH":
+			if search == null:
+				return false
+			_hide_subscreens()
+			search.screen = self
+			search.show()
 		"SUSPT":
 			if suspects == null:
 				return false
@@ -991,6 +1034,7 @@ func show_files(on_select := Callable()) -> void:
 		if set_flag.is_valid():
 			set_flag.call("PlayedEmptyFilelistDialog", true)
 	_file_select = on_select
+	(_file_window.get_node("Title") as Label).text = text("Analyze Screen", "FileList")
 	for child in _file_list.get_children():
 		child.queue_free()
 	var spacer := Control.new()
@@ -1021,6 +1065,21 @@ func _list_entry(entry_text: String, font_name: String, file_id: int) -> Control
 			if event is InputEventMouseButton and event.pressed and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_LEFT:
 				select_file(file_id))
 	return row
+
+# A choice list in the file list window (the Analyze map's Shape List / Grid
+# List). Picking an entry closes the window and calls on_select(index).
+func show_list(title: String, entries: Array, on_select: Callable) -> void:
+	_build()
+	_file_select = on_select
+	(_file_window.get_node("Title") as Label).text = title
+	for child in _file_list.get_children():
+		child.queue_free()
+	var spacer := Control.new()
+	spacer.custom_minimum_size = Vector2(0, 8)
+	_file_list.add_child(spacer)
+	for i in entries.size():
+		_file_list.add_child(_list_entry("  " + str(entries[i]), "SID_TEXT_14", i))
+	_file_window.visible = true
 
 func select_file(file_id: int) -> void:
 	_file_window.visible = false
@@ -1125,6 +1184,8 @@ func advance(delta: float) -> void:
 		translate.advance(delta)
 	if suspects != null:
 		suspects.advance(delta)
+	if analyze != null:
+		analyze.advance(delta)
 	if not _showing:
 		return
 	if _adding:

@@ -82,14 +82,15 @@ GK3 UI subsystems done: inventory + close-up/LSR book (`inventory_screen.gd`,
 SetScene BSP override, fingerprint kit (`fingerprint_screen.gd`), GPS (`gps_overlay.gd`)
 the driving map (`driving_screen.gd`; "MAP" is a UI location) and the Sidney shell
 (`sidney_screen.gd`, `sidney_files.gd`, `sidney_email.gd`, `sidney_translate.gd`,
-`sidney_make_id.gd`, `sidney_suspects.gd`; Search and Analyze still open). Puzzle/game logic follows GK3.exe (REA), with
+`sidney_make_id.gd`, `sidney_suspects.gd`, `sidney_search.gd`, `sidney_analyze.gd`,
+`sidney_map.gd` (the LSR map chain), `sidney_anagram.gd`). Puzzle/game logic follows GK3.exe (REA), with
 gengine as a guide only. Location changes check
 whether the timeblock is complete (`timeblock_rules.gd`, decoded from GK3.exe
 `FUN_00492266`; `interpreter._change_location`).
 Text uses GK3's .FON bitmap fonts or a modern font, with a scalable text size
 (`gk3_bitmap_font.gd`, `ui_fonts.gd`, `game_settings.gd` autoload `GameSettings`,
 `options_panel.gd`). Open items are in the roadmap ("Still open from Phases 1-3":
-Sidney subscreens, scene mechanisms CS2/CHU/TE1/TE3/TE5/TE6, then eyes, movie captions, soundtracks). Debug overlays are hidden; P toggles them.
+scene mechanisms CS2/CHU/TE1/TE3/TE5/TE6, then eyes, movie captions, soundtracks). Debug overlays are hidden; P toggles them.
 `tests/test_sheep_api_real.gd` reports sysfunc coverage against the shipped scripts.
 
 Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime

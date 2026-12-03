@@ -440,11 +440,214 @@ Ported in `scripts/sidney_suspects.gd`. Files are 1-based; suspects are 0-9.
   - the Gabriel remarks.
 - Not ported: the scan videos (EstLSRScan etc.); the compare image shows instead.
 
-### Console command interpreter
+### Sidney Search (found 2026-12-03)
 
-- `FUN_00635b1e` (5339 bytes) = in-game dev console command dispatcher; command codes
-  5000-5999 dispatch (5000 = "Analyze Screen" path...), references `MidTimeBlockChange`.
-  Full pseudocode: D:\tools\work\fn-0x635b1e.txt (45 KB).
+Ported in `scripts/sidney_search.gd`. Strings are at 0x724940-0x724bc8; the
+persisted field names include History, mHistorySet, mScores, mDialog, and the
+dialogue record fields subject/mes/lsrstate/lsrstatemax/fnots/flags/onetime.
+
+- **Scoring pages, `FUN_0064f1f5`:** vampire holygrail quaternity stmichael
+  pythagoras asmodeus chessboard duality solomon stvincent templeentry
+  templefloorplan soul hexagram seal. Each scores once; the score events follow
+  score-table order 0x59/0x5a/0xf2-0xf4/0xf8-0xfa/0x113/0x118-0x11a/0x11c-0x11e.
+- **Search, `FUN_0064e1f6`:** a term lookup; NotFound popup.
+- **Page view, `FUN_0064f7f1`:**
+  - score (once);
+  - history (more than 10 → drop the oldest);
+  - the page name minus its extension is looked up as a flag (`FUN_00490df2`:
+    `FUN_00526c47` over the 187-entry name table at 0x6ee8f0, index − 1) and set
+    if found;
+  - then the SIDNEYDIALOG trigger for the page:
+    - skipped when onetime and its flag is set;
+    - lsr = game var +0x1900 (LSRState), or −1 unless the ego has the item
+      "LSR" (`FUN_004ad43e`, string at 0x6755e4);
+    - needs lsrstate == −1 or lsrstate ≤ lsr ≤ lsrstatemax;
+    - each flag is checked with its polarity byte;
+    - all `mes` lines play in order (`FUN_00649efd`);
+    - then the trigger flag is set (`FUN_0064fc37`).
+  - Special case for trigger flag 0x34 templefloorplan_dlg: if flag 0x72
+    LockedHexagram is set and count(GRACE 0x211, COORDINATE_FIXING_DEVICE 0x29)
+    > 0, the last line gets a 9999 callback to subscreen 0 (`FUN_0064994c(0)`).
+- No link-misspelling redirects were found in the exe (gengine's own fix);
+  missing pages are ignored here.
+
+### Sidney Analyze: files, images, text (found 2026-12-03)
+
+Ported in `scripts/sidney_analyze.gd`. Strings are around 0x7223d0-0x722900. The
+map and the anagram parser have their own sections below.
+
+- **Analyze button, `FUN_0061edd2`.** Sets bit <file number> of game var +0x190c
+  (SidAnalyzed); the previous bit decides "first time". Then by file:
+  - 1-11 AnalyzeKPrint, 12-19 AnalyzeUPrint, 33-37 AnalyzeLicense;
+  - 20 the map (`FUN_006384c0` / `FUN_00637091`);
+  - 21/22/23 Parchment1_Base / Parchment2_Base / Poussin with
+    AnalyzeParch1/2 / AnalyzePous;
+  - 24 AnalyzeTemp;
+  - 25 Teniers with AnalyzePous; first time 02o3h2zq32 + flag 0x7d
+    AnalyzedBasePainting3;
+  - 26 AnalyzeHermNote + score 0xea;
+  - 27 AnalyzeSUM, 28/29 AnalyzeTape;
+  - 30 ArcadiaAnalysis + a 300x70 text window (ArcadiaText / ArcadiaText2 by
+    flag 0x76).
+  - Per file, menu items are enabled/disabled with `FUN_0064162e` /
+    `FUN_006411a0` / `FUN_006411d4`.
+- **View geometry, `FUN_00621900` + finish `FUN_0062201b`.** Final images
+  GeomParch1Final / GeomParch2Final / GeomPoussinFinal / GeomTenniersFinal;
+  scores 0xef / 0xee / 0x116; flags 0x79-0x7c AnalyzedGeom*.
+  - Shapes come from `FUN_0061f79d`: parch1 → file 48 (ShapeTriangle), parch2 →
+    45 (ShapeCircle) and the square, poussin → flag 0x80 + 47 (ShapeHexagram).
+  - Each new shape shows the input-complete popup with its name (`FUN_0064b0dc`).
+    The exe numbers shapes 45-48; the port keeps ids 37-40.
+- **Extract anomalies / analyze text, `FUN_0061febd`.** The French choice gives
+  the message. The first time it also sets 0x7f PlayedParch1FrenchMsg, score
+  0xec and 02ocr2zmx3 (parch1), or 0x7e GotThemApples, score 0xed, 02ocr2z4l3
+  and BLUE_APPLES_RIDDLE (parch2). English → ParchEnglish, Latin → ParchLatin.
+- **Rotate, `FUN_0062282a`:** score 0xf0, 02oev2z4L1, RotateParch2 with Zion_Rot.
+- **Zoom, `FUN_006225ab`:** SaveArcadia with Poussin_Zoom (score 0x114), or
+  GetVerse with Teniers_Zoom (0x115). Verse: `FUN_0061fae9` (02ocb2zq35).
+- **Anagram gate, `FUN_0061f640`:** timeblock index (game+0x60 → +0x14) < 14
+  (before 312P) → 02o3h2z951; otherwise the parser opens.
+- **LSR state, `FUN_0064a616(flag)`:** sets the flag, then sets LSRState (game var
+  +0x1900) to the number of leading set flags in the table at 0x7243e4 =
+  0x5c..0x68: Aquarius, Pisces, Aries, Taurus, Gemini, Cancer, Leo, Virgo, Libra,
+  Scorpio, Ophiuchus, Sagittarius, Capricorn.
+
+### Sidney Analyze map (found 2026-12-03)
+
+Ported in `scripts/sidney_map.gd`. `FUN_00635b1e` (earlier misread as a dev
+console) is the Analyze screen's command / message handler.
+
+- **Coordinates.** Big map 1368x1368 (y down), little map exactly 1/4.
+  gengine uses y up: y = 1368 − y_gengine. Views: SidneyBigMap 271x324 at window +
+  (9, 84), SidneyLittleMap at + (289, 84) (`FUN_006384c0`).
+- **Primitives** (types 0 grid, 1 rectangle, 2 circle, 3 hexagram, 4 line,
+  5 serpent, 6 site text, 7 point), each with a locked flag (+0x18).
+  `FUN_00639000(type, locked, pos)` finds the first of a type and lock state with
+  integer distance < 30; `FUN_0063908c` ignores the lock state. Circle radius and
+  square size are in big-map pixels; a hexagram's radius is in little-map pixels.
+- **Mode:** 0 none, 2 shape used, 4 entering points; START ANALYSIS turns 4 into 3.
+- **START ANALYSIS, `FUN_00637091`:** mode 0 → MapNoPrimitiveNote. Otherwise, in
+  order (points are unlocked ones unless noted):
+  1. Points near RLC (267, 415) and CDB (652, 307): MapLine1Note; both lock at the
+     exact spots; line (1336, 120)–(267, 415); 02O3H2Z7F3 unless
+     PlacedSunriseLine; Aquarius; PlacedSunriseLine; score 0xeb.
+  2. RLC (either lock state) and points near (403, 273), (300, 982),
+     (990, 1042) → MapSeveralPossNote.
+  3. Point near Serres (808, 200) and (896, 238): with PlacedSunriseLine and
+     LockedCircle → MapLine2Note, the line, both locked, 02O3H2ZQB2 unless
+     PlacedMeridianLine, PlacedMeridianLine, score 0xf6; else MapLineDisallow.
+     Serres without the second point goes on.
+  4. Points near L'Ermitage (676, 672) and Poussin's tomb (936, 160): same
+     condition → MapLine3Note, line, lock, 02O3H2ZBY2 unless PlacedTombLine (with
+     callback 0x33 when UseCoordMCF is set), Leo, PlacedTombLine, score 0x117;
+     else MapLineDisallow.
+  5. With PlacedGrid and not PlacedTempleDivisions:
+     - no PlacedWalls: points near (745, 174), (970, 266), (381, 1077),
+       (606, 1168) → MapRectNote, lock, 4 lines, 02O3H2ZKI2, Virgo, PlacedWalls,
+       score 0x11b;
+     - PlacedWalls and OpenedTempleDiagram: at the first of the 81 grid points with
+       a point near it: without LockedHexagram → 0213H2ZR81, mode 0, loose points
+       removed. Otherwise, with points near (654, 401), (880, 491), (470, 852),
+       (696, 944): lock them, lines 1–2 and 3–4, score 0x138, PlacedTempleDivisions
+       + 02O3H2ZR82 (first time), then with a point near the site (812, 332):
+       02O3H2ZR84 (callback 0x34), the point locks, Grace_Coordinate_Paper_1/2
+       NotPlaced and _3 GraceHas, MarkedTheSite, score 0x139, Scorpio.
+     - Otherwise (LAB_006377e8): unlocked lines go; each free point near a grid
+       point snaps to it and is joined to the next such grid point down its column
+       and along its row (unlocked lines) → MapGridPointsNote if any.
+     - Grid points: static table at 0x706648, [i][j] =
+       (407 + (int)(j·112.625 − i·45.5), 39 + (int)(j·45.5 + i·112.625)).
+  6. Points near the serpent's head (734, 2) and tail (875, 206) plus at least
+     one of (766, 66), (801, 101), (838, 130), (876, 162), (898, 187): LSRState <
+     11 → 02O0I27NG1, mode 0, loose points removed; else MapLine4Note, serpent at
+     (723, 0), those points lock, the rest go, 0273H2ZRS2 unless PlacedSerpent,
+     Sagittarius, PlacedSerpent, score 0x14f.
+  7. A loose circle → CirclePointsNote, else MapIndeterminateNote.
+- **Drag handler, `FUN_006393d7`** (little map, positions × 4). No shape → the
+  big view centers on the spot (`FUN_0063b169`). Move: center follows the mouse.
+  Resize: × |cur − c| / max(|prev − c|, 1), truncated; circle 1..684, hexagram
+  1..171, square 1..1368. Rotate: + the angle change (degrees). After each update:
+  - square with |size − 972| ≤ 39 and center within 29 of (676, 672):
+    PlacedMeridianLine and the angle (mod 90, in (0, 90]) within 5 of 22 → locks
+    at 972 / 22°, 02O7E2ZQB1 (callback 0x33), Taurus, LockedSquare, score 0xf7.
+    Else without SizedSquare → 02O7E2ZIS1, center and size snap and lock (it can
+    still rotate), Aries, SizedSquare, score 0xf5, other loose squares go.
+  - circle with RLC, the three Pisces points, center within 29 and
+    |r − 485| ≤ 39: MapCircleConfirmNote with the center's coordinates, locks at
+    r 485, the three points snap and lock, loose points go, 02OAG2ZJU2 (2 lines,
+    callback 0x33), Pisces, LockedCircle, score 0xf1, Paper_1 GraceHas,
+    Paper_2/3 NotPlaced, other loose circles go.
+  - hexagram with center within 29, |angle mod 60 − 27| ≤ 4, |r − 121| ≤ 4:
+    locks at 121 / 27°; with flag TempleFloorplan and count(GRACE,
+    COORDINATE_FIXING_DEVICE) > 0 → 02O1K2ZC73 (2 lines, callback 9999), else
+    MapShapeLockNote + 02O1K2ZC73; Libra, LockedHexagram, score 0x11f, Paper_1
+    NotPlaced, Paper_2 GraceHas; other loose hexagrams go.
+- **Hover, `FUN_00639154`:** a point → MapHoverPointNote; cursors c_dragmove /
+  c_dragresized1 / c_turnright (the sized square can't move or resize; circles
+  don't rotate).
+- **Point entry, `FUN_0063b24f`** (big map, mode 4): timeblock index 12 (307A)
+  with LockedHexagram → 2G1SV621N1; index 14 (312P) with LSRState > 11 →
+  1072W0LAX1 (both: mode 0, loose points go). Else a point + MapEnterPointNote;
+  with PlacedTempleDivisions, no MarkedTheSite and the point near the site:
+  02O8O2ZRA1 (2 lines, callback 0x34), lock, the papers, Scorpio, MarkedTheSite,
+  score 0x139.
+- **Commands, `FUN_00635b1e`:**
+  - USE SHAPE (ShapeList): circle needs PlacedSunriseLine (else 02O0I27NG1;
+    02O0I27731 when locked), new at (600, 600) r 200, CirclePointsNote without
+    loose points; square needs LockedCircle (731 with SizedSquare), (600, 600)
+    size 400; hexagram needs LSRState > 7 (NG1) and PlacedWalls (02O1K2ZIM1),
+    731 when locked, r 100; triangle → NG1. Mode 2.
+  - ERASE SHAPE: NoShapeNote / 02O0I27LN1 for the sized square / ShapeErasedNote.
+  - ENTER POINTS: needs inventory items 0x48 and 0x12 (Church_Pamphlet and LSR
+    per gengine) → mode 4 + EnterPointsNote for 5 s; else 02O8O2ZPI1.
+  - CLEAR POINTS: mode 0, loose points and lines go.
+  - DRAW GRID: PlacedGrid → 731; a grid → GridDispNote; else GridList:
+    fill screen (684, 684) 1368 / fill shape (needs LockedSquare, else
+    02OD32ZNF1: locked at (676, 672) 972 22°) / cancel; then 2/4/8/12/16/cancel.
+    8 on the shape → 02OCL2ZJL1 (callback 9999), Gemini, Cancer, PlacedGrid,
+    score 0xfb; screen grid → 02O0I27GT1; other sizes on the shape → unlocked,
+    02OD32ZGW1.
+  - ERASE GRID: PlacedGrid → 02OD32Z931; else delete or NoGridEraseNote.
+  - Callbacks: 0x33 → PlaySoundtrack("MidTimeBlockChange"); 0x34 → the site
+    label popup (SiteTextTitle / SiteTextPrompt typing SiteText; OK = 0x35 adds
+    the label at (812, 332)).
+- **Message 9999 to the shell (0x631935):** Sidney closes; with flag 0x72
+  LockedHexagram the normal R25 exit, else SetLocation("hal").
+- **Coordinates text, `FUN_00633d08`:** long = (float)(x·0.00010599415 +
+  2.241667), lat = (float)(y·−5.72617e-05 + 42.954166); degrees, minutes,
+  seconds by truncation; MapLatLongText.
+- **Images:** site label maplg_the at site + (−8, −39), maplg_site at + (−35, 15)
+  (mapsm_* on the little map at site/4 + (−5, −14) / (−12, 4)); serpent "serpent"
+  at (723, 0), "serplitmap" on the little map. Colors after gengine.
+
+### Sidney anagram parser (found 2026-12-03)
+
+Ported in `scripts/sidney_anagram.gd`. Open `FUN_006238f2`, timer messages
+`FUN_00626342`.
+
+- ArcadiaComplete → ArcadiaText and 161 words Word#; else ArcadiaText2 and 36
+  WordB#. StartArcadiaAnagram is set.
+- +2 s (msg 6): LatinMsg, Latin2Msg (rows 0-1); the letters scramble (random
+  0-100 ms per letter, `FUN_00624890`); SIDANAGRAMSCRAMBLE.WAV loops
+  (`FUN_005ae090`). +4 s: a word every 125 ms (161) / 250 ms (36)
+  (`FUN_006243dc`). All found → `FUN_0062452f`: letters settle, sound stops,
+  SelectMsg (row 2), input on.
+- Picking a word (`FUN_00624c1c`): its Latin part (before "(") goes to slot n at
+  x = n·50 + 28 + (40 − w)/2; letters are used up and words that can't be spelled
+  from the rest hide (`FUN_00625a6e`). Then, unless a result was reached this
+  opening (+0xd10):
+  - full text and word indexes 12, 40, 146 all picked (`FUN_006251ae`) →
+    CheckingMsg (row 3); `FUN_006255dc`: the 4 letters left scramble, Ophiuchus
+    (`FUN_0064a616(0x66)`); +5 s, then every 1.5 s one becomes I, E, S, U
+    (`FUN_006257ca`); MatchMsg (row 4); +2 s FinalWord in the next slot; +2 s
+    CorrectMsg (row 5, the three slots); +2 s RebusMsg; +2 s TransMsg; +2 s score
+    0x14e and 02OFT2ZRNA.
+  - all letters used → 02oft2zbc1.
+  - fewer than 3 letters or no word left (`FUN_0062558c`) → CheckingMsg; +3 s
+    NoMatchMsg (row 4); +2 s input on and 02OFT2ZRO4. TryAgain needs byte +0xc4d,
+    which nothing sets.
+- ERASE (`FUN_0062507b`): rows 3-5 clear, the last word goes back, words reappear
+  (`FUN_00625e57`). EXIT closes the parser and shows the text window again.
 
 ## Raw evidence files
 
@@ -457,7 +660,9 @@ Ported in `scripts/sidney_suspects.gd`. Files are 1-based; suspects are 0-9.
   - `fn-0x4acc1f.txt` / `fn-0x4acd46.txt` / `fn-0x4af8da.txt` / `fn-0x490df2.txt` — real score/flag logic
   - `fn-0x4abf91.txt` / `fn-0x5a0e92.txt` / `fn-0x509a88.txt` / `fn-0x5099f7.txt` — Sheep call dispatch chain
   - `fn-0x5a4484.txt` / `fn-0x5a4b7a.txt` / `fn-0x5a5e55.txt` — .shp parser + section accessor
-  - `fn-0x635b1e.txt` — dev console command dispatcher (45 KB)
+  - `fn-0x635b1e.txt` — Analyze screen command / message handler (45 KB)
+  - `fn-0x637091.txt` / `fn-0x6393d7.txt` / `fn-0x63b24f.txt` — map analysis, shape drag, point entry
+  - `fn-0x6238f2.txt` / `fn-0x626342.txt` / `fn-0x624c1c.txt` — anagram parser
 - `D:\tools\work\sysfunc-funcptrs.txt` — 74 seeded SysFunc implementation addresses
 - `D:\tools\gk3-seeds.tsv` — Ghidra seed file used for the seeded analysis pass
 

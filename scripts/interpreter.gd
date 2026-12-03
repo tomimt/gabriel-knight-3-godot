@@ -4323,6 +4323,19 @@ func _get_driving_screen() -> GK3DrivingScreen:
 	screen.play_soundtrack = _play_soundtrack
 	screen.stop_soundtrack = func(soundtrack_name: String) -> void: _stop_soundtracks(soundtrack_name)
 	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
+	screen.loop_sound = func(sound_name: String) -> void:
+		_stop_sounds(sound_name)
+		var stream = _sound_stream(sound_name)
+		if stream == null:
+			return
+		var player = AudioStreamPlayer.new()
+		player.stream = stream
+		player.set_meta("sound_name", sound_name.to_upper())
+		player.add_to_group("gk3_sounds")
+		player.finished.connect(player.play)
+		add_child(player)
+		player.play()
+	screen.stop_sound = func(sound_name: String) -> void: _stop_sounds(sound_name)
 	screen.location_chosen.connect(func(location: String) -> void: _change_location(location.to_upper()))
 	screen.closed.connect(func() -> void:
 		if game_hud != null:
@@ -4391,6 +4404,8 @@ var _sidney_email: GK3SidneyEmail = null
 var _sidney_translate: GK3SidneyTranslate = null
 var _sidney_make_id: GK3SidneyMakeId = null
 var _sidney_suspects: GK3SidneySuspects = null
+var _sidney_search: GK3SidneySearch = null
+var _sidney_analyze: GK3SidneyAnalyze = null
 var _sidney_text = {}
 
 func _sidney_file_system() -> GK3SidneyFiles:
@@ -4453,6 +4468,69 @@ func _sidney_suspect_list() -> GK3SidneySuspects:
 		_sidney_suspects.get_timeblock = func() -> String: return str(progress.get_timeblock())
 	return _sidney_suspects
 
+func _sidney_text_asset(asset_name: String) -> String:
+	if asset_loader.find_asset(current_result_data, asset_name).is_empty():
+		return ""
+	return asset_loader.read_asset(current_result_data, asset_name).get_string_from_ascii()
+
+# An AVI from the data folder as a playable stream (converted once to .ogv by
+# the launch sequence's clip converter).
+func _sidney_video(avi: String) -> VideoStream:
+	var helper = load("res://scripts/launch_sequence.gd").new()
+	var paths: Dictionary = helper._read_path_config()
+	var video_path = helper._resolve_clip_video_path(paths, avi, avi.get_basename().to_lower() + ".ogv")
+	var stream = helper._load_video_stream_for_path(video_path) if video_path != "" else null
+	helper.free()
+	return stream
+
+func _sidney_analyzer() -> GK3SidneyAnalyze:
+	if _sidney_analyze == null:
+		_sidney_analyze = GK3SidneyAnalyze.new()
+		var progress = scene_logic.progress
+		_sidney_analyze.files = _sidney_file_system()
+		_sidney_analyze.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+		_sidney_analyze.set_flag = func(flag: String) -> void: progress.set_flag(flag)
+		_sidney_analyze.get_var = func(var_name: String) -> int: return int(progress.get_game_variable(var_name))
+		_sidney_analyze.set_var = func(var_name: String, value: int) -> void: progress.set_game_variable(var_name, value)
+		_sidney_analyze.change_score = func(event: String) -> void: progress.change_score(event)
+		_sidney_analyze.add_item = func(item: String) -> void:
+			if scene_logic.inventory != null:
+				scene_logic.inventory.add_item_for(_ego_name(), item)
+		_sidney_analyze.ego_name = _ego_name
+		_sidney_analyze.load_video = _sidney_video
+		_sidney_analyze.set_item = func(item: String, has: bool) -> void:
+			if scene_logic.inventory == null:
+				return
+			if has:
+				scene_logic.inventory.add_item_for("Grace", item)
+			else:
+				scene_logic.inventory.remove_item_for("Grace", item)
+		_sidney_analyze.has_item = func(item: String) -> bool:
+			return scene_logic.inventory != null and scene_logic.inventory.has_item_for(_ego_name(), item)
+		_sidney_analyze.noun_verb_count = func(noun: String, verb: String) -> int: return int(progress.get_noun_verb_count(noun, verb))
+		_sidney_analyze.open_translate = func(id: int) -> void:
+			var screen = _get_sidney_screen()
+			screen.open_subscreen("TRANSL", id)
+	return _sidney_analyze
+
+func _sidney_search_screen() -> GK3SidneySearch:
+	if _sidney_search == null:
+		_sidney_search = GK3SidneySearch.new()
+		var progress = scene_logic.progress
+		_sidney_search.terms = GK3SidneySearch.parse_terms(_sidney_text_asset("SIDSEARCH.TXT"))
+		_sidney_search.triggers = GK3SidneySearch.parse_triggers(_sidney_text_asset("SIDNEYDIALOG.TXT"))
+		_sidney_search.html_loader = _sidney_text_asset
+		for flag_name in GK3ExeTables.load_flag_names(scene_logic.exe_path):
+			_sidney_search.flag_names[flag_name] = true
+		_sidney_search.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+		_sidney_search.set_flag = func(flag: String) -> void: progress.set_flag(flag)
+		_sidney_search.get_var = func(var_name: String) -> int: return int(progress.get_game_variable(var_name))
+		_sidney_search.has_item = func(item: String) -> bool:
+			return scene_logic.inventory != null and scene_logic.inventory.has_item_for(_ego_name(), item)
+		_sidney_search.change_score = func(event: String) -> void: progress.change_score(event)
+		_sidney_search.noun_verb_count = func(noun: String, verb: String) -> int: return int(progress.get_noun_verb_count(noun, verb))
+	return _sidney_search
+
 # ESIDNEY.TXT (gengine SidneyUtil localizers; the E prefix is always used).
 func _sidney_string(section: String, key: String) -> String:
 	if _sidney_text.is_empty():
@@ -4492,6 +4570,8 @@ func _get_sidney_screen() -> GK3SidneyScreen:
 	screen.translate = _sidney_translator()
 	screen.make_id = _sidney_id_maker()
 	screen.suspects = _sidney_suspect_list()
+	screen.search = _sidney_search_screen()
+	screen.analyze = _sidney_analyzer()
 	screen.texture_loader = _texture_by_name
 	screen.font_info = _sidney_font
 	screen.text_lookup = _sidney_string
@@ -4540,6 +4620,13 @@ func show_sidney() -> void:
 func _on_sidney_closed() -> void:
 	if game_hud != null:
 		game_hud.visible = true
+	# Message 9999 (GK3.exe 0x631935) without LockedHexagram: SetLocation("hal").
+	var screen = _get_sidney_screen()
+	if screen.exit_location != "":
+		var target: String = screen.exit_location
+		screen.exit_location = ""
+		_change_location(target)
+		return
 	_change_location("R25", func() -> void:
 		scene_logic.actions.execute_custom_action("", "", "", "wait CallSheep(\"R25_ALL\", \"ExitSidney$\")", Callable()))
 
@@ -4918,6 +5005,8 @@ func save_game(path: String, description: String, quick := false) -> bool:
 		"sidney_email": _sidney_mail().get_state(),
 		"sidney_translate": _sidney_translator().get_state(),
 		"sidney_suspects": _sidney_suspect_list().get_state(),
+		"sidney_search": _sidney_search_screen().get_state(),
+		"sidney_analyze": _sidney_analyzer().get_state(),
 		"actions": scene_logic.actions.get_state(),
 		"sheep": scene_logic.api.get_state(),
 		"scene": _capture_scene_state() if not changing_timeblock else {},
@@ -5022,6 +5111,8 @@ func load_game(path: String) -> bool:
 	_sidney_mail().set_state(state.get("sidney_email", {}))
 	_sidney_translator().set_state(state.get("sidney_translate", {}))
 	_sidney_suspect_list().set_state(state.get("sidney_suspects", {}))
+	_sidney_search_screen().set_state(state.get("sidney_search", {}))
+	_sidney_analyzer().set_state(state.get("sidney_analyze", {}))
 	if is_sidney_showing():
 		_get_sidney_screen().visible = false
 		_get_sidney_screen()._showing = false

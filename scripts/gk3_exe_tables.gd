@@ -107,6 +107,31 @@ static func load_sysfunc_signatures(exe_path: String) -> Dictionary:
 const SYSFUNC_RETURN_OVERRIDES := { "isactiveinvitem": 1 }
 
 # GK3.exe sits next to the Data folder in the GOG install.
+# Flag names (evidence: analysis doc, "Sidney Search"): the exe's flag lookup
+# (FUN_00490df2) searches 187 char* names at VA 0x6ee8f0; entry 0 is "Unknown"
+# and flag n is entry n + 1 (e.g. 0x40 = SeenLHRoomSwitch).
+const FLAG_NAMES_VA := 0x6ee8f0
+const FLAG_NAME_COUNT := 187
+
+# Returns the flag names (lowercase, flag index order) or [] if unreadable.
+static func load_flag_names(exe_path: String) -> PackedStringArray:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	if exe.is_empty():
+		return PackedStringArray()
+	var pe := _parse_pe(exe)
+	if pe.is_empty():
+		return PackedStringArray()
+	var table := _va_to_offset(pe, FLAG_NAMES_VA)
+	if table < 0 or table + FLAG_NAME_COUNT * 4 > exe.size():
+		return PackedStringArray()
+	if _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(table))) != "Unknown":
+		push_warning("GK3ExeTables: flag name table not found (different GK3.exe build?)")
+		return PackedStringArray()
+	var names := PackedStringArray()
+	for i in range(1, FLAG_NAME_COUNT):
+		names.append(_read_cstring(exe, _va_to_offset(pe, exe.decode_u32(table + i * 4))).to_lower())
+	return names
+
 static func exe_path_for_data_dir(data_dir: String) -> String:
 	return data_dir.trim_suffix("/").trim_suffix("\\").get_base_dir().path_join("GK3.exe")
 

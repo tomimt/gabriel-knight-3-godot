@@ -895,12 +895,62 @@ runtime, so a Sheep compiler was the prerequisite.
   - `tests/test_sidney_make_id.gd` — 17 checks; `tests/test_sidney_suspects.gd` —
     37 checks; 0 failures.
 
+- [x] Sidney, stage 5: Search (`scripts/sidney_search.gd`), ported from GK3.exe
+  (analysis doc, "Sidney Search").
+  - Terms come from SIDSEARCH.TXT. The shipped HTML pages are rendered with the
+    F_TIMES bitmap fonts, bullets, rules and images; links work, and the bottom
+    bar shows the link target.
+  - Back/forward and the History menu (10 pages).
+  - The exe's 15 scoring pages (once each); flags named after pages, from the
+    exe's flag table, read at runtime (`GK3ExeTables.load_flag_names`).
+  - SIDNEYDIALOG.TXT triggers with Onetime, LSR/LSRMax (only with the LSR item),
+    !flags, and several lines each.
+  - The templefloorplan trigger's message 9999 (LockedHexagram + the coordinate
+    device used on Grace) closes Sidney (`GK3SidneyScreen.exit_by_message`).
+  - Verified in game: 908 terms and 9 triggers load; vampire.html and
+    solomon.html render; the Vampire flag and score are set.
+  - `tests/test_sidney_search.gd` — 35 checks, 0 failures.
+
+- [x] Sidney, stage 6: Analyze files/images/text (`scripts/sidney_analyze.gd`), ported
+  from GK3.exe (analysis doc, "Sidney Analyze: files, images, text").
+  - The menus, START ANALYSIS, the file preview, two popups.
+  - The analyze button's per-file outcomes (fingerprint, license, tape, SUM,
+    Teniers first-time line, Serres symbols score) and SidAnalyzed bits.
+  - View geometry with the original clips: the Data AVIs are converted once to
+    OGV and green-keyed by a shader, then the final images. Shapes are added with
+    the typing popup; scores and AnalyzedGeom* flags.
+  - The four-clip Teniers sequence; rotate (Parchment 2); zoom (Poussin → Arcadia
+    text file; Teniers → verse).
+  - Extract anomalies / analyze text with the language choice (BLUE_APPLES_RIDDLE).
+  - The Arcadia text window, translate hand-off, and the anagram gate.
+  - Verified in game: Parch1Geo.avi plays keyed over the parchment, then the
+    triangle shape, flag and score.
+  - `tests/test_sidney_analyze.gd` — 32 checks, 0 failures.
+
+- [x] Sidney, stage 7: the Analyze map (`scripts/sidney_map.gd`, `GK3SidneyMap`) and
+  the anagram parser (`scripts/sidney_anagram.gd`, `GK3SidneyAnagram`), ported
+  from GK3.exe (analysis doc, "Sidney Analyze map", "Sidney anagram parser").
+  - Big and little map views; ENTER POINTS on the big map, shapes moved / resized /
+    rotated on the little map (which also pans the big view), hover coordinates.
+  - START ANALYSIS: the sunrise line (Aquarius), meridian and tomb lines (Leo),
+    temple walls (Virgo), grid point lines, temple divisions and the site
+    (Scorpio, MarkedTheSite, the site label), the serpent (Sagittarius).
+  - Shape snaps: circle (Pisces), square size (Aries) and angle (Taurus),
+    hexagram (Libra); DRAW GRID 8x8 on the square (Gemini, Cancer).
+  - LSRState follows the exe (`FUN_0064a616`): the count of leading set signs.
+  - Grace's coordinate papers, the 0x33 soundtrack / 0x34 site label callbacks,
+    message 9999 (to R25 with LockedHexagram, else to the hall).
+  - Map state is saved; older saves rebuild the locked features from the flags.
+  - Anagram parser from 312P (timeblock index 14): the scramble, words found over
+    time, spelling-limited word list, phrase slots, ERASE / EXIT, the IESU reveal
+    (Ophiuchus, e_sidney_analysis_complete_anagram) and the no-match path.
+  - Not verified in game yet (needs a late day 3 save).
+  - `tests/test_sidney_map.gd` — 70 checks; `tests/test_sidney_anagram.gd` —
+    31 checks; 0 failures.
+
 ## Still open from Phases 1-3
 
 Gameplay-blocking:
-- Sidney subscreens (the shell, Files, Add Data, E-Mail, Translate, Make ID and Suspects
-  are done), in this order: Search (~1400 lines in gengine), then Analyze (~3.3k: image/text/map; the LSR puzzles,
-  and it sets MarkedTheSite, which the driving map's TRE button needs).
 - Scene mechanisms (gengine SceneFunctions/Mechanisms): CS2 laser heads, CHU angel
   lasers, TE1 chessboard, TE3 pendulum, TE5 bridge, TE6 demon fight. The
   data-workaround inits (MS3, CSE, LBY, CD1) are done.

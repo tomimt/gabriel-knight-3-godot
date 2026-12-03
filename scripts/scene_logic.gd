@@ -25,12 +25,15 @@ var _condition_cache := {}   # condition text -> SheepScript (null = failed to c
 
 
 # progress/inventory default to the autoloads; tests pass their own.
+var exe_path := ""   # the user's GK3.exe (GK3ExeTables)
+
 func setup(asset_loader: Node, game_data: Dictionary, data_dir: String, progress_node: Node = null, inventory_node: Node = null) -> void:
 	_asset_loader = asset_loader
 	_game_data = game_data
 	progress = progress_node if progress_node != null else get_node_or_null("/root/GameProgress")
 	inventory = inventory_node if inventory_node != null else get_node_or_null("/root/InventoryManager")
 	var exe_path := GK3ExeTables.exe_path_for_data_dir(data_dir)
+	self.exe_path = exe_path
 	var signatures := GK3ExeTables.load_sysfunc_signatures(exe_path)
 	if progress != null and progress.get_score_table_size() == 0:
 		progress.set_score_table(GK3ExeTables.load_score_table(exe_path))
