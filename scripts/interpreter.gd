@@ -116,6 +116,11 @@ var _timeblock_flow_id = 0       # bumped by load_game to cancel an in-flight ti
 var forced_camera_cuts = false   # Sheep SetForcedCameraCuts (cinematic cuts are always on here)
 var show_start_timeblock_card = false   # new game: timeblock card before the first scene (main.gd)
 var _blink_timers = {}           # actor noun -> seconds until the next blink
+var _eye_grids = {}              # eye bitmap -> GK3FaceEyes subpixel grid
+var _eye_rng = RandomNumberGenerator.new()
+var _head_turns = {}             # noun -> head turn state ({} = actor has none)
+var _looks = {}                  # noun -> running Lookit (eyes / head)
+var _body_turns = {}             # NPC noun -> heading (radians) of a look body turn
 var _pending_restore = {}        # save state to apply once the scene has loaded
 var open_load_screen_on_start = false   # main menu "Restore"
 var _moods = {}                  # actor noun -> mood "off" anim (ClearMood)
@@ -126,6 +131,9 @@ var _gas_cache = {}
 var scene_objects: GK3SceneObjects = null
 # The scene's puzzle class (SIF custom=; GK3CustomScene) and its kind.
 var custom_scene: GK3CustomScene = null
+var soundtracks: GK3SoundtrackPlayer = null
+var _soundtrack_cache = {}       # upper name -> parsed .STK
+var _scene_soundtracks = []      # the scene's SIF [AMBIENT] soundtracks
 var current_custom_kind := ""
 var scene_triggers: Array = []   # SIF [TRIGGERS]: { noun, rect } on the X/Z plane
 var _laser_heads: Variant = null   # GK3.exe CS2 head table, read once
@@ -333,6 +341,13 @@ func replace_texture(model_path: String, texture_path: String) -> void:
 # bar, HUD) had its chance, so a click that opens the action bar isn't also seen
 # by the bar's own click-outside-to-cancel blocker.
 func _input(event: InputEvent) -> void:
+	if GK3DebugConsole.is_toggle_event(event):
+		toggle_debug_console()
+		get_viewport().set_input_as_handled()
+		return
+	var console = get_node_or_null("DebugConsoleLayer/DebugConsole") as GK3DebugConsole
+	if console != null and console.is_open() and event is InputEventKey:
+		return   # typing goes to the console's edit box
 	if mouse_look and event is InputEventMouseMotion:
 		_mouse_look_rotate((event as InputEventMouseMotion).relative)
 		get_viewport().set_input_as_handled()
@@ -925,8 +940,12 @@ func _process(delta: float) -> void:
 		if gps != null and gps.visible:
 			gps.set_ego_position(_player_world_feet())
 	_update_blinks(delta)
+	_update_eyes(delta)
+	_update_heads(delta)
 	if custom_scene != null:
 		custom_scene.advance(delta)
+	if soundtracks != null:
+		soundtracks.advance(delta)
 	_check_scene_triggers()
 	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
 	if action_bar != null and action_bar.is_showing() and scene_logic != null and scene_logic.actions.is_action_playing():
@@ -1358,6 +1377,7 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	# Named BSP objects (beds, doors, hit tests): visibility mask + picking.
 	scene_objects = GK3SceneObjects.new()
 	scene_objects.setup(mesh, mesh_bundle.get("object_names", PackedStringArray()))
+	scene_objects.surface_image = _surface_image_lookup(result_data, mesh_bundle)
 	scene_floor_faces = mesh.get_faces()
 	_floor_grid_faces_size = -1
 	var built = _build_bsp_materials(result_data, mesh_bundle, scene_objects)
@@ -1426,6 +1446,16 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 
 # Surface materials for a BSP mesh bundle: textures, plus the baked lightmap from
 # <scene>.MUL when there is one (otherwise dynamic lights), masked by `objects`.
+# (BSP mesh surface) -> its texture image (magenta keyed to alpha), for hit-test
+# transparency in GK3SceneObjects.pick.
+func _surface_image_lookup(result_data: Dictionary, mesh_bundle: Dictionary) -> Callable:
+	var names: Array = mesh_bundle.get("surface_texture_names", [])
+	return func(surface: int) -> Image:
+		if surface < 0 or surface >= names.size() or str(names[surface]) == "":
+			return null
+		var resolved: String = _resolve_texture_asset_name(result_data, str(names[surface]))
+		return asset_loader.get_cached_texture_image(result_data, resolved) if resolved != "" else null
+
 func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, objects: GK3SceneObjects) -> Dictionary:
 	var surface_materials = []
 	var textured_surface_count = 0
@@ -1485,6 +1515,7 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 	var mesh: ArrayMesh = bundle.mesh
 	var objects = GK3SceneObjects.new()
 	objects.setup(mesh, bundle.get("object_names", PackedStringArray()))
+	objects.surface_image = _surface_image_lookup(current_result_data, bundle)
 	# Props/actors stay pickable; the scene's hit tests stay enabled in the new BSP
 	# (gengine: e.g. CEM on day 1, 6 PM is a variant of the same scene).
 	objects._boxes = original._boxes
@@ -1547,6 +1578,18 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 		timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, location_key + start_timeblock + ".SIF"))
 		lines.append("Timeblock actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
 		print("Timeblock scene actors/models: %d/%d" % [timeblock_info.get("actors", []).size(), timeblock_info.get("models", []).size()])
+	# The scene's ego comes from its SIFs and is set before the rest of the scene
+	# loads, since SIF conditions and NVC cases ask IsCurrentEgo (gengine
+	# Scene::Load -> SceneData::DetermineWhoEgoWillBe). If the ego changed, decode
+	# again so ego-dependent sections are picked for the right ego.
+	var sif_ego := _sif_ego(timeblock_info, general_info)
+	if sif_ego != "" and scene_logic != null and scene_logic.progress != null and not scene_logic.progress.is_ego(sif_ego):
+		scene_logic.progress.set_ego(sif_ego)
+		print("Scene ego: %s" % sif_ego)
+		if not general_sif.is_empty():
+			general_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, location_key + ".SIF"))
+		if not timeblock_sif.is_empty():
+			timeblock_info = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, location_key + start_timeblock + ".SIF"))
 	if general_sif.is_empty() or timeblock_sif.is_empty() or scene_asset.is_empty():
 		var candidates = asset_loader.list_asset_names(result_data, location_key, [".SIF", ".SCN"], 16)
 		print("Playable scene candidates: %s" % ", ".join(candidates))
@@ -1655,6 +1698,9 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 #     they get no proxy: clicks on them are resolved by GK3SceneObjects.pick().
 # World-space nodes are children of BSPPreview, whose transform maps GK3 world
 # coordinates to preview space (offset, scale, X mirror).
+static func _sif_ego(timeblock_info: Dictionary, general_info: Dictionary) -> String:
+	return GK3SceneLogic.sif_ego(timeblock_info, general_info)
+
 func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	var old_entities = get_node_or_null("SIFProxyRoot")
 	if old_entities:
@@ -1693,6 +1739,9 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	scene_conversations = general_info.get("conversations", []) + timeblock_info.get("conversations", [])
 	_conversation_saved.clear()
 	_face_states.clear()
+	_head_turns.clear()
+	_looks.clear()
+	_body_turns.clear()
 	_npc_walks.clear()
 	_walk_anim_overrides.clear()
 	_moods.clear()
@@ -3181,21 +3230,58 @@ func _finish_caption(delay := 0.4) -> void:
 			_caption_label().text = "")
 
 
+# SPEAKERCAPTION lines: each stays for its own frame span; lines that overlap
+# stack, newest at the bottom (gengine CaptionsOverlay stacking). Drawn above
+# full-screen movies (their captions come from <movie>.YAK).
+func _show_timed_caption(text: String, speaker: String, seconds: float, anim := "") -> void:
+	var box = get_node_or_null("TimedCaptionLayer/Lines") as VBoxContainer
+	if box == null:
+		var layer = CanvasLayer.new()
+		layer.name = "TimedCaptionLayer"
+		layer.layer = 41
+		add_child(layer)
+		box = VBoxContainer.new()
+		box.name = "Lines"
+		box.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+		box.offset_left = 80
+		box.offset_right = -80
+		box.offset_bottom = -40
+		box.grow_vertical = Control.GROW_DIRECTION_BEGIN
+		box.alignment = BoxContainer.ALIGNMENT_END
+		box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		layer.add_child(box)
+	var label = Label.new()
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_font_size_override("font_size", 20)
+	label.add_theme_color_override("font_outline_color", Color.BLACK)
+	label.add_theme_constant_override("outline_size", 6)
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var who = ego_noun if speaker.to_upper() == "UNKNOWN" else speaker.to_upper()
+	if ui_fonts != null:
+		ui_fonts.apply(label, GK3UIFonts.ROLE_CAPTION, _view_height(), who)
+	label.text = text.replace("   ", " ").replace("  ", " ")
+	label.set_meta("anim", anim.to_upper())
+	box.add_child(label)
+	get_tree().create_timer(seconds).timeout.connect(func() -> void:
+		if is_instance_valid(label):
+			label.queue_free())
+
+# Removes the timed lines an animation added ("" = all).
+func _clear_timed_captions(anim := "") -> void:
+	var box = get_node_or_null("TimedCaptionLayer/Lines")
+	if box == null:
+		return
+	for label in box.get_children():
+		if anim == "" or str(label.get_meta("anim", "")) == anim.to_upper():
+			label.queue_free()
+
+
 # ---- Lip sync (gengine FaceController: mouth bitmaps blended onto the face) ----
 
 func _face_configs() -> Dictionary:
 	if _faces_txt.is_empty() and not current_result_data.is_empty() and not asset_loader.find_asset(current_result_data, "FACES.TXT").is_empty():
-		var section = ""
-		for raw in asset_loader.read_asset(current_result_data, "FACES.TXT").get_string_from_ascii().split("\n"):
-			var line = raw.strip_edges()
-			var c = line.find("//")
-			if c >= 0:
-				line = line.substr(0, c).strip_edges()
-			if line.begins_with("["):
-				section = line.substr(1, line.find("]") - 1).strip_edges().to_upper()
-				_faces_txt[section] = {}
-			elif section != "" and line.find("=") > 0:
-				_faces_txt[section][line.substr(0, line.find("=")).strip_edges().to_lower()] = line.substr(line.find("=") + 1).strip_edges()
+		_faces_txt = GK3FaceEyes.parse_faces(asset_loader.read_asset(current_result_data, "FACES.TXT").get_string_from_ascii())
 	return _faces_txt
 
 # Actor noun -> { material, base (Image), texture, offset, id } or {}.
@@ -3215,7 +3301,7 @@ func _face_for(noun: String) -> Dictionary:
 			model_name = _model_name_of(node)
 			mesh_instance = node.get_node_or_null("Mesh") as MeshInstance3D
 	var face_id = model_name.get_basename().to_upper()
-	var config = _face_configs().get(face_id, {})
+	var config = GK3FaceEyes.resolve(_face_configs(), face_id)
 	if mesh_instance != null and mesh_instance.mesh != null and not config.is_empty():
 		var offset_parts = str(config.get("mouth offset", "0,0")).split(",")
 		# Every surface using <face>_FACE shares the composited texture: faces are
@@ -3239,9 +3325,55 @@ func _face_for(noun: String) -> Dictionary:
 				for material in face_materials:
 					material.albedo_texture = texture
 				state = { "material": face_materials[0], "materials": face_materials, "base": base, "texture": texture, "id": face_id,
-					"offset": Vector2i(int(offset_parts[0].to_int()), int(offset_parts[1].to_int()) if offset_parts.size() > 1 else 0) }
+					"offset": Vector2i(int(offset_parts[0].to_int()), int(offset_parts[1].to_int()) if offset_parts.size() > 1 else 0),
+					"config": config, "layers": {} }
+				_setup_face_eyes(state)
+				if state.has("eyes"):
+					_compose_face(state)
 	_face_states[key] = state
 	return state
+
+# FACES.TXT eyes and base eyelids (GK3FaceEyes; GK3.exe FUN_00454196 /
+# FUN_004546a2 / FUN_004b1e85).
+func _setup_face_eyes(face: Dictionary) -> void:
+	var config: Dictionary = face.config
+	var eyelids_name = str(config.get("eyelids name", face.id + "_EYELIDS")).get_basename().to_upper()
+	var eyelids = asset_loader.get_cached_texture_image(current_result_data, eyelids_name + ".BMP")
+	if eyelids != null:
+		var alpha: Image = null
+		if config.has("eyelids alpha channel"):
+			alpha = asset_loader.get_cached_texture_image(current_result_data, str(config["eyelids alpha channel"]).get_basename().to_upper() + ".BMP")
+		face["eyelids"] = GK3FaceEyes.apply_alpha(eyelids, alpha)
+	var left = _eye_grid(str(config.get("left eye name", "")))
+	var right = _eye_grid(str(config.get("right eye name", "")))
+	if left.is_empty() and right.is_empty():
+		return
+	face["eyes"] = {
+		"left": left, "right": right,
+		"left_offset": GK3FaceEyes.vec2(config, "left eye offset"),
+		"right_offset": GK3FaceEyes.vec2(config, "right eye offset"),
+		"left_bias": GK3FaceEyes.vec2(config, "left eye bias"),
+		"right_bias": GK3FaceEyes.vec2(config, "right eye bias"),
+		"max_look": GK3FaceEyes.vec2(config, "max look distance"),
+		"max_jitter": GK3FaceEyes.vec2(config, "max jitter distance"),
+		"jitter_frequency": GK3FaceEyes.vec2(config, "jitter frequency"),
+		"jitter": Vector2i.ZERO, "jitter_enabled": true, "jitter_timer": -1.0,
+		"look": Vector2.ZERO, "glance_timer": 0.0, "glance_done": Callable(),
+		"target_look": {},    # Lookit eyes: { left, right } looks (pixels), {} = none
+	}
+
+func _eye_grid(bitmap: String) -> Dictionary:
+	if bitmap == "":
+		return {}
+	var key = bitmap.get_basename().to_upper()
+	if not _eye_grids.has(key):
+		var grid = {}
+		var image = asset_loader.get_cached_texture_image(current_result_data, key + ".BMP")
+		if image != null:
+			var format = GK3FaceEyes.eye_format(_face_configs(), key)
+			grid = GK3FaceEyes.build_grid(image, int(format.a), int(format.b), bool(format.downsample_only))
+		_eye_grids[key] = grid
+	return _eye_grids[key]
 
 # LIPSYNCH: the mouth layer is "<face>_<MOUTHnn>" (gengine LipSyncAnimNode).
 func _lip_sync(noun: String, mouth: String) -> void:
@@ -3355,6 +3487,7 @@ func _get_dialogue_manager() -> GK3DialogueManager:
 		print("Dialogue: %s" % yak)
 		return anim_player.start(yak + ".YAK", { "is_yak": true })
 	dialogue_manager.show_caption = _show_caption
+	dialogue_manager.show_timed_caption = _show_timed_caption
 	dialogue_manager.finish_caption = func() -> void: _finish_caption()
 	dialogue_manager.speaker_changed = _on_speaker_changed
 	return dialogue_manager
@@ -3402,6 +3535,16 @@ func _on_animation_gk3_event(keyword: String, args: PackedStringArray, params: D
 				_set_face_layer(args[0], args[1].substr(0, 1).to_upper(), "")
 		"SPEAKER", "CAPTION", "SPEAKERCAPTION", "DIALOGUECUE", "DIALOGUE":
 			_get_dialogue_manager().on_gk3_event(keyword, args, params)
+		# frame, PLAYSOUNDTRACK[TBS] name / STOPSOUNDTRACK name / STOPALLSOUNDTRACKS
+		# (gengine Animation.cpp; TBS = non-looping).
+		"PLAYSOUNDTRACK", "PLAYSOUNDTRACKTBS":
+			if args.size() >= 1:
+				_play_soundtrack(args[0], keyword == "PLAYSOUNDTRACKTBS")
+		"STOPSOUNDTRACK":
+			if args.size() >= 1:
+				_stop_soundtracks(args[0])
+		"STOPALLSOUNDTRACKS":
+			_stop_soundtracks()
 
 # gengine DialogueManager::SetSpeaker: the old speaker listens, the new one talks.
 func _on_speaker_changed(old_speaker: String, new_speaker: String, uses_fidgets: bool) -> void:
@@ -3672,9 +3815,7 @@ func _run_timeblock_change(new_timeblock: String, done: Callable) -> void:
 	if action_bar != null:
 		action_bar.hide_bar(false)
 	_stop_sounds()
-	var music = get_node_or_null("SceneMusic") as AudioStreamPlayer
-	if music != null:
-		music.stop()
+	_unload_scene_soundtracks()
 	await _play_movie(old_timeblock + "end")
 	if flow != _timeblock_flow_id:
 		return
@@ -3755,10 +3896,19 @@ func _play_movie(movie_name: String) -> void:
 	player.stream = stream
 	layer.add_child(player)
 	player.play()
+	# Captions: <movie>.YAK runs as an animation from the movie's start and
+	# stops with it (GK3.exe FUN_004d8021 loads it, FUN_004d8378 starts it).
+	var caption_yak = movie_name.get_basename().to_upper() + ".YAK"
+	var has_captions = not asset_loader.find_asset(current_result_data, caption_yak).is_empty()
+	if has_captions:
+		_get_animator().start(caption_yak, { "is_yak": true })
 	_movie_skip = false
 	while player.is_playing() and not _movie_skip:
 		await get_tree().process_frame
 	player.stop()
+	if has_captions:
+		_get_animator().stop(caption_yak)
+		_clear_timed_captions(caption_yak)
 	layer.queue_free()
 
 # ---- Remaining scene sysfuncs (queries, moods, soundtracks, screens, ...) ----
@@ -3798,6 +3948,18 @@ func _scene_query(kind: String, args: Array) -> Variant:
 
 func _on_scene_request(kind: String, args: Array, done: Callable) -> void:
 	match kind:
+		"eye_jitter":
+			_eye_jitter_request(str(args[0]), str(args[1]))
+		"glance":
+			_glance(str(args[0]), args[1], args[2], int(args[3]), done)
+			return
+		"turn_head":
+			_turn_head(str(args[0]), int(args[1]), int(args[2]), int(args[3]), done)
+			return
+		"lookit":
+			_lookit(str(args[0]), args[1], str(args[2]), float(args[3]), bool(args[4]))
+		"lookit_cancel":
+			_lookit_cancel(str(args[0]))
 		"set_mood":
 			_set_mood(str(args[0]), str(args[1]))
 		"clear_mood":
@@ -3970,57 +4132,508 @@ func _set_face_layer(noun: String, element: String, texture_name: String) -> voi
 		copy.convert(Image.FORMAT_RGBA8)
 		layers[element] = copy
 	face["layers"] = layers
+	_compose_face(face)
+
+# Rebuilds the face texture: base, mouth, eyes, eyelids (a FACETEX one or the base
+# eyelids with their alpha channel), forehead (gengine
+# FaceController::UpdateFaceTexture order).
+func _compose_face(face: Dictionary) -> void:
 	var composed: Image = (face.base as Image).duplicate()
-	var config = _face_configs().get(face.id, {})
-	for layer_element in ["H", "E", "M"]:
-		if not layers.has(layer_element):
-			continue
-		var key = { "M": "mouth offset", "E": "eyelids offset", "H": "forehead offset" }[layer_element]
-		var parts = str(config.get(key, "0,0")).split(",")
-		var offset = Vector2i(int(parts[0].to_int()), int(parts[1].to_int()) if parts.size() > 1 else 0)
-		var layer: Image = layers[layer_element]
-		composed.blend_rect(layer, Rect2i(Vector2i.ZERO, layer.get_size()), offset)
+	var config: Dictionary = face.get("config", {})
+	var layers: Dictionary = face.get("layers", {})
+	if layers.has("M"):
+		_blend_face_layer(composed, layers["M"], GK3FaceEyes.vec2(config, "mouth offset"))
+	var eyes: Dictionary = face.get("eyes", {})
+	if not eyes.is_empty():
+		for side in ["left", "right"]:
+			var grid: Dictionary = eyes[side]
+			if grid.is_empty():
+				continue
+			# A glance wins over a look-at target while it runs.
+			var look: Vector2 = eyes.look
+			if float(eyes.glance_timer) <= 0.0 and not (eyes.target_look as Dictionary).is_empty():
+				look = eyes.target_look[side]
+			var position = GK3FaceEyes.eye_position(eyes[side + "_bias"], look, eyes.max_look)
+			var placed = GK3FaceEyes.place(position, eyes.jitter, int(grid.a), int(grid.b))
+			var cell: Image = grid.cells[placed.cell.y * int(grid.a) + placed.cell.x]
+			var at = Vector2i(eyes[side + "_offset"]) + placed.pixel
+			composed.blit_rect(cell, Rect2i(Vector2i.ZERO, cell.get_size()), at)
+	if layers.has("E"):
+		_blend_face_layer(composed, layers["E"], GK3FaceEyes.vec2(config, "eyelids offset"))
+	elif face.has("eyelids"):
+		_blend_face_layer(composed, face.eyelids, GK3FaceEyes.vec2(config, "eyelids offset"))
+	if layers.has("H"):
+		_blend_face_layer(composed, layers["H"], GK3FaceEyes.vec2(config, "forehead offset"))
 	(face.texture as ImageTexture).update(composed)
 
+func _blend_face_layer(target: Image, layer: Image, offset: Vector2) -> void:
+	target.blend_rect(layer, Rect2i(Vector2i.ZERO, layer.get_size()), Vector2i(offset))
 
-# ---- Soundtracks (Sheep PlaySoundTrack; simplified gengine SoundtrackPlayer) ----
+# Eye jitter and glances (GK3.exe FUN_0040d955 / FUN_0040c94b / FUN_0040ca3d).
+func _update_eyes(delta: float) -> void:
+	var nouns = scene_actor_nodes.keys()
+	if ego_noun != "":
+		nouns.append(ego_noun)
+	for noun in nouns:
+		if noun != ego_noun:
+			var node = scene_actor_nodes.get(noun)
+			if node == null or not is_instance_valid(node) or not node.visible:
+				continue
+		var face = _face_for(noun)
+		if face.is_empty() or not face.has("eyes"):
+			continue
+		var eyes: Dictionary = face.eyes
+		var changed = false
+		if float(eyes.glance_timer) > 0.0:
+			eyes.glance_timer = float(eyes.glance_timer) - delta
+			if float(eyes.glance_timer) <= 0.0:
+				eyes.look = Vector2.ZERO
+				changed = true
+				var waiter: Callable = eyes.glance_done
+				eyes.glance_done = Callable()
+				if waiter.is_valid():
+					waiter.call()
+		eyes.jitter_timer = float(eyes.jitter_timer) - delta
+		if float(eyes.jitter_timer) <= 0.0:
+			# The first expiry only starts the clock (FUN_0040d955 checks the time is set).
+			if float(eyes.jitter_timer) > -1.0 and bool(eyes.jitter_enabled):
+				var jitter = GK3FaceEyes.roll_jitter(eyes.max_jitter, _eye_rng)
+				if jitter != eyes.jitter:
+					eyes.jitter = jitter
+					changed = true
+			eyes.jitter_timer = GK3FaceEyes.roll_jitter_interval(eyes.jitter_frequency, _eye_rng)
+		if changed:
+			_compose_face(face)
 
-# Plays a .STK soundtrack's sounds one after another, looping.
-func _play_soundtrack(soundtrack_name: String) -> void:
+# Enable/DisableEyeJitter, EyeJitter (FUN_0040c926 / FUN_0040c94b).
+func _eye_jitter_request(actor: String, mode: String) -> void:
+	var face = _face_for(actor)
+	if face.is_empty() or not face.has("eyes"):
+		return
+	var eyes: Dictionary = face.eyes
+	match mode:
+		"enable", "disable":
+			var on = mode == "enable"
+			if bool(eyes.jitter_enabled) != on:
+				eyes.jitter_enabled = on
+				if not on:
+					eyes.jitter = Vector2i.ZERO
+		"jitter":
+			eyes.jitter = GK3FaceEyes.roll_jitter(eyes.max_jitter, _eye_rng)
+	_compose_face(face)
+
+# Glance / GlanceX: both eyes look -percent * Max Look Distance / 100 for ms,
+# then back (FUN_004a8a2b checks -100..100 and ms > 0; FUN_0040ca3d). A new
+# glance replaces a running one.
+func _glance(actor: String, left: Vector2i, right: Vector2i, ms: int, done: Callable) -> void:
+	var face = _face_for(actor)
+	if face.is_empty() or not face.has("eyes") or ms <= 0 or absi(left.x) > 100 or absi(left.y) > 100 or absi(right.x) > 100 or absi(right.y) > 100:
+		if done.is_valid():
+			done.call()
+		return
+	var eyes: Dictionary = face.eyes
+	var previous: Callable = eyes.glance_done
+	# The look is one offset for both eyes here; GlanceX's separate eyes are averaged.
+	var percent = Vector2(left + right) / 2.0
+	eyes.look = Vector2(-percent.x * eyes.max_look.x, -percent.y * eyes.max_look.y) * 0.01
+	eyes.glance_timer = ms / 1000.0
+	eyes.glance_done = done
+	_compose_face(face)
+	if previous.is_valid():
+		previous.call()
+
+
+# ---- Head turning and look-at (GK3HeadTurn) ----
+
+# The actor's head turn state, built on first use: { head, model, config, look,
+# hold, done }, or {} when the actor can't turn its head (no HeadFOV or no
+# <model>TurnHeadL/R/Up/Down anims).
+func _head_for(noun: String) -> Dictionary:
+	var key = noun.to_upper()
+	if _head_turns.has(key):
+		return _head_turns[key]
+	var state = {}
+	var model_name = ""
+	if key == ego_noun and player_body != null:
+		model_name = ego_model_name
+	else:
+		var node = scene_actor_nodes.get(key)
+		if node != null and is_instance_valid(node):
+			model_name = _model_name_of(node)
+	var code = model_name.get_basename().to_upper()
+	_character_config(code)    # parses CHARACTERS.TXT once
+	var config: Dictionary = character_configs.get(code, {})
+	if code != "" and config.get("head_fov") is Vector4:
+		var anims = {}
+		var fps = 15
+		for suffix in GK3HeadTurn.ANIMS:
+			var anim = _get_animator().load_animation(code + "TURNHEAD" + suffix)
+			if anim == null:
+				break
+			fps = anim.frames_per_second
+			for node in anim.vertex_nodes:
+				var act = _get_animator().load_vertex_animation(str(node.act))
+				if act != null and act.model_name.get_basename().to_upper() == code:
+					anims[suffix] = act
+					break
+		var head = GK3HeadTurn.new()
+		var model = _get_animator()._model(model_name) if anims.size() == 4 else null
+		if model != null and head.setup(anims, config.head_fov, config.get("head_comfortable_fov"), fps):
+			state = { "head": head, "model": model, "config": config, "hold": 0.0, "done": Callable() }
+	_head_turns[key] = state
+	return state
+
+# TurnHead(actor, percentX, percentY, ms): GK3.exe FUN_004a9b94 checks the actor
+# exists, -100 <= percent <= 100 and ms > 0; FUN_004b4c97 turns the
+# head and holds it for ms, then it goes back to center (FUN_004b52f6 ->
+# FUN_004b4e93). The wait ends with the hold.
+func _turn_head(actor: String, percent_x: int, percent_y: int, ms: int, done: Callable) -> void:
+	var state = _head_for(actor)
+	if state.is_empty() or absi(percent_x) > 100 or absi(percent_y) > 100 or ms <= 0:
+		if done.is_valid():
+			done.call()
+		return
+	var head: GK3HeadTurn = state.head
+	var previous: Callable = state.done
+	_end_look(actor.to_upper())
+	head.set_angles(head.turn_head_angles(percent_x, percent_y))
+	state.hold = ms / 1000.0
+	state.done = done
+	if previous.is_valid():
+		previous.call()
+
+# Lookit*(actor, target, components, seconds[, quick]): FUN_004a94b5 parses the
+# components (FUN_004a8df3) and starts a look for seconds * 1000 ms
+# (FUN_00415a76; under 1 ms = no time limit). target: { actor } / { model } /
+# { noun } / { point: Vector3 }. A new look replaces the actor's current one.
+func _lookit(actor: String, target: Dictionary, components: String, seconds: float, quick: bool) -> void:
+	var parts = GK3HeadTurn.parse_components(components)
+	var key = actor.to_upper()
+	var face = _face_for(key)
+	var eyes = bool(parts.eyes) and face.has("eyes")
+	var head_state = _head_for(key) if bool(parts.head) else {}
+	if not eyes and head_state.is_empty() and not (bool(parts.body) and _noun_world_position(key) != null):
+		return
+	_end_look(key)
+	var ms = int(seconds * 1000.0)
+	_looks[key] = { "target": target, "remaining": ms / 1000.0, "forever": ms < 1, "quick": quick,
+		"eyes": eyes, "head": not head_state.is_empty(), "body": bool(parts.body) }
+	if not head_state.is_empty():
+		head_state.hold = 0.0
+
+# LookitCancel: ends the look (FUN_00409b6b -> FUN_00415d9b).
+func _lookit_cancel(actor: String) -> void:
+	_end_look(actor.to_upper())
+
+# A look ends: the eyes and head go back to center (FUN_004b52f6 -> FUN_004b4e93).
+func _end_look(key: String) -> void:
+	var look: Dictionary = _looks.get(key, {})
+	if look.is_empty():
+		return
+	_looks.erase(key)
+	if bool(look.eyes):
+		var face = _face_for(key)
+		if face.has("eyes") and not (face.eyes.target_look as Dictionary).is_empty():
+			face.eyes.target_look = {}
+			_compose_face(face)
+	if bool(look.head):
+		var head_state = _head_for(key)
+		if not head_state.is_empty():
+			(head_state.head as GK3HeadTurn).center()
+
+# A look target's position in world (BSP) space, or null.
+func _look_target_position(target: Dictionary) -> Variant:
+	if target.has("point"):
+		return target.point
+	if target.has("actor"):
+		var other = _head_position(str(target.actor))
+		if other != null:
+			return other
+		return _noun_world_position(str(target.actor))
+	if scene_objects != null:
+		var names = [str(target.model)] if target.has("model") else scene_objects.names_for_noun(str(target.get("noun", "")))
+		for n in names:
+			var box = scene_objects.get_world_aabb(n)
+			if box.size != Vector3.ZERO:
+				return box.get_center()
+	return null
+
+# An actor's head center in world space: the head mesh (CHARACTERS.TXT
+# HeadMeshIndex), else the floor point raised by WalkerHeight - 5 (FUN_00409601).
+func _head_position(noun: String) -> Variant:
+	var key = noun.to_upper()
+	var model_name = ego_model_name if key == ego_noun else ""
+	if model_name == "":
+		var node = scene_actor_nodes.get(key)
+		if node == null or not is_instance_valid(node):
+			return null
+		model_name = _model_name_of(node)
+	_character_config(model_name)
+	var config: Dictionary = character_configs.get(model_name.get_basename().to_upper(), {})
+	var model = _get_animator()._model(model_name)
+	if model != null:
+		var center = model.rig.mesh_center(int(config.get("head_mesh", -1)))
+		if center != null:
+			return model.model_world * (center as Vector3)
+	var feet = _noun_world_position(key)
+	if feet == null:
+		return null
+	return (feet as Vector3) + Vector3(0.0, float(config.get("walker_height", 0.0)) - 5.0, 0.0)
+
+# World facing (flat) of an actor from its GK3 heading (0 = +Z, atan2(x, z)).
+func _actor_forward(noun: String) -> Vector3:
+	var key = noun.to_upper()
+	var heading = 0.0
+	if key == ego_noun and player_body != null and is_instance_valid(player_body):
+		heading = -player_body.rotation.y
+	else:
+		var node = scene_actor_nodes.get(key)
+		if node != null and is_instance_valid(node):
+			heading = node.rotation.y
+	return Vector3(sin(heading), 0.0, cos(heading))
+
+# A world-space target in the actor's head frame (FUN_00409601): from the head
+# center, turned by -(heading + head yaw) and the head pitch, minus Head Center
+# Offset. Also returns the body frame (heading only). null without a head position.
+func _look_frames(key: String, world_target: Vector3, head_angles: Vector2, face_config: Dictionary) -> Variant:
+	var origin = _head_position(key)
+	if origin == null:
+		return null
+	var v = world_target - (origin as Vector3)
+	var forward = _actor_forward(key)
+	var right = Vector3.UP.cross(forward)
+	var body = Vector3(v.dot(right), v.y, v.dot(forward))
+	var cy = cos(head_angles.x)
+	var sy = sin(head_angles.x)
+	var turned = Vector3(body.x * cy - body.z * sy, body.y, body.x * sy + body.z * cy)
+	var cp = cos(head_angles.y)
+	var sp = sin(head_angles.y)
+	var head = Vector3(turned.x, turned.y * cp + turned.z * sp, -turned.y * sp + turned.z * cp)
+	var offset_parts = str(face_config.get("head center offset", "0,0,0")).split(",")
+	if offset_parts.size() >= 3:
+		head -= Vector3(offset_parts[0].to_float(), offset_parts[1].to_float(), offset_parts[2].to_float())
+	return { "body": body, "head": head }
+
+# Per-frame look (FUN_0041607b) and the eye look action (FUN_0040dec3).
+func _update_looks(delta: float) -> void:
+	for key in _looks.keys():
+		var look: Dictionary = _looks[key]
+		var target = _look_target_position(look.target)
+		var face = _face_for(key)
+		var config: Dictionary = face.get("config", {})
+		var head_state = _head_for(key) if bool(look.head) else {}
+		var head: GK3HeadTurn = head_state.head if not head_state.is_empty() else null
+		if target != null:
+			var frames = _look_frames(key, target, head.current_angles() if head != null else Vector2.ZERO, config)
+			if frames != null:
+				var radius = float(str(config.get("head radius", "4.0")).to_float())
+				var centers = GK3FaceEyes.eye_centers(float(str(config.get("eye separation", "2.5")).to_float()), radius)
+				var fov = GK3FaceEyes.fov_radians(config, "eye field of view", Vector2(deg_to_rad(120), deg_to_rad(90)))
+				var eyes_handle = false
+				if bool(look.eyes):
+					# Eyes first: a non-quick look that may turn the head uses the short FOV.
+					var check_fov = fov if bool(look.quick) or head == null else GK3FaceEyes.fov_radians(config, "eye short field of view", fov * 0.75)
+					eyes_handle = GK3FaceEyes.eyes_reach(GK3FaceEyes.eye_angles(frames.head, centers, radius), check_fov)
+				# FUN_0041607b: the body may turn when the look has 'b' and the actor stands
+				# idle (walker state 5); then the head's yaw is clamped (FUN_004b50e9).
+				var body_free = bool(look.body) and not _actor_turning_or_walking(key)
+				var head_fits = false
+				if head != null and not eyes_handle:
+					head_fits = head.track(frames.body, bool(look.quick), body_free)
+				# The body turns only if neither the eyes nor the head reach the target.
+				if body_free and not eyes_handle and not head_fits:
+					_look_body_turn(key, target)
+				if bool(look.eyes):
+					# The eyes follow from where the head is now.
+					var now = _look_frames(key, target, head.current_angles() if head != null else Vector2.ZERO, config)
+					if now == null:
+						now = frames
+					var result = GK3FaceEyes.look_for_angles(GK3FaceEyes.eye_angles(now.head, centers, radius), fov, face.eyes.max_look)
+					var wanted = { "left": result.left, "right": result.right } if bool(result.reached) else {}
+					if wanted != face.eyes.target_look:
+						face.eyes.target_look = wanted
+						_compose_face(face)
+			elif bool(look.body) and not _actor_turning_or_walking(key):
+				_look_body_turn(key, target)    # no head position: the body alone turns
+		if not bool(look.forever):
+			look.remaining = float(look.remaining) - delta
+			if float(look.remaining) <= 0.0:
+				_end_look(key)
+
+# Turns the actor in place to face the look target if it's more than 6 degrees off
+# (GK3HeadTurn.body_turn_heading). The exe sends the walker a turn at the actor's
+# own position (FUN_0041d29c); the ego uses its walker turn (turn_to), NPCs turn
+# at the same rate here. Turn animations aren't played.
+func _look_body_turn(key: String, target: Vector3) -> void:
+	var feet = _noun_world_position(key)
+	if feet == null:
+		return
+	var forward = _actor_forward(key)
+	var heading = GK3HeadTurn.body_turn_heading(feet as Vector3, atan2(forward.x, forward.z), target)
+	if heading == null:
+		return
+	if key == ego_noun and player_body != null and is_instance_valid(player_body):
+		player_body.turn_to(_heading_to_player_yaw(rad_to_deg(float(heading))))
+	elif scene_actor_nodes.has(key):
+		_body_turns[key] = float(heading)
+
+func _actor_turning_or_walking(key: String) -> bool:
+	if key == ego_noun and player_body != null and is_instance_valid(player_body):
+		return player_body.is_walking()
+	return _npc_walks.has(key) or _body_turns.has(key)
+
+# NPC body turns: rotate toward the heading at the ego walker's rate
+# (player_character ROTATION_SPEED / TURN_DONE_ANGLE).
+func _update_body_turns(delta: float) -> void:
+	for key in _body_turns.keys():
+		var node = scene_actor_nodes.get(key)
+		if node == null or not is_instance_valid(node):
+			_body_turns.erase(key)
+			continue
+		var want: float = _body_turns[key]
+		node.rotation.y = lerp_angle(node.rotation.y, want, clampf(10.0 * delta, 0.0, 1.0))
+		if absf(angle_difference(node.rotation.y, want)) <= 0.05:
+			node.rotation.y = want
+			_body_turns.erase(key)
+
+func _update_heads(delta: float) -> void:
+	_update_body_turns(delta)
+	_update_looks(delta)
+	for noun in _head_turns:
+		var state: Dictionary = _head_turns[noun]
+		if state.is_empty():
+			continue
+		var head: GK3HeadTurn = state.head
+		if float(state.hold) > 0.0:
+			state.hold = float(state.hold) - delta
+			if float(state.hold) <= 0.0:
+				state.hold = 0.0
+				head.center()
+				var waiter: Callable = state.done
+				state.done = Callable()
+				if waiter.is_valid():
+					waiter.call()
+		head.advance(delta)
+		if head.dirty:
+			head.dirty = false
+			var model: GK3AnimatedModel = state.model
+			model.rig.set_mesh_deltas(head.mesh_deltas())
+			model._commit()
+
+
+# ---- Soundtracks (.STK; GK3SoundtrackPlayer) ----
+
+func _get_soundtrack_player() -> GK3SoundtrackPlayer:
+	if soundtracks == null:
+		soundtracks = GK3SoundtrackPlayer.new()
+		soundtracks.start_sound = _start_soundtrack_sound
+		soundtracks.stop_sound = _stop_soundtrack_sound
+		soundtracks.update_sound = _follow_soundtrack_sound
+	return soundtracks
+
+# Parsed soundtrack by name ({} if missing), cached per name.
+func _load_soundtrack(soundtrack_name: String) -> Dictionary:
+	var key = soundtrack_name.get_basename().to_upper()
+	if _soundtrack_cache.has(key):
+		return _soundtrack_cache[key]
 	var asset = soundtrack_name if soundtrack_name.get_extension() != "" else soundtrack_name + ".STK"
+	var parsed = {}
 	if asset_loader.find_asset(current_result_data, asset).is_empty():
 		push_warning("Soundtrack %s not found" % asset)
-		return
-	_stop_soundtracks(soundtrack_name)
-	var info = asset_loader.decode_gk3_soundtrack(asset_loader.read_asset(current_result_data, asset))
-	var sounds: Array = info.get("sounds", [])
-	if sounds.is_empty():
-		return
-	var player = AudioStreamPlayer.new()
-	player.name = "Soundtrack_" + soundtrack_name.get_basename().to_upper()
-	player.set_meta("sounds", sounds)
-	player.set_meta("index", 0)
-	player.add_to_group("gk3_soundtracks")
-	player.volume_db = -6.0
-	add_child(player)
-	var advance = func() -> void:
-		var list: Array = player.get_meta("sounds")
-		for _attempt in list.size():
-			var index = int(player.get_meta("index"))
-			player.set_meta("index", (index + 1) % list.size())
-			var stream = _sound_stream(str(list[index]))
-			if stream != null:
-				player.stream = stream
-				player.play()
-				return
-	player.finished.connect(advance)
-	advance.call()
+	else:
+		var data = asset_loader.read_asset(current_result_data, asset)
+		parsed = GK3SoundtrackPlayer.parse(data.get_string_from_ascii())
+	_soundtrack_cache[key] = parsed
+	return parsed
 
-func _stop_soundtracks(soundtrack_name := "") -> void:
-	for player in get_tree().get_nodes_in_group("gk3_soundtracks"):
-		if soundtrack_name == "" or player.name == "Soundtrack_" + soundtrack_name.get_basename().to_upper():
-			player.stop()
-			player.queue_free()
+# Sheep PlaySoundTrack, ANM PLAYSOUNDTRACK / PLAYSOUNDTRACKTBS (non_looping).
+func _play_soundtrack(soundtrack_name: String, non_looping := false) -> void:
+	var parsed = _load_soundtrack(soundtrack_name)
+	if parsed.is_empty():
+		return
+	_get_soundtrack_player().play(soundtrack_name, parsed, non_looping)
+
+# StopSoundTrack / StopAllSoundTracks: the current sound ends by its node's
+# stop method; force also cuts play-to-end sounds.
+func _stop_soundtracks(soundtrack_name := "", force := false) -> void:
+	if soundtracks == null:
+		return
+	if soundtrack_name == "":
+		soundtracks.stop_all(force)
+	else:
+		soundtracks.stop(soundtrack_name, force)
+
+# Scene unload (gengine Scene::Unload + the SoundtrackPlayer's destructor): the
+# SIF [AMBIENT] soundtracks stop forced, the rest by their stop methods.
+func _unload_scene_soundtracks() -> void:
+	for soundtrack_name in _scene_soundtracks:
+		_stop_soundtracks(str(soundtrack_name), true)
+	_scene_soundtracks.clear()
+	_stop_soundtracks()
+
+func _start_soundtrack_sound(node: Dictionary, _sound_type: String, from_seconds: float) -> Dictionary:
+	var stream = _sound_stream(str(node.name))
+	if stream == null:
+		return {}
+	var volume_db = linear_to_db(clamp(float(node.volume) / 100.0, 0.001, 1.0))
+	var player: Node
+	var world_root = get_node_or_null("BSPPreview/SceneEntities") as Node3D
+	if bool(node.is_3d) and world_root != null:
+		var p3 = AudioStreamPlayer3D.new()
+		var preview_scale = _get_bsp_preview_scale()
+		p3.position = _soundtrack_follow_position(str(node.follow), node.position)
+		p3.unit_size = max(float(node.min_dist), 30.0) * preview_scale
+		p3.max_distance = float(node.max_dist) * preview_scale
+		p3.stream = stream
+		p3.volume_db = volume_db
+		world_root.add_child(p3)
+		player = p3
+	else:
+		var p2 = AudioStreamPlayer.new()
+		p2.stream = stream
+		p2.volume_db = volume_db
+		add_child(p2)
+		player = p2
+	player.add_to_group("gk3_soundtrack_sounds")
+	var fade_in = float(node.fade_in_ms) / 1000.0
+	if fade_in > 0.0 and from_seconds <= 0.0:
+		player.volume_db = -80.0
+		create_tween().tween_property(player, "volume_db", volume_db, fade_in)
+	player.call("play", from_seconds)
+	if bool(node.loop):
+		player.finished.connect(func() -> void: player.call("play"))
+	else:
+		player.finished.connect(player.queue_free)
+	return { "handle": player, "duration": stream.get_length() }
+
+func _stop_soundtrack_sound(handle: Variant, fade_seconds: float) -> void:
+	var player = handle as Node
+	if player == null or not is_instance_valid(player):
+		return
+	if fade_seconds <= 0.0:
+		player.call("stop")
+		player.queue_free()
+		return
+	var tween = create_tween()
+	tween.tween_property(player, "volume_db", -80.0, fade_seconds)
+	tween.tween_callback(player.queue_free)
+
+func _follow_soundtrack_sound(handle: Variant, follow: String) -> void:
+	var player = handle as Node3D
+	if player != null and is_instance_valid(player):
+		player.position = _soundtrack_follow_position(follow, player.position)
+
+# A Follow sound plays at its model's bounding-box centre (gengine
+# GKObject::GetAudioPosition); fallback = the node's X/Y/Z.
+func _soundtrack_follow_position(follow: String, fallback: Vector3) -> Vector3:
+	if follow == "":
+		return fallback
+	if scene_objects != null:
+		var box = scene_objects.get_world_aabb(follow)
+		if box.size != Vector3.ZERO:
+			return box.get_center()
+	var noun_position = _noun_world_position(follow)
+	return noun_position if noun_position != null else fallback
 
 
 # ---- Death / finished screens (gengine DeathScreen / FinishedScreen) ----
@@ -4408,7 +5021,7 @@ func _open_driving_screen(follow_mode: int) -> void:
 	if player_body != null and is_instance_valid(player_body):
 		player_body.stop_walking()
 	# The scene is "unloaded": its soundtracks stop (the map plays its own).
-	_stop_soundtracks()
+	_unload_scene_soundtracks()
 	if game_hud != null:
 		game_hud.visible = false
 	var screen = _get_driving_screen()
@@ -4837,6 +5450,60 @@ func open_options() -> void:
 
 # ---- GPS (gengine GPSOverlay; scene functions LER/MCF/BEC on/off) ----
 
+# GK3.exe's MiniConsole (Ctrl+Shift+`): one Sheep line or a location/time jump.
+func _get_debug_console() -> GK3DebugConsole:
+	var console = get_node_or_null("DebugConsoleLayer/DebugConsole") as GK3DebugConsole
+	if console != null:
+		return console
+	var layer = CanvasLayer.new()
+	layer.name = "DebugConsoleLayer"
+	layer.layer = 100
+	add_child(layer)
+	console = GK3DebugConsole.new()
+	console.texture_loader = _texture_by_name
+	console.font_for = func(font_name: String) -> Dictionary:
+		var st = _sidney_font(font_name)
+		if st.is_empty():
+			return {}
+		var s = maxi(1, int(ui_fonts.scale_for(_view_height())))
+		return { "font": st.font, "size": int(st.size) * s, "height": int(st.height), "color": st.color }
+	console.run_sheep = _run_console_sheep
+	console.jump = func(location: String, timeblock: String) -> void:
+		var call = "SetLocationTime(\"%s\", \"%s\")" % [location, timeblock]
+		if timeblock == "":
+			call = "SetLocation(\"%s\")" % location
+		elif location == "":
+			call = "SetTime(\"%s\")" % timeblock
+		_run_console_sheep("{ %s; }" % call, "`Console`:jump")
+	layer.add_child(console)
+	var cfg = ""
+	if asset_loader != null and not asset_loader.find_asset(current_result_data, "GAME.CFG").is_empty():
+		cfg = asset_loader.read_asset(current_result_data, "GAME.CFG").get_string_from_ascii()
+	console.setup(cfg)
+	return console
+
+# Compiles and runs console Sheep untagged, so a scene change doesn't kill it
+# (FUN_00509bba runs it as a normal async call). Returns the compile error or "".
+func _run_console_sheep(source: String, script_name: String) -> String:
+	if scene_logic == null or not scene_logic.is_ready():
+		return "no scene loaded"
+	var script = scene_logic.compiler.compile(source, script_name)
+	if script == null:
+		push_warning("Console: %s" % "; ".join(scene_logic.compiler.errors))
+		return scene_logic.compiler.errors[0] if not scene_logic.compiler.errors.is_empty() else "compile failed"
+	print("Console: %s" % source)
+	scene_logic.api.vm.execute(script, "", Callable(), "")
+	return ""
+
+func toggle_debug_console() -> void:
+	var console = _get_debug_console()
+	if scene_logic != null and scene_logic.api != null:
+		console.locations = scene_logic.api.valid_locations
+		console.timeblocks = scene_logic.api.valid_timeblocks
+	var s = maxi(1, int(ui_fonts.scale_for(_view_height()))) if ui_fonts != null else 1
+	console.layout(get_viewport().get_visible_rect().size, s)
+	console.toggle()
+
 func _get_gps_overlay() -> GK3GPSOverlay:
 	var overlay = get_node_or_null("GPSLayer/GPSOverlay") as GK3GPSOverlay
 	if overlay != null:
@@ -5088,9 +5755,6 @@ func _capture_scene_state() -> Dictionary:
 				meshes.append({ "transform": mesh_block.transform, "positions": subs })
 			models[key] = { "model_world": model.model_world, "meshes": meshes }
 	var camera_node = get_node_or_null("Camera3D") as Camera3D
-	var soundtracks = []
-	for player in get_tree().get_nodes_in_group("gk3_soundtracks"):
-		soundtracks.append(str(player.name).trim_prefix("Soundtrack_"))
 	return {
 		"location": current_scene_key, "timeblock": start_timeblock,
 		"ego": { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) } if player_body != null else {},
@@ -5101,7 +5765,8 @@ func _capture_scene_state() -> Dictionary:
 		"conversation": { "active": _active_conversation, "saved": _conversation_saved.duplicate(true) },
 		"models": models,
 		"camera": { "pos": camera_node.position, "yaw": camera_yaw, "pitch": camera_pitch, "fov": camera_node.fov } if camera_node != null else {},
-		"soundtracks": soundtracks,
+		"soundtracks": soundtracks.get_state() if soundtracks != null else [],
+		"scene_soundtracks": _scene_soundtracks.duplicate(),
 		"scene_override": str(_scene_override.get("name", "")),
 		"gps": is_gps_on(),   # gengine GPSOverlay::OnPersist
 		"camera_bounds": { "enabled": camera_bounds_enabled, "blocks": _camera_block_models.keys() },   # GameCamera::OnPersist
@@ -5132,7 +5797,7 @@ func load_game(path: String) -> bool:
 	hide_inventory()
 	_get_animator().reset()
 	_stop_sounds()
-	_stop_soundtracks()
+	_stop_soundtracks("", true)
 	_npc_walks.clear()
 	if action_bar != null:
 		action_bar.hide_bar(false)
@@ -5280,8 +5945,20 @@ func _apply_scene_state(scene: Dictionary) -> void:
 		camera_pitch = float(cam.pitch)
 		camera_node.fov = float(cam.fov)
 		_apply_camera_rotation()
-	for soundtrack in scene.get("soundtracks", []):
-		_play_soundtrack(str(soundtrack))
+	# Soundtracks resume where they were (the exe saves each one's node and
+	# position, FUN_0051c235); older saves only have names.
+	var saved_tracks = scene.get("soundtracks", [])
+	var parsed_tracks = {}
+	var track_states = []
+	for entry in saved_tracks:
+		var track_state = entry if entry is Dictionary else { "name": str(entry), "index": -1 }
+		var parsed = _load_soundtrack(str(track_state.get("name", "")))
+		if not parsed.is_empty():
+			parsed_tracks[str(track_state.name).to_upper()] = parsed
+			track_states.append(track_state)
+	# (A name-only entry restores at index -1: it starts from the top next frame.)
+	_get_soundtrack_player().set_state(track_states, parsed_tracks)
+	_scene_soundtracks = scene.get("scene_soundtracks", _scene_soundtracks)
 	var bounds: Dictionary = scene.get("camera_bounds", {})
 	if not bounds.is_empty():
 		camera_bounds_enabled = bool(bounds.get("enabled", true))
@@ -5720,6 +6397,10 @@ func _create_fidget_controller(noun: String, model_name: String) -> GK3FidgetCon
 			scene_logic.progress.set_actor_location(controller.noun, location)
 	player.set_idle = func(gas_name: String) -> void:
 		controller.set_slot(GK3FidgetController.IDLE, gas_name)
+	player.look_at = func(target: String, components: String, seconds: float) -> void:
+		_lookit(controller.noun, { "actor": target }, components, seconds, false)
+	player.stop_look_at = func() -> void:
+		_lookit_cancel(controller.noun)
 	# GAS DLG: a localized YAK line (gengine DialogueGasNode).
 	player.play_dialogue = func(yak: String, done: Callable) -> bool:
 		var anim_player = _get_animator()
@@ -6336,110 +7017,28 @@ func _load_gk3_texture_image(result_data: Dictionary, texture_name: String) -> I
 	var texture_data = asset_loader.read_asset(result_data, resolved_name)
 	return asset_loader.decode_gk3_texture(texture_data)
 
+# Scene soundtracks: the general and the timeblock SIF's [AMBIENT] entries
+# (sections can carry conditions) start with the scene (gengine Scene::Init;
+# the previous scene's stop in _unload_scene_soundtracks).
 func _show_scene_audio(result_data: Dictionary, report: Label, location_key: String = "") -> void:
-	var old_music = get_node_or_null("SceneMusic") as AudioStreamPlayer
-	if old_music:
-		old_music.stop()
-		_free_node_now(old_music)
-
+	_unload_scene_soundtracks()
 	var resolved_location = location_key.strip_edges().to_upper()
 	if resolved_location == "":
 		resolved_location = start_location.strip_edges().to_upper()
-
 	var soundtrack_names = []
 	for sif_name in [resolved_location + ".SIF", resolved_location + start_timeblock + ".SIF"]:
 		if asset_loader.find_asset(result_data, sif_name).is_empty():
 			continue
-		var sif_data = asset_loader.read_asset(result_data, sif_name)
-		var sif = asset_loader.decode_gk3_sif(sif_data)
+		var sif = asset_loader.decode_gk3_sif(asset_loader.read_asset(result_data, sif_name))
 		for soundtrack_name in sif.get("ambient", []):
 			if not soundtrack_names.has(soundtrack_name):
 				soundtrack_names.append(soundtrack_name)
-	print("Scene audio soundtrack references: %d" % soundtrack_names.size())
-	var sound_names = []
+	print("Scene soundtracks: %s" % [soundtrack_names])
 	for soundtrack_name in soundtrack_names:
-		var resolved_soundtrack = _resolve_soundtrack_asset_name(result_data, str(soundtrack_name))
-		if resolved_soundtrack == "":
-			continue
-		var soundtrack_data = asset_loader.read_asset(result_data, resolved_soundtrack)
-		var soundtrack = asset_loader.decode_gk3_soundtrack(soundtrack_data)
-		for sound_name in soundtrack.get("sounds", []):
-			var resolved_audio = _resolve_soundtrack_audio_asset_name(result_data, str(sound_name))
-			if resolved_audio != "" and not sound_names.has(resolved_audio):
-				sound_names.append(resolved_audio)
-	print("Scene audio WAV references: %d" % sound_names.size())
-	var chosen_sound = ""
-	for sound_name in sound_names:
-		chosen_sound = sound_name
-		break
-	if chosen_sound == "":
-		var fallback = asset_loader.find_first_asset_with_extension(result_data, ".WAV")
-		chosen_sound = fallback.get("name", "")
-	if chosen_sound == "":
-		print("Scene audio: no playable WAV reference found")
-		report.text += "\nAudio: no WAV soundtrack found"
-		return
-	var audio_data = asset_loader.read_asset(result_data, chosen_sound)
-	var stream = asset_loader.decode_audio_stream(audio_data, chosen_sound)
-	if stream == null:
-		print("Scene audio: unsupported WAV encoding %s; searching fallback" % chosen_sound)
-		var fallback_audio = _find_decodable_wav(result_data)
-		if fallback_audio.is_empty():
-			report.text += "\nAudio: no supported WAV encoding found"
-			return
-		chosen_sound = fallback_audio["name"]
-		stream = fallback_audio["stream"]
-	var player = AudioStreamPlayer.new()
-	player.name = "SceneMusic"
-	player.stream = stream
-	player.volume_db = -8.0
-	add_child(player)
-	player.play()
-	print("Scene audio playing: %s" % chosen_sound)
-	report.text += "\nAudio playing: %s" % chosen_sound
-
-func _resolve_soundtrack_asset_name(result_data: Dictionary, soundtrack_name: String) -> String:
-	var candidate = soundtrack_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
-	if candidate == "":
-		return ""
-	if not asset_loader.find_asset(result_data, candidate).is_empty():
-		return candidate
-	if not candidate.contains("."):
-		for extension in [".STK", ".stk"]:
-			var with_extension = candidate + extension
-			if not asset_loader.find_asset(result_data, with_extension).is_empty():
-				return with_extension
-	return ""
-
-func _resolve_soundtrack_audio_asset_name(result_data: Dictionary, cue_name: String) -> String:
-	var candidate = cue_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
-	if candidate == "":
-		return ""
-	if not asset_loader.find_asset(result_data, candidate).is_empty():
-		return candidate
-	if not candidate.contains("."):
-		for extension in [".WAV", ".wav", ".VOX", ".vox"]:
-			var with_extension = candidate + extension
-			if not asset_loader.find_asset(result_data, with_extension).is_empty():
-				return with_extension
-	return ""
-
-func _find_decodable_wav(result_data: Dictionary) -> Dictionary:
-	var attempts = 0
-	for archive_name in asset_loader._archive_priority():
-		if not result_data.get("brn", {}).has(archive_name):
-			continue
-		for entry in result_data["brn"][archive_name].get("entries", []):
-			if attempts >= 64:
-				return {}
-			if not entry.get("name", "").to_lower().ends_with(".wav"):
-				continue
-			attempts += 1
-			var data = asset_loader.read_asset(result_data, entry.get("name", ""))
-			var stream = asset_loader.decode_audio_stream(data, entry.get("name", ""))
-			if stream != null:
-				return {"name": entry.get("name", ""), "stream": stream}
-	return {}
+		_scene_soundtracks.append(str(soundtrack_name))
+		_play_soundtrack(str(soundtrack_name))
+	if report != null and not soundtrack_names.is_empty():
+		report.text += "\nSoundtracks: %s" % ", ".join(PackedStringArray(soundtrack_names))
 
 func _rotate_image_counterclockwise(source: Image) -> Image:
 	var rotated = Image.create(source.get_height(), source.get_width(), false, source.get_format())

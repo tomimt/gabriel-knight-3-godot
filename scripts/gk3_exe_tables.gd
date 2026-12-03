@@ -45,60 +45,57 @@ static func load_score_table(exe_path: String) -> Dictionary:
 	return table
 
 # SysFunc registration records (evidence: analysis doc, "SysFunc registration
-# records"): 300 records in .data between VA 0x6f1294 and 0x6f5754. Each starts
-# with a name pointer and a signature pointer, e.g. "CallSheep" +
-# "CallSheep(string sheepFileName, string functionName)"; non-void signatures
-# start with the return type ("int GetScore()"). The dword at +12 has bit 0 set
-# exactly for the functions gengine marks WAITABLE (hypothesis, checked on a
-# sample: CallSheep/WalkTo/StartAnimation/StartVoiceOver/SetTimerSeconds/Call
-# set; SetFlag/CutToCameraAngle/GetScore/IsCurrentTime clear).
-const SYSFUNC_RECORDS_START_VA := 0x6f1200
-const SYSFUNC_RECORDS_END_VA := 0x6f5800
+# records"; layout confirmed in the CallSys handler FUN_005a25ab). The table
+# pointer at VA 0x6f5770 (read by FUN_005a18cc) points at 455 variable-length
+# records:
+#   +0x00 name length   +0x04 char* name   +0x08 char* signature   +0x0c thunk
+#   +0x10 flags: bit 0 waitable, bit 1 thread context, bit 2 preload-aware
+#   +0x14 availability: 2 = stripped (no thunk; the VM pushes 0 without calling)
+#   +0x18 return type   +0x1c argc   +0x20 argc arg types; the record is padded
+#   to 8 bytes (32 + 4 * argc, rounded up). Types: 0 void, 1 int, 2 float, 3 string.
+# The types come from the record fields, not the signature text: four signatures
+# name another function (GlanceX's reads "Glance(...)", ShowModelGroup's
+# "ShowModel(...)", QuitGame's "QuitApp()", SaveTextureX's "SaveTexture(...)").
+const SYSFUNC_TABLE_PTR_VA := 0x6f5770
+const SYSFUNC_RECORD_COUNT := 455
+const SYSFUNC_STRIPPED := 2
 
-# Returns { name(lowercase): { name, return_type, arg_types: Array[int], waitable } }
-# with types 0=void 1=int 2=float 3=string, or {} if the exe can't be read.
+# Returns { name(lowercase): { name, return_type, arg_types: Array[int], waitable,
+# stripped } } for every record, or {} if the exe can't be read or the table
+# doesn't look right.
 static func load_sysfunc_signatures(exe_path: String) -> Dictionary:
 	var exe := FileAccess.get_file_as_bytes(exe_path)
 	var pe := _parse_pe(exe) if not exe.is_empty() else {}
 	if pe.is_empty():
 		push_warning("GK3ExeTables: can't read %s" % exe_path)
 		return {}
-	var start := _va_to_offset(pe, SYSFUNC_RECORDS_START_VA)
-	var end := _va_to_offset(pe, SYSFUNC_RECORDS_END_VA)
-	if start < 0 or end < 0:
-		return {}
-	var type_ids := { "void": 0, "int": 1, "float": 2, "string": 3 }
-	# Type words are matched case-insensitively and the space after them is
-	# optional: the exe has "CallSceneFunction(String parameter)" and
-	# "SetBoundaryMap(..., float offsetX, floatOffsetY)".
-	var sig_re := RegEx.create_from_string("^(?:((?i:int|float|string)) )?([A-Za-z][A-Za-z0-9_]*)\\(((?:(?i:int|float|string) ?[A-Za-z0-9_]+(?:, )?)*)\\)$")
+	var ptr := _va_to_offset(pe, SYSFUNC_TABLE_PTR_VA)
+	var o := _va_to_offset(pe, exe.decode_u32(ptr)) if ptr >= 0 and ptr + 4 <= exe.size() else -1
 	var table := {}
-	var o := start
-	while o + 16 <= end:
-		var name := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(o)), 64)
-		if name.is_empty() or not name.is_valid_ascii_identifier():
-			o += 4
-			continue
-		var signature := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(o + 4)), 200)
-		var m := sig_re.search(signature)
-		if m == null or m.get_string(2) != name:
-			o += 4
-			continue
+	while o >= 0 and o + 0x28 <= exe.size():
+		var name_length := exe.decode_u32(o)
+		var name := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(o + 4)), 64)
+		if name_length == 0 or name.length() != name_length or not name.is_valid_ascii_identifier():
+			break
+		var argc := exe.decode_u32(o + 0x1c)
+		var return_type := exe.decode_u32(o + 0x18)
+		if argc > 16 or return_type > 3:
+			break
 		var arg_types := []
-		for arg in m.get_string(3).split(", ", false):
-			var lower := arg.to_lower()
-			for type_word in ["string", "float", "int"]:
-				if lower.begins_with(type_word):
-					arg_types.append(type_ids[type_word])
-					break
-		var return_type: int = type_ids[m.get_string(1).to_lower()] if m.get_string(1) != "" else 0
+		for i in argc:
+			arg_types.append(exe.decode_u32(o + 0x20 + i * 4))
 		table[name.to_lower()] = {
 			"name": name,
 			"return_type": SYSFUNC_RETURN_OVERRIDES.get(name.to_lower(), return_type),
 			"arg_types": arg_types,
-			"waitable": (exe.decode_u32(o + 12) & 1) != 0,
+			"waitable": (exe.decode_u32(o + 0x10) & 1) != 0,
+			"stripped": exe.decode_u32(o + 0x14) == SYSFUNC_STRIPPED,
 		}
-		o += 4
+		o += 0x20 + 4 * (argc + (argc & 1))
+	if table.size() != SYSFUNC_RECORD_COUNT:
+		push_warning("GK3ExeTables: sysfunc table has %d records, expected %d (different GK3.exe build?)" % [table.size(), SYSFUNC_RECORD_COUNT])
+		if table.size() < 100:
+			return {}
 	return table
 
 # Records whose exe signature says void although shipped data uses the result.
@@ -131,6 +128,77 @@ static func load_flag_names(exe_path: String) -> PackedStringArray:
 	for i in range(1, FLAG_NAME_COUNT):
 		names.append(_read_cstring(exe, _va_to_offset(pe, exe.decode_u32(table + i * 4))).to_lower())
 	return names
+
+# Location and actor names the LocTime sysfuncs accept (analysis doc, "Location
+# and actor name validation"):
+# - Location lookup FUN_004afb34 -> FUN_0052362c: a case-insensitive linear
+#   search of 84 char* codes at VA 0x6f5f24. Entry 0 is "non". The found index is
+#   the location id, so index 0 ("non") counts as invalid.
+# - Actor lookup FUN_004af976 -> FUN_00490eb4:
+#   - FUN_004d8a48 maps the name to a noun id. It binary-searches 0x552 sorted
+#     char* nouns at VA 0x6ef254, case-insensitively; noun id = index + 1.
+#     "LADY HOWARD" (with a space) is an alias for noun 0x293.
+#   - FUN_00490ee9 then finds that noun id among 34 ints at VA 0x6eec9c.
+#     Entry 0 is noun 0, so it can't match.
+# The noun table is sorted, so a set lookup gives the same answer as the binary search.
+const LOCATION_CODES_VA := 0x6f5f24
+const LOCATION_CODE_COUNT := 0x54
+const NOUN_NAMES_VA := 0x6ef254
+const NOUN_NAME_COUNT := 0x552
+const ACTOR_NOUN_IDS_VA := 0x6eec9c
+const ACTOR_NOUN_ID_COUNT := 0x22
+const LADY_HOWARD_ALIAS := "lady howard"
+const LADY_HOWARD_NOUN := 0x293
+# Timeblock codes ("110a" ...), 0x12 char* at VA 0x6f5e94; entry 0 is "" (FUN_0052358e,
+# used by the MiniConsole's location/time parser FUN_004afbcf).
+const TIMEBLOCK_CODES_VA := 0x6f5e94
+const TIMEBLOCK_CODE_COUNT := 0x12
+
+# Returns { "locations": { lowercase code: location id (1..83) },
+# "actors": { lowercase name: actor index (1..33) },
+# "timeblocks": { lowercase code: timeblock id (1..17) } }, or {} if the tables
+# can't be read or don't match the expected layout.
+static func load_name_tables(exe_path: String) -> Dictionary:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	if exe.is_empty():
+		return {}
+	var pe := _parse_pe(exe)
+	if pe.is_empty():
+		return {}
+	var locs := _va_to_offset(pe, LOCATION_CODES_VA)
+	var nouns := _va_to_offset(pe, NOUN_NAMES_VA)
+	var ids := _va_to_offset(pe, ACTOR_NOUN_IDS_VA)
+	if locs < 0 or nouns < 0 or ids < 0 or locs + LOCATION_CODE_COUNT * 4 > exe.size() \
+			or nouns + NOUN_NAME_COUNT * 4 > exe.size() or ids + ACTOR_NOUN_ID_COUNT * 4 > exe.size():
+		return {}
+	if _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(locs))) != "non" or exe.decode_u32(ids) != 0:
+		push_warning("GK3ExeTables: location/actor tables not found (different GK3.exe build?)")
+		return {}
+	var locations := {}
+	for i in range(1, LOCATION_CODE_COUNT):
+		var code := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(locs + i * 4))).to_lower()
+		if not locations.has(code):   # linear search: the first match wins
+			locations[code] = i
+	var actors := {}
+	for i in range(1, ACTOR_NOUN_ID_COUNT):
+		var noun_id := exe.decode_u32(ids + i * 4)
+		if noun_id < 1 or noun_id > NOUN_NAME_COUNT:
+			continue
+		var noun := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(nouns + (noun_id - 1) * 4))).to_lower()
+		if not actors.has(noun):
+			actors[noun] = i
+		if noun_id == LADY_HOWARD_NOUN:
+			actors[LADY_HOWARD_ALIAS] = i
+	var timeblocks := {}
+	var tbs := _va_to_offset(pe, TIMEBLOCK_CODES_VA)
+	if tbs >= 0 and tbs + TIMEBLOCK_CODE_COUNT * 4 <= exe.size() 			and _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(tbs))) == "":
+		for i in range(1, TIMEBLOCK_CODE_COUNT):
+			var code := _read_cstring(exe, _va_to_offset(pe, exe.decode_u32(tbs + i * 4))).to_lower()
+			if code != "" and not timeblocks.has(code):
+				timeblocks[code] = i
+	if locations.is_empty() or actors.is_empty():
+		return {}
+	return { "locations": locations, "actors": actors, "timeblocks": timeblocks }
 
 # CS2 laser heads (LaserScene init, FUN_004c2912): five head positions, three
 # floats each, at VA 0x6eef6c. All five share one height, which is used as a

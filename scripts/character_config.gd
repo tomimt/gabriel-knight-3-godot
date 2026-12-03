@@ -5,7 +5,8 @@ class_name GK3CharacterConfig
 # character code with the mesh/group/point indices of the hip and shoe "axes"
 # points, head mesh, walker height, shoe thickness and walk animations.
 # Returns { "GAB": { hip_mesh, hip_group, hip_point, lshoe_*, rshoe_*,
-# head_mesh, walker_height, shoe_thickness, start_anim, walk_anim, stop_anim,
+# head_mesh, head_fov / head_comfortable_fov (Vector4 l,t,r,b degrees or null),
+# model_name, walker_height, shoe_thickness, start_anim, walk_anim, stop_anim,
 # clothes: [[timeblock, anim], ...] }, ... }.
 
 const KEYS := {
@@ -54,6 +55,12 @@ static func parse(text: String) -> Dictionary:
 			current.turn_left_anim = value
 		elif lower == "startturnrightanim":
 			current.turn_right_anim = value
+		elif lower == "headfov":
+			current.head_fov = GK3HeadTurn.parse_rect(value)
+		elif lower == "headcomfortablefov":
+			current.head_comfortable_fov = GK3HeadTurn.parse_rect(value)
+		elif lower == "modelname":
+			current.model_name = value
 		elif lower.begins_with("clothes"):
 			current.clothes.append([key.substr(7).strip_edges(), value])
 	return configs

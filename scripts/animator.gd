@@ -197,7 +197,7 @@ func _execute_frame(state: Dictionary, frame: int) -> void:
 				scene_texture_requested.emit(str(node.scene), str(node.model), str(node.texture))
 			GK3Animation.NODE_GK3:
 				if not catching_up:
-					gk3_event.emit(str(node.keyword), node.args, { "anim": anim.name, "is_yak": state.get("is_yak", false) })
+					gk3_event.emit(str(node.keyword), node.args, { "anim": anim.name, "is_yak": state.get("is_yak", false), "frame": int(node.get("frame", 0)), "frame_seconds": 1.0 / float(anim.frames_per_second) })
 
 # gengine VertexAnimNode::Play (no parenting yet).
 func _play_vertex_node(state: Dictionary, node: Dictionary) -> void:

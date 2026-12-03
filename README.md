@@ -39,7 +39,7 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - The first playable resource state is identified as location `CD1` at timeblock `102P`, using `CD1.SIF`, `CD1102P.SIF`, and `CD1_A.SCN`. Actor placement and Sheep logic are not yet executed.
 - `CD1_A.SCN` skybox definitions are parsed into a camera-centered six-face skybox with GK3's orientation corrections; the current CD1 data decodes 5 of 6 faces.
 - The original skybox images are LDR, not HDRI, but they are still suitable as the visible background. They should not be used as HDR reflection or image-based lighting sources; Godot's separate ambient environment and directional sun provide scene lighting.
-- CD1 SIF-to-STK soundtrack resolution is implemented. The current preferred track is `2MENFOLLOW.WAV`, whose original codec is not supported by the in-memory Godot WAV decoder yet; an FFmpeg/native audio bridge is still needed for full original music playback.
+- Scene soundtracks (SIF [AMBIENT] .STK files, Sheep PlaySoundTrack, ANM soundtrack keywords) play through `GK3SoundtrackPlayer`: wait/sound/PRS nodes, repeat limits, random rolls, volume, fades, stop methods and 3D positions.
 - Type-2 LZO assets use the standalone `native/bin/gk3_lzo_extract.exe` bridge built from G-Engine's minilzo source.
 - Additional native GK3 format decoders are the next steps.
 
@@ -51,7 +51,8 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - `WASD` moves the camera; hold `Shift` to move faster.
 - `Space` and `Ctrl` move vertically.
 - Camera movement stays inside the scene's camera bounds (from the scene's SIF, or the room walls), keeping its height above the floor. Options → "Debug: free camera" turns this off. During cutscenes (any scripted action) the camera follows the script and can't be moved, as in the original.
-- Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays.
+- Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays,
+  Ctrl+Shift+backquote (`` ` ``) the MiniConsole (a Sheep line such as `SetFlag("X")`, or a jump such as `R25 110A`).
 - On the driving map, click a location to go there. `Escape` or right click drives back to where you came from. That isn't in the original, which only lets you pick a location.
 - Right click → Options sets the display (windowed/fullscreen), UI size, font, text size, mouse look speed and camera move speed.
 - Options also has two experimental graphics settings: modern (real-time) character lighting and real-time character shadows. Both are off by default, which keeps the original look.

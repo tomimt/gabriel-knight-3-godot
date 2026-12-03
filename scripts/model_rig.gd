@@ -23,6 +23,9 @@ var lighting := false
 var light_local := Vector3(0, 1000, 0)
 var light_color := Color(0.6, 0.6, 0.6)
 var ambient := Color(0.5, 0.5, 0.5)
+# Head turning (GK3HeadTurn): mesh index -> mesh-local delta drawn on top of the
+# mesh transform (GK3.exe FUN_004a3ddb: frame_k * inverse(frame_0), applied before it).
+var mesh_deltas := {}
 
 
 static func from_model(decoded: Dictionary, name: String) -> GK3ModelRig:
@@ -99,14 +102,43 @@ func dor_facing(reversed := false) -> Variant:
 	dir.y = 0.0
 	return dir.normalized() if dir.length_squared() > 0.000001 else null
 
+# Sets the head-turn deltas; marks the rig dirty when they change.
+func set_mesh_deltas(deltas: Dictionary) -> void:
+	if deltas == mesh_deltas:
+		return
+	mesh_deltas = deltas
+	dirty = true
+
+# Model-local center of a mesh's vertices (mesh transform applied; the head-turn
+# delta too when with_delta), or null.
+func mesh_center(mesh_index: int, with_delta := false) -> Variant:
+	if mesh_index < 0 or mesh_index >= meshes.size():
+		return null
+	var xform: Transform3D = meshes[mesh_index].transform
+	if with_delta and mesh_deltas.has(mesh_index):
+		xform = xform * (mesh_deltas[mesh_index] as Transform3D)
+	var box := AABB()
+	var first := true
+	for sub: Dictionary in meshes[mesh_index].submeshes:
+		for p: Vector3 in (sub.positions as PackedVector3Array):
+			if first:
+				box = AABB(xform * p, Vector3.ZERO)
+				first = false
+			else:
+				box = box.expand(xform * p)
+	return null if first else box.get_center()
+
 func get_mesh_transform(mesh_index: int) -> Transform3D:
 	return meshes[mesh_index].transform if mesh_index >= 0 and mesh_index < meshes.size() else Transform3D.IDENTITY
 
 # A fresh ArrayMesh for the current pose (materials set on the surfaces).
 func build_mesh() -> ArrayMesh:
 	var mesh := ArrayMesh.new()
-	for mesh_block: Dictionary in meshes:
+	for m in meshes.size():
+		var mesh_block: Dictionary = meshes[m]
 		var xform: Transform3D = mesh_block.transform
+		if mesh_deltas.has(m):
+			xform = xform * (mesh_deltas[m] as Transform3D)
 		for sub: Dictionary in mesh_block.submeshes:
 			if int(sub.surface) < 0:
 				continue

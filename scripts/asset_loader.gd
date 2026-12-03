@@ -384,6 +384,12 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 			if nvc_name != "" and not result["actions"].has(nvc_name.to_upper()):
 				result["actions"].append(nvc_name.to_upper())
 			continue
+		if section == "ambient":
+			# One .STK per line, no "=" (gengine SceneInitFile [AMBIENT]).
+			var ambient_name = line.split("=", false, 1)[0].strip_edges()
+			if ambient_name != "" and not result["ambient"].has(ambient_name):
+				result["ambient"].append(ambient_name)
+			continue
 
 		var separator = line.find("=")
 		if separator < 0:
@@ -457,10 +463,6 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 				var a = Vector2(nums[0].strip_edges().to_float(), nums[1].strip_edges().to_float())
 				var b = Vector2(nums[2].strip_edges().to_float(), nums[3].strip_edges().to_float())
 				result["triggers"].append({"noun": str(trigger_record.noun), "rect": Rect2(a.min(b), (b - a).abs())})
-		elif section == "ambient":
-			var ambient_name = line.split("=", false, 1)[0].strip_edges()
-			if ambient_name != "":
-				result["ambient"].append(ambient_name)
 		elif section == "listeners":
 			# dialogue=<conversation>, actor=<noun>, talk=<gas>, listen=<gas>
 			# (gengine SceneInitFile [LISTENERS] -> SceneConversation).
@@ -512,10 +514,12 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 	result["ok"] = true
 	return result
 
-# "[NAME]" or "[NAME={cond}]" -> inner text; a missing ']' is accepted
-# (gengine IniReader: "GK3 sometimes forgets to put a ']'").
+# "[NAME]" or "[NAME={cond}]" -> inner text. A missing ']' is accepted (gengine
+# IniReader: "GK3 sometimes forgets to put a ']'"), and so is text after the first
+# ']' (CHU.SIF's pamphlet section ends "}]]"; gengine cuts at the first ']'). The
+# search starts after a condition's last '}'.
 static func _ini_section_header(line: String) -> String:
-	var end = line.rfind("]")
+	var end = line.find("]", maxi(1, line.rfind("}")))
 	if end <= 0:
 		return line.substr(1)
 	return line.substr(1, end - 1)

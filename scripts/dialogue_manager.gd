@@ -11,6 +11,7 @@ class_name GK3DialogueManager
 # Host callables:
 #   start_yak(yak_name) -> bool      play a YAK animation (false = missing)
 #   show_caption(text, speaker) / finish_caption()
+#   show_timed_caption(text, speaker, seconds, anim)   SPEAKERCAPTION lines
 #   speaker_changed(old, new, uses_fidgets)   talk/listen fidget switching
 
 const LOCALE_PREFIX := "E"
@@ -18,6 +19,7 @@ const LOCALE_PREFIX := "E"
 var start_yak := Callable()
 var show_caption := Callable()
 var finish_caption := Callable()
+var show_timed_caption := Callable()   # (text, speaker, seconds, anim)
 var speaker_changed := Callable()
 
 var speaker := ""
@@ -102,8 +104,15 @@ func on_gk3_event(keyword: String, args: PackedStringArray, params: Dictionary) 
 			if show_caption.is_valid() and not args.is_empty():
 				show_caption.call(", ".join(args), speaker)
 		"SPEAKERCAPTION":
-			if show_caption.is_valid() and args.size() >= 3:
-				show_caption.call(", ".join(args.slice(2)), args[1])
+			# <frame>, SpeakerCaption, <end frame>, <noun>, <caption>: shown for
+			# end - frame + 1 frames (GK3.exe FUN_004a2072), stacked with others.
+			if args.size() >= 3:
+				var frames := args[0].to_int() + 1 - int(params.get("frame", 0))
+				var seconds := maxf(frames, 1) * float(params.get("frame_seconds", 1.0 / 15.0))
+				if show_timed_caption.is_valid():
+					show_timed_caption.call(", ".join(args.slice(2)), args[1], seconds, str(params.get("anim", "")))
+				elif show_caption.is_valid():
+					show_caption.call(", ".join(args.slice(2)), args[1])
 		"DIALOGUECUE":
 			trigger_cue()
 		"DIALOGUE":

@@ -123,7 +123,16 @@ static func parse(text: String, asset_name := "") -> GK3GasScript:
 			"LOCATION":
 				if not args.is_empty():
 					gas.nodes.append({ "type": "location", "location": args[0] })
-			"LOOKAT", "WHENINVIEW", "SETMOOD", "CLEARMOOD", "RESETIPOS", "GLANCE", "TURNHEAD", "EXPRESSION":
+			"LOOKAT":
+				# GK3.exe FUN_0042c09f / FUN_0042e7f9: LOOKAT <target> [<components> = "E"]
+				# [<seconds> = 2] (a spec containing "AB" is reported as an error, error 11).
+				if not args.is_empty():
+					gas.nodes.append({ "type": "lookat", "target": args[0],
+						"components": args[1] if args.size() > 1 else "E",
+						"seconds": args[2].to_float() if args.size() > 2 else 2.0 })
+			"STOPLOOKAT":
+				gas.nodes.append({ "type": "stoplookat" })    # FUN_0042ea4c (unused by the shipped GAS)
+			"WHENINVIEW", "SETMOOD", "CLEARMOOD", "RESETIPOS", "GLANCE", "TURNHEAD", "EXPRESSION":
 				pass  # used by a few scripts; unimplemented in gengine as well
 			_:
 				push_warning("GK3GasScript: unrecognized command '%s' in %s" % [line, asset_name])

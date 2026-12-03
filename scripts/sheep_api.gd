@@ -103,6 +103,13 @@ var sidney_file_exists := Callable()   # (internal file name) -> bool (GK3Sidney
 # (query: "exists" | "visible", model name) -> bool, answered by the scene.
 var scene_model_query := Callable()
 
+# Valid location codes / actor names from GK3.exe (GK3ExeTables.load_name_tables):
+# lowercase name -> exe id. Empty = no tables (exe unreadable); then any
+# non-empty name is accepted.
+var valid_locations := {}
+var valid_actors := {}
+var valid_timeblocks := {}   # lowercase timeblock code -> id (GK3.exe table; the MiniConsole parser)
+
 # name -> SheepScript. Override script_loader to load from somewhere else.
 var script_loader := Callable()
 var _script_cache := {}
@@ -236,7 +243,9 @@ func _register_all() -> void:
 	r.call("GetCurrentSheepName", _get_current_sheep_name)
 	r.call("SetGlobalSheep", func() -> void: vm.set_current_tag(GLOBAL_TAG))
 	r.call("SetTopSheep", func() -> void: vm.set_current_tag(top_layer_tag))
-	r.call("PreloadSheep", func(_a: String, _b: String) -> void: pass)  # load-time hint only
+	# Load-time hint only. GK3.exe preloads by scanning functions with call kind 2
+	# (FUN_005099f7: attach-or-start, gotos skipped); the port loads on demand.
+	r.call("PreloadSheep", func(_a: String, _b: String) -> void: pass)
 	# GameLogic (SheepAPI_GameLogic.cpp)
 	r.call("GetScore", func() -> int: return progress.get_score())
 	r.call("IncreaseScore", func(points: int) -> void: progress.increase_score(points))
@@ -271,19 +280,33 @@ func _register_all() -> void:
 	# LocTime (SheepAPI_LocTime.cpp)
 	r.call("IsCurrentTime", func(tb: String) -> int: return _eq(progress.get_timeblock(), tb))
 	r.call("WasLastTime", func(tb: String) -> int: return _eq(progress.get_last_timeblock(), tb))
-	r.call("IsCurrentLocation", func(loc: String) -> int: return _eq(progress.get_location(), loc))
-	r.call("WasLastLocation", func(loc: String) -> int: return _eq(progress.get_last_location(), loc))
-	r.call("SetLocation", _set_location, true)
+	# Locations and actors are checked against the exe tables, as GK3.exe does
+	# (FUN_004afb34 / FUN_004af976). A bad name is a sysfunc error: logged, and the
+	# call returns 0 / does nothing.
+	r.call("IsCurrentLocation", func(loc: String) -> int:    # FUN_004acc3b
+		return _eq(progress.get_location(), loc) if _check_location(loc, "IsCurrentLocation") else 0)
+	r.call("WasLastLocation", func(loc: String) -> int:      # FUN_004acf29
+		return _eq(progress.get_last_location(), loc) if _check_location(loc, "WasLastLocation") else 0)
+	r.call("SetLocation", _set_location, true)               # FUN_004ae274
 	r.call("SetTime", _set_time, true)
-	r.call("SetLocationTime", _set_location_time, true)
+	r.call("SetLocationTime", _set_location_time, true)      # FUN_004ae2a2
 	r.call("GetEgoCurrentLocationCount", func() -> int: return progress.get_location_count(_ego(), progress.get_location()))
-	r.call("GetEgoLocationCount", func(loc: String) -> int: return progress.get_location_count(_ego(), loc))
-	r.call("SetEgoLocationCount", func(loc: String, count: int) -> void: progress.set_location_count(_ego(), loc, count))
-	r.call("WasEgoEverInLocation", func(loc: String) -> int: return 1 if progress.get_location_count_all_timeblocks(_ego(), loc) > 0 else 0)
-	r.call("IsActorAtLocation", func(actor: String, loc: String) -> int: return 1 if progress.is_actor_at_location(actor, loc) else 0)
-	r.call("IsActorOffstage", func(actor: String) -> int: return 0 if progress.is_actor_onstage(actor) else 1)
-	r.call("SetActorLocation", func(actor: String, loc: String) -> void: progress.set_actor_location(actor, loc))
-	r.call("SetActorOffstage", func(actor: String) -> void: progress.set_actor_offstage(actor))
+	r.call("GetEgoLocationCount", func(loc: String) -> int:  # FUN_004a89b6
+		return progress.get_location_count(_ego(), loc) if _check_location(loc, "GetEgoLocationCount") else 0)
+	r.call("SetEgoLocationCount", func(loc: String, count: int) -> void:  # FUN_004a98d9
+		if _check_location(loc, "SetEgoLocationCount"):
+			progress.set_location_count(_ego(), loc, count))
+	r.call("WasEgoEverInLocation", func(loc: String) -> int:  # FUN_004a9edc
+		if not _check_location(loc, "WasEgoEverInLocation"):
+			return 0
+		return 1 if progress.get_location_count_all_timeblocks(_ego(), loc) > 0 else 0)
+	r.call("IsActorAtLocation", _is_actor_at_location)
+	r.call("IsActorOffstage", func(actor: String) -> int: return _is_actor_at_location(actor, ""))  # FUN_004a97d1
+	r.call("SetActorLocation", _set_actor_location)
+	r.call("SetActorOffstage", func(actor: String) -> void: _set_actor_location(actor, ""))  # FUN_004a97be
+	# Not registered: no shipped script uses SetActorOnMap / IsActorOnMap
+	# (FUN_004a97e6 / FUN_004a9834: a per-actor driving-map flag; setting it also
+	# puts the actor offstage).
 	# Scene / ego (SheepAPI_Scene.cpp)
 	r.call("SetEgo", func(actor: String) -> void: progress.set_ego(actor))
 	r.call("IsCurrentEgo", func(actor: String) -> int: return 1 if progress.is_ego(actor) else 0)
@@ -348,14 +371,29 @@ func _register_all() -> void:
 	r.call("SetWalkAnim", func(actor: String, start: String, cont: String, turn_left: String, turn_right: String) -> void:
 		walk_anims_requested.emit(actor, start, cont, turn_left, turn_right))
 	r.call("TurnToModel", func(_actor: String, _model: String) -> void: pass, true)  # stub in gengine too
-	# Stubs in gengine as well (head turning, look-at, glances, morphs, camera
-	# angle types, lightmap upload, dev scene-building functions).
-	r.call("TurnHead", func(_actor: String, _x: int, _y: int, _ms: int) -> void: pass, true)
-	r.call("Glance", func(_actor: String, _x: int, _y: int, _ms: int) -> void: pass, true)
-	r.call("LookitActor", func(_actor: String, _other: String, _spec: String, _secs: float) -> void: pass)
-	r.call("LookitModel", func(_actor: String, _model: String, _spec: String, _secs: float) -> void: pass)
-	r.call("LookitPoint", func(_actor: String, _x: float, _y: float, _z: float, _spec: String, _secs: float) -> void: pass)
-	r.call("LookitCancel", func(_actor: String) -> void: pass)
+	# Head turning (GK3.exe FUN_0050adc8 -> FUN_004a9b94; GK3HeadTurn).
+	r.call("TurnHead", func(actor: String, x: int, y: int, ms: int) -> void: _request("turn_head", [actor, x, y, ms], true), true)
+	# Eyes (GK3.exe sysfuncs FUN_0050a71a / FUN_0050a732 / FUN_0050a76a / FUN_0050a7ce).
+	r.call("Glance", func(actor: String, x: int, y: int, ms: int) -> void: _request("glance", [actor, Vector2i(x, y), Vector2i(x, y), ms], true), true)
+	r.call("GlanceX", func(actor: String, lx: int, ly: int, rx: int, ry: int, ms: int) -> void: _request("glance", [actor, Vector2i(lx, ly), Vector2i(rx, ry), ms], true), true)
+	r.call("EnableEyeJitter", func(actor: String) -> void: _request("eye_jitter", [actor, "enable"], false))
+	r.call("DisableEyeJitter", func(actor: String) -> void: _request("eye_jitter", [actor, "disable"], false))
+	r.call("EyeJitter", func(actor: String) -> void: _request("eye_jitter", [actor, "jitter"], false))
+	# Look-at (GK3.exe FUN_0050a8d0.. thunks -> FUN_004a8ce9 / FUN_004a8ef5 /
+	# FUN_004a91d3 / FUN_004a9337 / FUN_004a93ea -> FUN_004a94b5). *Quick passes 1.
+	r.call("LookitActor", func(actor: String, other: String, spec: String, secs: float) -> void: _lookit(actor, { "actor": other }, spec, secs, false))
+	r.call("LookitActorQuick", func(actor: String, other: String, spec: String, secs: float) -> void: _lookit(actor, { "actor": other }, spec, secs, true))
+	r.call("LookitModel", func(actor: String, model: String, spec: String, secs: float) -> void: _lookit(actor, { "model": model }, spec, secs, false))
+	r.call("LookitModelQuick", func(actor: String, model: String, spec: String, secs: float) -> void: _lookit(actor, { "model": model }, spec, secs, true))
+	r.call("LookitNoun", func(actor: String, noun: String, spec: String, secs: float) -> void: _lookit(actor, { "noun": noun }, spec, secs, false))
+	r.call("LookitNounQuick", func(actor: String, noun: String, spec: String, secs: float) -> void: _lookit(actor, { "noun": noun }, spec, secs, true))
+	r.call("LookitPoint", func(actor: String, x: float, y: float, z: float, spec: String, secs: float) -> void: _lookit(actor, { "point": Vector3(x, y, z) }, spec, secs, false))
+	r.call("LookitCancel", func(actor: String) -> void: _request("lookit_cancel", [actor], false))
+	# Not registered: no shipped script uses these (exe thunks for reference).
+	#   LookitModelX / LookitModelQuickX (0x50a9b4 / 0x50a9f9 -> FUN_004a8f97: model mesh +
+	#     box modifier + offset target), LookitLock (0x50a93c -> FUN_004a8e69, mode 2),
+	#   LookitUnlock (0x50ab6e -> FUN_004a9567, mode 4), LookitMouse / LookitPlayer
+	#     (0x50aa3e / 0x50aab8, dev-only).
 	r.call("StartMorphAnimation", func(_anim: String, _start: int, _frames: int) -> void: pass, true)
 	r.call("SetCameraAngleType", func(_camera: String, _type: String) -> void: pass)
 	r.call("UploadSceneLightmaps", func(_scene: String) -> void: pass)
@@ -369,7 +407,8 @@ func _register_all() -> void:
 		return progress.get_noun_verb_count(_enum_name("noun", noun), _enum_name("verb", verb)))
 	r.call("GetTopicCountInt", func(noun: int, verb: int) -> int:
 		return progress.get_topic_count(_enum_name("noun", noun), _enum_name("verb", verb)))
-	r.call("LookitSceneModel", func(_actor: String, _model: String, _spec: String, _secs: float) -> void: pass)
+	r.call("LookitSceneModel", func(actor: String, model: String, spec: String, secs: float) -> void: _lookit(actor, { "model": model }, spec, secs, false))
+	r.call("LookitSceneModelQuick", func(actor: String, model: String, spec: String, secs: float) -> void: _lookit(actor, { "model": model }, spec, secs, true))
 	r.call("DoesSidneyFileExist", func(file: String) -> int: return 1 if sidney_file_exists.is_valid() and bool(sidney_file_exists.call(file)) else 0)
 	# gengine SheepAPI_GK3 TurnLSRPage*: flip the LSR close-up's page.
 	r.call("TurnLSRPageLeft", func() -> void: lsr_page_turn_requested.emit(-1))
@@ -439,6 +478,51 @@ func _register_all() -> void:
 	r.call("InventoryInspect", func(item: String) -> void: inventory_inspect_requested.emit(item))
 	r.call("InventoryUninspect", func() -> void: inventory_inspect_requested.emit(""))
 	r.call("IsTopLayerInventory", func() -> int: return 1 if inventory_showing else 0)
+
+# Location/actor name checks (see valid_locations).
+func set_name_tables(tables: Dictionary) -> void:
+	valid_locations = tables.get("locations", {})
+	valid_actors = tables.get("actors", {})
+	valid_timeblocks = tables.get("timeblocks", {})
+
+func is_valid_location(location: String) -> bool:
+	if valid_locations.is_empty():
+		return location != ""
+	return valid_locations.has(location.to_lower())
+
+func is_valid_actor(actor: String) -> bool:
+	if valid_actors.is_empty():
+		return actor != ""
+	return valid_actors.has(actor.to_lower())
+
+func _check_location(location: String, function_name: String) -> bool:
+	if is_valid_location(location):
+		return true
+	push_warning("SheepAPI: %s: '%s' is not a valid location name" % [function_name, location])
+	return false
+
+func _check_actor(actor: String, function_name: String) -> bool:
+	if is_valid_actor(actor):
+		return true
+	push_warning("SheepAPI: %s: '%s' is not a valid actor name" % [function_name, actor])
+	return false
+
+# IsActorAtLocation (FUN_004a8b65). Location "" (IsActorOffstage) asks whether the
+# actor is anywhere but the current location: actors placed elsewhere count as
+# offstage, not only ones with no location.
+func _is_actor_at_location(actor: String, location: String) -> int:
+	if not _check_actor(actor, "IsActorAtLocation") or (location != "" and not _check_location(location, "IsActorAtLocation")):
+		return 0
+	var actor_location: String = progress.get_actor_location(actor)
+	if location == "":
+		return 0 if actor_location.nocasecmp_to(progress.get_location()) == 0 else 1
+	return 1 if progress.is_actor_at_location(actor, location) else 0
+
+# SetActorLocation (FUN_004a9774). Location "" puts the actor offstage.
+func _set_actor_location(actor: String, location: String) -> void:
+	if not _check_actor(actor, "SetActorLocation") or (location != "" and not _check_location(location, "SetActorLocation")):
+		return
+	progress.set_actor_location(actor, location)
 
 static func _eq(a: String, b: String) -> int:
 	return 1 if a.nocasecmp_to(b) == 0 else 0
@@ -526,6 +610,8 @@ func _set_wait_timer(seconds: float) -> void:
 # ---- LocTime ----
 
 func _set_location(location: String) -> void:
+	if not _check_location(location, "SetLocation"):
+		return
 	var done := vm.add_wait()
 	if location_change_requested.get_connections().is_empty():
 		progress.set_location(location)
@@ -546,6 +632,8 @@ func _set_time(timeblock: String) -> void:
 
 # Sets the location without loading it; the timeblock change then loads it.
 func _set_location_time(location: String, timeblock: String) -> void:
+	if not _check_location(location, "SetLocationTime"):
+		return
 	progress.set_location(location)
 	_set_time(timeblock)
 
@@ -612,6 +700,9 @@ func _request(kind: String, args: Array, waits: bool) -> void:
 		_complete(done)
 	else:
 		scene_request.emit(kind, args, done)
+
+func _lookit(actor: String, target: Dictionary, spec: String, seconds: float, quick: bool) -> void:
+	_request("lookit", [actor, target, spec, seconds, quick], false)
 
 func _camera_angle(kind: String, camera: String, waits: bool) -> void:
 	var done := vm.add_wait() if waits else Callable()

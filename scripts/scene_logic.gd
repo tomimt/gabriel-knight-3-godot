@@ -44,6 +44,7 @@ func setup(asset_loader: Node, game_data: Dictionary, data_dir: String, progress
 	api.name = "SheepAPI"
 	add_child(api)  # drives Sheep timers and Yield from _process
 	api.set_asset_source(asset_loader, game_data)
+	api.set_name_tables(GK3ExeTables.load_name_tables(exe_path))
 	actions = GK3ActionManager.new(api, compiler, _read_text)
 	if inventory != null:
 		actions.is_inventory_item = func(verb: String) -> bool: return inventory.has_item_for(progress.get_ego(), verb)
@@ -99,6 +100,18 @@ func begin_scene(location: String, timeblock: String) -> void:
 		return
 	progress.set_timeblock(timeblock.to_upper())
 	progress.set_location(location.to_upper())
+
+# gengine SceneInitFile::FindCurrentEgo: the last ego actor (in a section whose
+# condition passed) of the timeblock SIF, else of the general SIF.
+static func sif_ego(timeblock_info: Dictionary, general_info: Dictionary) -> String:
+	for info: Dictionary in [timeblock_info, general_info]:
+		var ego := ""
+		for actor: Dictionary in info.get("actors", []):
+			if bool(actor.get("ego", false)):
+				ego = str(actor.get("noun", ""))
+		if ego != "":
+			return ego
+	return ""
 
 # Loads the scene's action sets (gengine SceneData::LoadActions order):
 # inventory sets, general SIF [ACTIONS] blocks whose condition is met and whose

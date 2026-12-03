@@ -103,9 +103,12 @@ Variables, Functions, Code, line numbers).
   - Shipped scripts import 139 distinct sysfuncs; all are registered now (Phase 3,
     "The remaining sysfuncs"). The VM still warns once per unknown name and counts
     calls in `vm.unimplemented_calls`.
-  - Not yet: call kind 2 (attach-or-start) from FUN_005a0e92 isn't used by any
-    sysfunc gengine implements; location/actor name validation (gengine uses
-    hand-made Locations.txt/Actors.txt — the real tables are likely in GK3.exe too).
+  - Call kind 2 (attach-or-start, FUN_005a0e92) is the exe's preload scan: it runs a
+    function with explicit gotos skipped, attaching to a function already being
+    scanned. Only PreloadEntireSheepFile and CallSheep/ExecCommand called during
+    preloading use it. The port doesn't preload, so it isn't needed (analysis doc,
+    "Sheep call dispatch"). Location/actor name validation: done, see
+    "Location/actor name validation" below.
   - The HUD inventory strip shows the current ego's inventory (scripts use explicit
     "Gabriel"/"Grace" inventories).
 
@@ -376,8 +379,8 @@ runtime, so a Sheep compiler was the prerequisite.
     gengine GKActor::StartAnimation); walking is detected by the walk target, not
     velocity, so waypoint switches don't restart the start/stop anims.
   - Later done: blinks (FACES.TXT Blink Anims/Frequency), moods (FACETEX layers),
-    soundtracks, walker obstacles. Not yet: eye jitter/eye textures, expressions,
-    LookAt/TurnHead (stubs in gengine too).
+    soundtracks, walker obstacles, eyes (see "Eyes" below), TurnHead/Lookit head
+    turning (see "Head turning" below). Not yet: expressions.
 - [x] Timeblock screen and end-of-timeblock flow (gengine GameProgress
   EndCurrentTimeblock / StartTimeblock, TimeblockScreen)
   - SetTime: stop the scene's scripts and sounds, play "<old>end" movie, change the
@@ -406,12 +409,12 @@ runtime, so a Sheep compiler was the prerequisite.
     layer forehead/eyelid/mouth bitmaps onto the face, lip sync is the mouth layer),
     SetModelLighting (fixed unshaded color), Enable/DisableModelShadow, SetCameraFOV,
     CutToCameraAngleX / GlideToCameraAngleX (not in gengine), PlaySoundTrack /
-    StopSoundTrack / StopAllSoundTracks (.STK sounds played in sequence, looping — a
-    simplification of gengine's SoundtrackPlayer), ActionWaitClearRegion / ClearRegion
+    StopSoundTrack / StopAllSoundTracks (`GK3SoundtrackPlayer`, see "Soundtracks"
+    below), ActionWaitClearRegion / ClearRegion
     (walk out of a boundary region), PlayFullScreenMovie(X), ShowDeathLayer
     (DEATHSCREEN with Retry -> <location>:PostDeath$, Restore (load screen), Quit),
     FinishedScreen, SetBoundaryMap.
-  - Stubs, as in gengine: TurnHead, Glance, Lookit*, StartMorphAnimation,
+  - Stubs, as in gengine: StartMorphAnimation,
     SetCameraAngleType, UploadSceneLightmaps, ClearDefaultDialogueCamera, Add*,
     IsCameraGlideEnabled (= 1). Camera boundaries were implemented later (see
     "Camera bounds"); forced cuts lock the camera (see "Camera lock").
@@ -984,23 +987,157 @@ runtime, so a Sheep compiler was the prerequisite.
     placement, beam lengths, board, overlays, square placement and picks, ring turning,
     pendulum swing and strike blocks lining up with the blade); not played through yet.
   - `tests/test_custom_scenes.gd` — 129 checks, 0 failures.
+- [x] Soundtracks (`scripts/soundtrack_player.gd`, `GK3SoundtrackPlayer`): .STK parsing per
+  GK3.exe (FUN_0051bf91 / FUN_0051b52b / FUN_0051ba55 / FUN_0051c063: key defaults,
+  MaxDist rules, the Loop → immediate-stop rule, PRS groups) and stop methods
+  (FUN_0051b2ef: fade out / immediate / play to end; forced on scene unload). Node
+  playback follows gengine's SoundtrackPlayer, because the exe's update slots don't
+  decompile: wait and sound timing, Repeat limits, Random rolls, looping nodes holding
+  the list, PRS picks, non-looping (ANM PLAYSOUNDTRACKTBS), and ending once every node is
+  at its limit. Volume, fade-in, 3D distances and Follow models are applied.
+  - Scene [AMBIENT] soundtracks now start with the scene. The SIF decoder had dropped
+    them, because their lines have no "=". The previous scene's soundtracks stop at a
+    scene change, timeblock change or the map. Saves keep each soundtrack's node,
+    counts and sound position (as the exe's [Restore] section does) and resume there.
+  - ANM PLAYSOUNDTRACK / PLAYSOUNDTRACKTBS / STOPSOUNDTRACK / STOPALLSOUNDTRACKS.
+  - Real data: all 269 shipped .STK files parse (760 nodes, 77 PRS groups); LBY, DIN,
+    CHU and R25 play their soundtracks. Not ported: the per-type volume channels
+    (SoundType Music/Ambient/SFX) and pausing soundtracks under other layers.
+  - `tests/test_soundtrack_player.gd` — 43 checks, 0 failures.
+- [x] Eyes (`scripts/face_eyes.gd`, `GK3FaceEyes`; wired in `interpreter._setup_face_eyes`
+  / `_compose_face` / `_update_eyes`), from GK3.exe: the [Eyes] table (FUN_0040d5dd), the
+  4x4 subpixel grid of each eye bitmap (FUN_004b1e85: 24x25 cells, cell (sx, sy)
+  sampled from (3-sx, 3-sy)), eye position = bias + clamped look (FUN_0040d251),
+  pixel + subpixel cell with the jitter carried in (FUN_0040dbe6 / FUN_0040dd11),
+  jitter rolls and timing (FUN_0040c94b / FUN_0040d955), and [DEFAULT] inheritance
+  (FUN_00454196 / FUN_004546a2: eye names, offsets and biases are not inherited).
+  - The face is now composited as base, mouth, eyes, eyelids, forehead. The base
+    eyelids (<face>_EYELIDS with the Eyelids Alpha Channel; white = lid) are always
+    drawn, so the eyes show through them. FACETEX eyelids (blinks) cover them. The
+    order follows gengine; the exe's layer order wasn't traced.
+  - Sysfuncs: Glance / GlanceX (both eyes look -percent * Max Look Distance / 100 for
+    the duration, then back; the exe queues this as a face action, here a newer
+    glance replaces the running one, and GlanceX's two eyes share one offset),
+    EnableEyeJitter / DisableEyeJitter / EyeJitter.
+  - Real data: Gabriel's composited eyes match the painted face; the jitter and a
+    glance move them by subpixels / pixels.
+  - Look-at eyes (Lookit 'e' / 'a', GAS LOOKAT): eye centers from Eye Separation and
+    Head Radius, per-eye angles to the target with |dz| >= 1.5 x Head Radius
+    (FUN_0040c4ff), look = -angle / (FOV / 2) x Max Look Distance (FUN_0040c642, left
+    and right swapped). The eyes look first when the target is within +-FOV / 2
+    (FUN_0040c3bb); a non-quick look with the head uses Eye Short Field Of View
+    (default 0.75 x FOV). Otherwise the head turns (see "Head turning") and the eyes
+    cover the rest; a target nothing reaches leaves the eyes centered.
+  - Real data: a target 30 degrees right gives a -1.0 look; one above looks up; one
+    behind gives none; an "he" look at 50 degrees turns the head about 46 degrees and
+    the eyes cover the rest.
+  - `tests/test_face_eyes.gd` — 55 checks, 0 failures.
+- [x] Movie captions: a movie's captions are `<movie>.YAK` (SpeakerCaption lines). The
+  exe loads it when the movie starts, if captions are on (GK3.exe FUN_004d8021,
+  ".yak" at 0x6eee3c), starts it as an animation with the movie (FUN_004d8378) and stops
+  it at the end. `interpreter._play_movie` does the same for PlayFullScreenMovie and the
+  timeblock begin/end movies. A SpeakerCaption line stays for end - frame + 1 frames
+  (FUN_004a2072) at the YAK's frame rate (the movie YAKs set FRAMERATE 30, like the
+  30 fps Binks). Overlapping lines stack, newest at the bottom (gengine's
+  CaptionsOverlay stacking), above the movie (`_show_timed_caption`).
+  - Data: 15 movies have a YAK (205PEnd, 207AEnd, 212PBegin, 212PEnd, 310ABegin,
+    Day3-1..9); the intro, 202AEnd, Day1/Day2 and the AVIs have none. The launch
+    sequence's placeholder intro.srt is no longer used; the original intro has no captions.
+  - Captions are always on (there is no captions option yet; the exe has one,
+    gameOptCaptions).
+  - Real data: 205PEND.YAK's lines show and expire on time and stack where they overlap.
+  - `tests/test_dialogue.gd` — 14 checks (SpeakerCaption durations), 0 failures.
+- [x] Head turning: TurnHead and the Lookit* head component (`scripts/head_turn.gd`,
+  `GK3HeadTurn`; gengine has stubs only, so everything here is from GK3.exe). A head turn
+  poses the head from four per-model anims, `<model>TurnHeadL/R/Up/Down`: the mesh
+  transforms at frame k relative to frame 0 (FUN_004a3ddb) are layered onto the meshes
+  on top of the body anim (`GK3ModelRig.mesh_deltas`). Limits = CHARACTERS.TXT HeadFOV
+  cut to the anims' own angles; HeadComfortableFOV defaults to 0.75 x HeadFOV
+  (FUN_004b4554 / FUN_00454bc8). The head steps one anim frame per frame time toward the
+  target frame (FUN_004a3b9b); switching sides returns to frame 0 first (FUN_004b555c).
+  - TurnHead(actor, x%, y%, ms) (FUN_004a9b94 / FUN_004b4c97): x% of the right/left
+    limit, y > 0 up; holds for ms, then back to center; the wait ends with the hold.
+  - Lookit{Actor,Model,SceneModel,Noun,Point}[Quick] (FUN_004a94b5): components spec
+    e/h/b/a (FUN_004a8df3), seconds x 1000 ms. Each frame the head turns toward the
+    target from the head mesh center (yaw = atan2(x, z), pitch = atan2(-y, z) in the
+    body frame, FUN_0041607b / FUN_00409601), clamped to the comfortable limits (Quick:
+    full limits); a target past the yaw limit sends the head back to center when the
+    body can't turn. LookitCancel ends the look. Targets: an actor's head mesh, a
+    model's box center, a point.
+  - Real data: Gabriel (R25) builds with limits 60/40/60/34 (the HeadFOV; his anims
+    reach 80/40/80/34 degrees), TurnHead turns the head on the neck and returns after
+    the hold.
+  - The eyes part of a look is done (see "Eyes"). GAS LOOKAT `<target> [components]
+    [seconds]` (node 0x0c) and STOPLOOKAT (0x12) start and cancel a look on the
+    actor (`gas_script.gd` / `gas_player.gd`); a LOOKAT node doesn't wait.
+  - Body turn ('b'; FUN_0041607b -> FUN_004163a9 -> FUN_0041d29c): when neither the
+    eyes nor the head reach the target, an actor standing idle turns in place to face
+    it if it is more than 6 degrees off (`GK3HeadTurn.body_turn_heading`,
+    `interpreter._look_body_turn`). While the body may turn, the head's yaw is
+    clamped. The ego turns through its walker (`turn_to`); NPCs turn at the same rate.
+    Turn animations aren't played, and the exe's extra owner flag (look owner +0x38)
+    isn't identified.
+  - The only shipped body look is LBY202P: LookitActor("estelle", "emilio", "b", 1000).
+    Lookit doesn't wait (FUN_004a94b5 takes no waiter).
+  - Real data: Gabriel (R25) turns 90 degrees for 'b' and 'hb' and doesn't move for
+    4 degrees; Jean (LBY 202P) turns to face Wilkes.
+  - Not registered because no shipped script uses them (commented in `sheep_api.gd`):
+    LookitModelX/QuickX, LookitLock/Unlock, LookitMouse/Player.
+  - `tests/test_head_turn.gd` — 51 checks, 0 failures; `tests/test_gas.gd` — 31 checks
+    (LOOKAT / STOPLOOKAT).
+- [x] Location/actor name validation, from the tables in GK3.exe; gengine uses its own
+  hand-made Locations.txt / Actors.txt instead. `GK3ExeTables.load_name_tables` reads
+  them at runtime:
+  - 83 location codes. FUN_004afb34 is a case-insensitive linear search; entry 0, "non",
+    is invalid.
+  - 33 actors. FUN_004af976 maps the noun table to the actor noun ids, plus a
+    "LADY HOWARD" alias.
+  - The LocTime sysfuncs (IsCurrentLocation, WasLastLocation, SetLocation,
+    SetLocationTime, Get/SetEgoLocationCount, WasEgoEverInLocation, IsActorAtLocation,
+    IsActorOffstage, SetActorLocation, SetActorOffstage) treat a bad name as an error:
+    a warning is logged and the call returns 0 or does nothing. Without the exe, any
+    non-empty name is accepted.
+  - Fixed: IsActorOffstage and IsActorAtLocation(actor, "") mean "not in the current
+    location" (FUN_004a8b65), not "has no location".
+  - SetActorOnMap / IsActorOnMap aren't used by any shipped script and stay
+    unregistered (commented).
+  - Real data: all 1,028 literal location/actor arguments in the shipped scripts are
+    valid; the full script run logs no invalid names.
+  - `tests/test_sheep_api.gd` — 87 checks, 0 failures; `test_sheep_api_real.gd` — 0
+    problems.
 
 ## Still open from Phases 1-3
 
 Gameplay-blocking:
 - Scene custom classes: all six shipped kinds are ported (CHU, CS2, TE1, TE3, TE5, TE6);
-  none is played through yet. The data-workaround inits (MS3, CSE, LBY, CD1) are done.
+  CHU and CS2 are played through so far. The data-workaround inits (MS3, CSE, LBY, CD1) are done.
+  - CHU 205P played through (2026-12-03): the first dot plays 18P1F0M021; a path with
+    diagonals doesn't solve it; the square solves it (18P9M0MCE1), after which LOOK
+    gives the DONE_TRACING line. Three fixes came out of it:
+    - The scene ego now comes from the SIFs (timeblock SIF first, then general) and is
+      set in GameProgress before the rest of the scene loads. Before this, IsCurrentEgo
+      stayed "Gabriel" in Grace timeblocks (gengine SceneData::DetermineWhoEgoWillBe;
+      `interpreter._sif_ego`).
+    - SIF section headers are cut at the first ']' after the condition. CHU.SIF's
+      pamphlet section ends "}]]", and its condition failed to compile, so the pamphlet
+      never appeared.
+    - Hit tests are transparent where their texture is magenta (gengine
+      BSP::RaycastPolygon; `GK3SceneObjects._hit_test_passes`). CHU's four angel
+      hit tests are the same quad stacked four times; before this, every click picked
+      the front one (FOUR_ANGELS4), so the puzzle couldn't be solved.
+    - Data quirks, left as they are: the NVC cases G_DONE_PISCES_NOT_ARIES and
+      DONE_CANCER_NOT_LEO are never defined. G_DONE_TAURUS_NOT_GEMINI is defined only
+      in CHU_ALL but also used in INV_ALL / GLB205P. All three count as not met
+      outside their scope, the same as gengine.
+  - CS2 212P played through (2026-12-03): all heads at index 1 opens the staircase
+    (cs2stropn19/20, 08B6L4RL51/52), and PATTERN_UNDER_STAIRS:GO_DOWN leads to CS5. The
+    button, the lasers, head turns
+    (Grace's GraCs2TrnHead anims) and the script's 0..4 turn limits (08B061DK91 /
+    08B0654DO1) work. Checked in a probe: with every head at index 1 (or 3), each beam
+    stops on the head two along, so the pentagram geometry is right.
 
 Fidelity / polish:
-- Eyes: FACES.TXT eye textures and jitter (Left/Right Eye Name/Offset, Jitter
-  Frequency/Distance); LookAt/TurnHead/Glance are stubs (as in gengine).
-- Movie captions (the launch sequence has them for the intro; PlayFullScreenMovie
-  and timeblock movies don't).
-- Soundtracks: .STK sounds loop in sequence, a simplification of gengine's
-  SoundtrackPlayer (no per-sound timing/volume/fades).
-- Location/actor name validation (gengine uses hand-made lists).
-- Sheep call kind 2 (attach-or-start, FUN_005a0e92): unused by gengine-implemented
-  sysfuncs.
+- (none open; Sheep call kind 2 turned out to be the preload scan, not needed)
 
 ## Phase 4 — Dialogue + cinematics hooks
 
@@ -1013,21 +1150,63 @@ Fidelity / polish:
 
 ## Phase 5 — Debug/parity tooling
 
-- [ ] Debug console overlay (binary evidence: commands 5000-5999; a subset like
-  "Analyze Screen" / timeblock display helps parity testing).
-- [ ] Regression harness: load a .shp, run a scripted verb sequence, diff
-  score/flag state against expected values.
+- [x] Debug console: `scripts/debug_console.gd` (2026-12-03) is GK3.exe's MiniConsole.
+  The old evidence line was wrong: "Analyze Screen" and the 5000-5999 handler belong
+  to Sidney's Analyze window.
+  - Ctrl+Shift+` toggles it (FUN_004269db). It's laid out from GAME.CFG [MiniConsole]
+    with the MINISNAKY background and the F_MCONSOLE_* fonts.
+  - Enter runs the line, Esc closes, and Up/Down browse up to 20 history lines.
+  - A line is either a location/time jump ("R25 110A", "110a", "lby"; FUN_004ae3c5,
+    using the timeblock table now read from GK3.exe) or Sheep compiled as
+    `` `Console`:N ``.
+  - Retail has no full scrollback console, and its console sysfuncs (OpenConsole,
+    PrintString, ...) have no code, so the port leaves them unregistered.
+  - Checked live in R25 110A: Sheep set a game variable, a compile error showed in the
+    display line, and "lby 110a" loaded LBY.
+  - Tests: `test_debug_console.gd`, 36 checks. Analysis doc: "MiniConsole".
+- [x] Regression harness (2026-12-03): `scripts/regression_harness.gd`
+  (`GK3RegressionHarness`) runs the game logic headless against the real data.
+  - Scene loading follows the interpreter: SIF ego, SIF conditions, NVC action sets,
+    then SCENE:ENTER. Actions run through the real action manager and Sheep VM.
+    Requests that need the renderer (walks, anims, dialogue, ...) complete at once.
+    Sheep location/time changes reload the scene.
+  - Not simulated: SceneFunctions Init, SIF custom scene classes, the timeblock
+    completion check, and UI screens.
+  - Scenarios are `tests/regression/*.txt`. Commands: `scene`, `action`, `sheep`,
+    `wait`, and `expect score/scored/flag/var/nvcount/chats/item/location/timeblock/ego/action`.
+    `tests/test_regression_real.gd` runs them all (`-- <name>` runs one, `-- -v`
+    prints the action log).
+  - First scenario: `r25_110a_opening.txt`, 17 checks. It picks up the tape and the
+    hanger (e_110a_r25_tape / e_110a_r25_hanger, 2 points each per the exe's score
+    table), checks a repeated score event doesn't count twice, opens the dresser,
+    unlocks the dumb waiter and leaves for HAL.
+  - Unit test: `test_regression_harness.gd`, 7 checks (synthetic state).
+  - `GK3SceneLogic.sif_ego` now holds the SIF ego rule, shared with the interpreter.
 
 ## Open evidence gaps (may need another REA batch)
 
-- Exact 36-byte SysFunc record layout fields +12/+16/+20/+24 (flags/arg counts).
-- Sheep bytecode opcode map (not yet recovered from GK3.exe — gengine SheepVM is the
-  reference). Shipped scripts use 28 of the 52 opcodes; none use 0x0C, MulI/DivI,
-  any float arithmetic/comparison, or Yield.
-- Verb/Noun tables in the binary ("VerbManager" string search returned 0 hits;
-  verbs likely come from .shp data, not the exe).
-- Timeblock completion criteria (which flags gate each transition) — data-driven,
-  likely in day*.brn Sheep scripts rather than the exe.
+All four gaps listed here earlier are closed (2026-12-03):
+- SysFunc record layout: confirmed in `FUN_005a25ab` (analysis doc, "SysFunc
+  registration records").
+  - Records are variable-length: name length, name, signature, thunk, flags,
+    availability, return type, argc, arg types.
+  - Flags: bit 0 waitable, bit 1 thread context, bit 2 preload-aware.
+  - Availability 2 = stripped from retail: the VM returns 0 without calling.
+  - 455 records, 149 of them stripped.
+- Sheep opcode map: recovered from `FUN_005a1f5b` (analysis doc, "Sheep opcode map").
+  The numbering matches gengine. Behaviour changes in `sheep_vm.gd`:
+  - Divide/modulo by zero, 0x0C and unknown opcodes (incl. the breakpoint, 0x34) end
+    the thread. Before, the port pushed 0 and went on.
+  - Float ==/!= are exact (before, gengine's epsilon).
+  - None of the shipped scripts hit these.
+  - test_sheep_vm: 60 checks. sheep_vm_real: 1481 functions, 0 problems.
+- Verb/noun tables: they are in the exe. Nouns are at 0x6ef254 (0x552 sorted names,
+  id = index + 1; `GK3ExeTables.load_name_tables`) and verbs at 0x6f61d4 (ChessScene
+  notes). The verb bar itself comes from VERBS.TXT.
+- Timeblock completion: native code, not data. It's `FUN_00492266`, ported in
+  `timeblock_rules.gd` (analysis doc, "Timeblock completion").
+
+No open evidence gaps are listed now.
 
 ## Findings from the .shp parser work (2026-11-06)
 

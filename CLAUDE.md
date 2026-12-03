@@ -58,6 +58,9 @@ D:/godot/Godot_v4.5.1-stable_win64_console.exe --headless --path d:/godot/projec
 - If you stop a background test run, check for leftover `Godot_v4.5.1*` processes: the
   child process survives and keeps writing to the old log.
 - Add a test alongside every new core script and record the check count in the roadmap.
+- Gameplay regressions: `tests/test_regression_real.gd` runs the `tests/regression/*.txt`
+  scenarios through `GK3RegressionHarness` (real data, no rendering). Add a scenario when
+  fixing game logic.
 
 ## Reverse-engineering toolchain
 REA + Ghidra live under `D:\tools` (persistent batch runner `rea-mcp-session.mjs`, batches
@@ -89,8 +92,11 @@ whether the timeblock is complete (`timeblock_rules.gd`, decoded from GK3.exe
 `FUN_00492266`; `interpreter._change_location`).
 Text uses GK3's .FON bitmap fonts or a modern font, with a scalable text size
 (`gk3_bitmap_font.gd`, `ui_fonts.gd`, `game_settings.gd` autoload `GameSettings`,
-`options_panel.gd`). Open items are in the roadmap ("Still open from Phases 1-3":
-eyes, movie captions, soundtracks). Scene custom classes (SIF `custom=`) are all ported on `custom_scene.gd`: CS2 `laser_scene.gd`, CHU `angels_scene.gd`, TE1 `chess_scene.gd`, TE3 `circle_scene.gd`, TE5 `bridge_scene.gd`, TE6 `holy_scene.gd`. Debug overlays are hidden; P toggles them.
+`options_panel.gd`). Open items are in the roadmap ("Still open from Phases 1-3").
+Movie captions: `<movie>.YAK` started with the movie (`interpreter._play_movie`). Soundtracks: `soundtrack_player.gd` (.STK node player). Eyes:
+`face_eyes.gd` (FACES.TXT eye subpixel grid, jitter, Glance, look-at eyes). Head turning: `head_turn.gd`
+(TurnHead / Lookit head and body turn; <model>TurnHead* pose anims layered on the head mesh; GAS LOOKAT). Location/actor
+names in the LocTime sysfuncs are validated against GK3.exe tables (`GK3ExeTables.load_name_tables`). Scene custom classes (SIF `custom=`) are all ported on `custom_scene.gd`: CS2 `laser_scene.gd`, CHU `angels_scene.gd`, TE1 `chess_scene.gd`, TE3 `circle_scene.gd`, TE5 `bridge_scene.gd`, TE6 `holy_scene.gd`. Debug overlays are hidden; P toggles them. Ctrl+Shift+` opens GK3.exe's MiniConsole (`debug_console.gd`: a Sheep line or a location/time jump).
 `tests/test_sheep_api_real.gd` reports sysfunc coverage against the shipped scripts.
 
 Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime

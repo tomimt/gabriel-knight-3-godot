@@ -54,19 +54,44 @@ clean-room gengine sources.
 
 ### SysFunc registration records (.data)
 
-Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
+**Layout (confirmed 2026-12-03 in `FUN_005a25ab`, the CallSys handler).** Records are
+variable-length: 32 + 4 * argc bytes, rounded up to 8. The "36 bytes" in older notes
+was a misreading. There are 455 records
+from VA 0x6f1290 (pointer at 0x6f5770, read by `FUN_005a18cc`).
 
-| Offset | Field | Example (GetScore record @ 0x6f426c) |
-|--------|-------|--------------------------------------|
-| +0  | char* name      | 0x68af4c `"GetScore"` |
-| +4  | char* signature | 0x68af3c `"int GetScore()"` |
-| +8  | impl func ptr   | 0x50bd30 |
-| +12 | flags (4 = ?)   | 4 |
-| +16 | 0               | 0 |
-| +20 | arg count?      | 1 |
-| +24 | 0/2             | 0 |
-| +28 | ordinal/index   | 13 |
-| +32 | (next record)   | — |
+| Offset | Field |
+|--------|-------|
+| +0x00 | name length |
+| +0x04 | char* name |
+| +0x08 | char* signature ("" for stripped functions) |
+| +0x0c | thunk (0 for stripped functions) |
+| +0x10 | flags. Each set bit adds a leading thunk argument, in bit order: bit 2 (4) = preload-aware, gets "in a preload scan" as a bool (+0x58); bit 0 (1) = waitable, gets the 8-byte wait handle (null outside a wait block or during a scan); bit 1 (2) = gets the thread context (thread +0x18). |
+| +0x14 | availability: 0 normal, 1 tool/dev group, 2 stripped (the VM pushes 0 and doesn't call; it checks no other value) |
+| +0x18 | return type: 0 void, 1 int, 2 float, 3 string |
+| +0x1c | argc |
+| +0x20 | argc arg types; the record is padded to 8 bytes |
+
+- Bit 0 (waitable) is set on 60 records, e.g. CallSheep, WalkTo, StartAnimation,
+  SetTimerSeconds.
+- Bit 1 (thread context) is set on Call/CallGlobal (7), SetTimerMs/Seconds (3),
+  SetTopSheep/SetGlobalSheep and GetCurrentSheepName/Function (6).
+- Bit 2 (preload-aware) is set on Preload/PreloadNVC/PreloadSheep, AddModel, Blink,
+  Expression, PlaySoundTrack, StartYak, Set*GAS, CallIndexedSheep, ExecCommand, and others.
+- During a preload scan (+0x58, call kind 2) only bit-2 functions are called. The
+  others are skipped and give 0.
+- A non-void call also gets a pointer for its return value. A void call pushes the
+  dword 0x564f4944 ("VOID"); the compiler pops it.
+- The thunk returns 1 (done: release the wait handle if no one took it) or 3
+  (an error: `FUN_005a1dce`).
+- Four signature strings name another function: GlanceX "Glance(...)", ShowModelGroup
+  "ShowModel(...)", QuitGame "QuitApp()", SaveTextureX "SaveTexture(...)".
+  `gk3_exe_tables.gd` reads the types from the record fields instead.
+- Totals: 455 records.
+  - 306 have code and a signature: 253 with +0x14 = 0, and 53 with +0x14 = 1. The
+    second group covers save/load/quit, render and shade modes, case-logic tools,
+    ExecCommand, SetEgoLocationCount, CutToCameraAngleX and similar.
+  - 149 are stripped (+0x14 = 2): mostly Dump* and dev functions, plus
+    GetTimeMultiplier/SetTimeMultiplier and the console functions.
 
 - 74 implementation pointers extracted from a 4 KB dump (0x50b7b4-0x50bfxx dense block).
 - Ghidra missed them in auto-analysis (only data references) — recovered via
@@ -77,7 +102,7 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
   - `SetFlag` (0x50be6a) -> `FUN_004acd46`: name -> index via `FUN_004af8da`, then
     `FUN_00492b1f(index)` sets the bit; returns true if the flag name is unknown.
   - `CallSheep` (0x50b867) -> `FUN_004abf91(file, func, arg, wait?, 0)`.
-- **Full table (2026-12-01):** 302 records between VA 0x6f1294 and 0x6f5754, found by
+- **Full table (2026-12-01; superseded by the layout above, 455 records):** 302 records between VA 0x6f1294 and 0x6f5754, found by
   scanning for (name ptr, signature ptr) pairs whose signature parses and names the
   same function. Observed fields: +8 impl ptr, +12 flags, +20 return type
   (0 void, 1 int), +24 arg count, +28.. arg types (1 int, 2 float, 3 string).
@@ -87,12 +112,48 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
     `SetBoundaryMap(..., float offsetX, floatOffsetY)` (missing space),
     `IsActiveInvItem(string itemName)` registered void although CHU_ALL.NVC
     [LOGIC] compares its result (gengine treats it as int; the port follows).
-  - Flags +12 bit 0 is set exactly for functions gengine marks WAITABLE on the
-    sample checked (CallSheep, Call, WalkTo, StartAnimation, StartVoiceOver,
-    SetTimerSeconds set; SetFlag, CutToCameraAngle, GetScore, IsCurrentTime clear):
-    59 of 302 are waitable by this reading. Hypothesis — confirm in Ghidra.
+  - (Offsets in this paragraph are from the name pointer, i.e. the table above
+    minus 4.) Flags bit 0 = waitable is confirmed in `FUN_005a25ab`. gengine
+    disagrees on three: PlaySoundTrack (exe flags 4), FollowOnDrivingMap and
+    SetPamphletPage (0).
   - Every sysfunc imported by the shipped .shp files is in the table.
   - Read at runtime by `scripts/gk3_exe_tables.gd` for the Sheep compiler.
+
+### Sheep opcode map (`FUN_005a1f5b`, found 2026-12-03)
+
+The interpreter loop switches on opcodes 0x00-0x33. Anything else returns 4, an error.
+The numbering is the same as gengine's.
+
+| Opcodes | Meaning |
+|---------|---------|
+| 00 | SitnSpin (no-op) |
+| 01 | Yield (returns 1 = suspend) |
+| 02 / 03-05 | CallSysV / CallSysI,F,S (`FUN_005a25ab`, result pushed). If the call ended the thread, returns 5 |
+| 06 | Branch |
+| 07 | BranchGoto (falls through during a preload scan, +0x58) |
+| 08 | BranchIfZero |
+| 09 / 0A | BeginWait (+0x5a = 1) / EndWait (+0x5a = 0; suspends if waits are pending, +0x59) |
+| 0B | ReturnV (returns 2) |
+| 0C | `FUN_005a1f50` "internal fatal error", returns 4 |
+| 0D-0F / 10-12 / 13-15 | Store / Load / Push, each I,F,S |
+| 16 | Pop |
+| 17-1C | Add, Sub, Mul, each I,F |
+| 1D / 1E | DivI / DivF (divisor 0 or exactly 0.0: `FUN_005a1f45` "divide by zero error", returns 4) |
+| 1F / 20 | NegI / NegF |
+| 21-2C | ==, !=, >, <, >=, <=, each I,F (float compares are exact) |
+| 2D / 2E | IToF / FToI (operand = distance from the top; FToI truncates, `__ftol`) |
+| 2F | Mod (C %, divisor 0 is an error) |
+| 30 / 31 / 32 | And / Or / Not (logical, giving 0/1) |
+| 33 | GetString (`FUN_005a31f0`) |
+
+The caller `FUN_005a1d5d` maps the result to a thread state:
+- 1 keeps the thread running.
+- 2 finishes it (state 0, `FUN_005a27cb`).
+- 3 sets state 2.
+- 4 and other results set state 3, and `FUN_005a1dce` ends the thread.
+
+So an execution error ends the thread instead of continuing (`sheep_vm.gd` follows
+this). gengine's breakpoint opcode 0x34 isn't in the release VM, so it's an error too.
 
 ### Original Sheep compiler conventions (from shipped bytecode)
 
@@ -122,6 +183,20 @@ Records live in `.data` around `0x6f3600`-`0x6f4600`, stride 36 bytes:
   - callKind 1: execute + `FUN_005a1d5d` wait — blocking (`wait CallSheep(...)`)
   - callKind 2: attach to existing thread (`FUN_005a0bbd`) or start new; return checked
 - Wrappers: `FUN_00509a88` = kind-1 path, `FUN_005099f7` = kind-2 path.
+- callKind 2 is the preload scan (found 2026-12-03):
+  - `FUN_005a0bbd` returns a running thread (state +0x5c 1 or 2) of the same instance
+    and function. Otherwise a new thread gets +0x58 = 1 and runs, and success needs
+    `FUN_005a1d5d` == 2.
+  - In the interpreter loop (`FUN_005a1f5b`), +0x58 makes opcode 7 (BranchGoto) fall
+    through, so a scan can't loop.
+  - Callers of `FUN_005099f7`: PreloadEntireSheepFile `FUN_004a7f85` (every function
+    of a script), CallSheep `FUN_004abf91`, and `FUN_00509c1e` (ExecCommand
+    `FUN_004ac0d4`, and `0x406821`).
+  - CallSheep and ExecCommand take kind 2 only when the first dword of the 8-byte
+    wait handle (the leading thunk arguments of waitable sysfuncs, record type 5) is
+    set; otherwise kind 1.
+  - So kind 2 belongs to the preloading machinery. The port doesn't preload
+    (PreloadSheep is a no-op), so it never needs kind 2.
 - Function-name `$` suffix convention handled in `FUN_004abf91` (truncates/normalizes
   names ending in `$`, matching gengine's Sheep function naming).
 
@@ -512,6 +587,65 @@ map and the anagram parser have their own sections below.
   0x5c..0x68: Aquarius, Pisces, Aries, Taurus, Gemini, Cancer, Leo, Virgo, Libra,
   Scorpio, Ophiuchus, Sagittarius, Capricorn.
 
+### MiniConsole (found 2026-12-03)
+
+Ported in `scripts/debug_console.gd`.
+
+- **Only the MiniConsole is in retail.** None of GAME.CFG's [Console] keys
+  ("Scrollback Lines", "Console Initial Lines", ...) or "Console Key" are in the exe.
+  The full scrollback console (gengine `ConsoleUI`) was a dev-build feature.
+- **Console sysfuncs have no code.** OpenConsole, CloseConsole, ToggleConsole,
+  ClearConsole, InsertConsole, HelpConsole, BindDebugKey and PrintString/Int/Float are
+  in the sysfunc table with an empty signature and a null thunk (e.g. the OpenConsole
+  record at 0x6f33d4). The Get/Set/Clear/ToggleDebugFlag sysfuncs do have code.
+- **Toggle, `FUN_004269db`.** This is a layer key handler that Ghidra didn't mark as a
+  function; the console object is its +0x4c, `mMiniConsole`.
+  - The key must equal the key table entry +0xf4 (UIKeyType_Console, index 11;
+    REGISTRY SPEC.TXT "Console Key" '`').
+  - The modifiers (`FUN_004999bf`: 0x08 Shift, 0x10 Ctrl, 0x20 Alt) must satisfy
+    `& 0x38 == 0x18`, i.e. Ctrl+Shift without Alt.
+  - The first press creates the console (0xdc bytes, `FUN_00463661`); later presses
+    show or hide it.
+- **Layout.** All keys are read from GAME.CFG [MiniConsole], with the exe defaults in
+  brackets:
+  - `FUN_0046383b`: "Console X Offset" (5) is a percent of the screen width, "Console Y
+    Offset" (5) a percent of the screen height, and "Console Width" (45) a percent of
+    the width. "Console Background" (minisnaky) is tiled unless "Console Transparent"
+    (no).
+  - Display line, `FUN_00462683`: "Display Font", "Display Border" (5), one text line.
+  - Command line, `FUN_00462c32`: "Command Font", "Command Caret Color" (0xffc8c8 BGR,
+    i.e. 200/200/255), "Command Border" (5), "Command Max History" (20). The history
+    index starts at -1.
+- **Keys, `FUN_00462f4e`.**
+  - Any modifier: the key goes to the edit box (`FUN_004871f9`).
+  - Enter runs the line (`FUN_00463044`) and Esc hides the console (vtable +0xd0).
+    PgUp/PgDn go to the edit box.
+  - Up/Down call `FUN_00462dc6(index ± 1)`, which clamps to the history and shows that
+    entry. The index resets to -1 when the console becomes visible.
+- **Execute, `FUN_00463044`.** An empty line does nothing. Otherwise:
+  1. `FUN_004ae3c5` tries the line as a location/time jump (below).
+  2. If it isn't one, the line runs through `FUN_00509bba("Console", text)`. That
+     compiles it as `` `Console`:N `` (`FUN_00509b23`, a global counter) and runs it as a
+     kind-1 call (`FUN_00509a88`). A failed compile only releases waiters.
+  3. History, newest first: when not browsing (index -1), the line is added unless it
+     equals the newest entry (`FUN_004367ad`), then the oldest entries past the max
+     are dropped. When browsing an older entry (index > 0), that entry moves to the
+     front; the edited text isn't stored. Browsing the newest entry (0) changes nothing.
+  4. The console hides.
+- **Jump, `FUN_004ae3c5`.**
+  - After leading spaces, a letter first parses a location then a timeblock; a digit
+    first parses a timeblock then a location.
+  - `FUN_004afb60` (location) copies 3 chars and looks them up in the location table
+    at 0x6f5f24 (`FUN_0052362c`). `FUN_004afbcf` (timeblock) copies 4 chars and looks
+    them up in the timeblock table at 0x6f5e94 (0x12 entries, entry 0 ""; `FUN_0052358e`).
+  - Each parser skips spaces, and at the end of the text returns id 0 without failing.
+    A failed lookup ends the parse, and the line goes to Sheep instead.
+  - Text after the second code is ignored.
+  - The jump queues a 0x2c action (`FUN_004a43d5`): location and time (`FUN_004af814`),
+    location only (`FUN_004af7c5`) or time only (`FUN_004af865`). The port runs
+    SetLocationTime / SetLocation / SetTime instead.
+- Not recovered: what the display line shows. The port shows the last command's result.
+
 ### Sidney Analyze map (found 2026-12-03)
 
 Ported in `scripts/sidney_map.gd`. `FUN_00635b1e` (earlier misread as a dev
@@ -864,6 +998,191 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
   Unload (`FUN_004b63e4`): empty. The other own slots (0x4b65a6..0x4b669a) forward
   layer calls to a child at +0x48.
 
+### Soundtracks (.STK) (found 2026-12-03)
+- Section loop `FUN_0051bf91`: "SOUND" → `FUN_0051c033`, "PRS" → `FUN_0051c063`,
+  "WAIT" → `FUN_0051c0e0`, then `FUN_0051c110` reads [SoundTrack] SoundType (an unknown
+  type → 4) and an optional [Restore] section.
+- Sound node reader `FUN_0051b52b`: Name (empty → no node; `FUN_0051c033` then adds
+  nothing), Volume (float), Repeat, Random (byte), Loop, StopMethod, FadeInMS, FadeOutMS,
+  3D; only with 3D: MinDist, MaxDist (default MinDist + 1; if MaxDist < MinDist then
+  MinDist × 3), X, Y, Z, Follow (model lookup `FUN_0050326d`); DeleteWhenDone.
+  Defaults (ctor `FUN_0051b0eb`): volume 100.0, random 100, MinDist 60, MaxDist 840.
+  StopMethod: 1 → fade out, 2 → immediate, anything else → play to end, except that Loop
+  turns play-to-end into immediate.
+- Wait node `FUN_0051ba55` (ctor `FUN_0051ba0e`): MinWaitMS, MaxWaitMS, Repeat, Random
+  (defaults 0 / 0 / 0 / 100). Node types: 1 sound, 3 PRS group.
+- PRS `FUN_0051c063`: the sound's Repeat is set to 0. It joins the last node if that is a
+  PRS group, else a new group (ctor `FUN_0051bb59`) is appended.
+- Sound start `FUN_0051b12a`: with FadeInMS < 1 it starts at full volume, else at 0 and
+  fades up (`FUN_005ae15b`). 3D sounds use the Follow model's position or X/Y/Z
+  (`FUN_005ae0c5`). Stop `FUN_0051b2ef`: method 1 with FadeOutMS > 0 fades
+  (`FUN_005ae15b`), method 1 without a fade or method 2 stops (`FUN_005ae0fa`), method 0
+  lets it play.
+- Save `FUN_0051c235` / load `FUN_0051c110`: [Restore] Version 1, MS, State, Stopping,
+  CurrentNode, CurrentSound (the PRS index, `FUN_0051bc7c` / `FUN_0051bc9b`),
+  CurrentSoundHandle. A loaded game resumes a soundtrack where it was.
+- The node update itself (vtables 0x69151c / 0x69154c; slots 0x51c432, 0x51c541,
+  0x51c572) has no Ghidra procedure, so playback timing follows gengine
+  `SoundtrackPlayer`.
+- Data: 269 .STK files, 760 nodes, 77 PRS groups. Typos the reader ignores: MisWaitMS,
+  MinDistWaitMS / MaxDistWaitMS. One node combines Loop=1 with Random=32
+  (LBYSNDTRKL2.STK; its sound Cafenoise isn't shipped).
+
+### Face eyes (found 2026-12-03)
+- [Eyes] table `FUN_0040d5dd`: `<bitmap> = AxB [, DownSampleOnly]`. The entry is
+  { A, B, upsample = !DownSampleOnly }; the lookup is `FUN_0040d400`. Every shipped eye is
+  `4x4, DownSampleOnly` (100x104 bitmaps).
+- Subpixel grid `FUN_004b1e85(bitmap, &AxB, upsample, 1)`: the cell size is W/A - 1 by
+  H/B - 1 (24x25). Cell (sx, sy) is the source region of (W - A) x (H - B) pixels
+  starting at (A-1-sx, B-1-sy), box-filtered down by A x B (two 2:1 passes for 4x4,
+  `FUN_00531dc0`), stored in a "SubSprite" grid.
+- Face keys `FUN_00454196` (eyes) and `FUN_004546a2` (eyelids/blinks), called from
+  `FUN_00453fdf`. Inherited from [DEFAULT]: Max Look Distance, Max Jitter Distance,
+  Eye Field Of View, Eye Short Field Of View (default 0.75 x FOV), Eye Separation (2.5),
+  Head Radius (4.0), Head Center Offset, Jitter Frequency (built-in 1000,4000), Blink
+  Frequency (built-in 5000,12000). Not inherited: Left/Right Eye Name/Offset/Bias,
+  Eyelids Name (default `<face>_EYELIDS`), Eyelids Offset, Eyelids Alpha Channel, Blink
+  Anims.
+- Eye position `FUN_0040d251(lookL, lookR, force)`: the bias plus the look offset,
+  clamped to +-Max Look Distance.
+- Placement `FUN_0040dbe6`: pixel = ftol(v), with 0.999 subtracted first when v < 0
+  (constant at 0x6659e4); subpixel = ftol((v - pixel) * A). `FUN_0040dd11` adds the
+  jitter (+0xfc / +0x100, whole subpixels) with carry and selects cell
+  (sub_x * w, sub_y * h). The cell is drawn at Eye Offset + pixel.
+- Jitter: `FUN_0040c94b(0)` rolls x = ftol(rand * (2 * max + 1)) - max (y alike) and
+  redraws if it changed; `FUN_0040c94b(1)` zeroes it. `FUN_0040c926(flag)` stores
+  "disabled" and zeroes the jitter when disabling. Update `FUN_0040d955`: when the
+  next-jitter time has passed, roll (unless disabled; not on the first pass) and set the
+  next time to now + `FUN_00410f89` (min + rand * (max - min) ms).
+- Sysfuncs (records at 0x6f141c / 0x6f1494 / 0x6f14e4 / 0x6f15bc):
+  DisableEyeJitter `FUN_0050a71a` → `FUN_004a88e0` → `FUN_0040c926(1)`;
+  EnableEyeJitter → `FUN_0040c926(0)`; EyeJitter → `FUN_0040c94b(0)`; Glance
+  `FUN_0050a7ce` → `FUN_004a8a2b` (actor must exist, -100 <= percent <= 100, ms > 0) →
+  `FUN_0040ca3d`: a face action (vtable 0x665980, type 4) with look
+  = -percent * Max Look Distance * 0.01 per eye, for ms. If the running action is already
+  a glance, its look is replaced and applied at once.
+- Eye textures are set by `FUN_0040d02f` (the eye sprite rects at Eye Offset with the
+  cell size).
+
+### Movie captions (found 2026-12-03)
+- Movie layer play `FUN_004d8021(name, ...)` (called from PlayFullScreenMovie paths
+  `FUN_004ad14b` and timeblock movies `FUN_004d510e` "Begin"/"End"): if captions are on
+  (`DAT_00706374`), it strips the extension, appends ".yak" (`PTR_DAT_006eee3c`), and if
+  the asset exists loads it as an animation (`FUN_0054d730(name, 2, 1)`) into +0x158.
+- When the movie starts (`FUN_004d8378`), the YAK is started (`FUN_0054d970(anim, 0, 0)`);
+  when it ends, it is stopped (the +0x158 compare at 0x4d850e).
+- Anim keyword table at 0x6eeef4 ([name, flags, creator] entries): SpeakerCaption →
+  `FUN_004a2072`: reads the end frame and the noun (`FUN_004d8a48`), duration =
+  end - frame + 1, node `FUN_004a1ef4` (vtable 0x67a89c). Its play slot sets the speaker's
+  caption font through the caption manager (`FUN_004450d6` / `FUN_00451b22` →
+  `FUN_004516cc`).
+- Bink headers: 205PEND.BIK 5483 frames at 30 fps, 207aend.bik 30 fps, day3-1.bik
+  28.9 fps. The movie YAKs are shorter than their movies at 30 fps (205PEND: 5186 frames).
+
+### Head turning and look-at (found 2026-12-03)
+- Sysfunc thunks: TurnHead 0x50adc8 -> `FUN_004a9b94(waiter, actor, x, y, ms)`: actor
+  exists, -101 < x, y < 101, ms > 0, then the actor's HeadTurn (actor+0x68)
+  `FUN_004b4c97`. Lookit thunks (0x50a8d0..0x50ab6e) push a quick flag (0 / 1 for
+  *Quick) and call LookitActor `FUN_004a8ce9`, LookitModel `FUN_004a8ef5`, LookitModelX
+  `FUN_004a8f97`, LookitNoun `FUN_004a91d3`, LookitPoint `FUN_004a9337` (target vtable
+  0x67afd0), LookitSceneModel `FUN_004a93ea`; all end in `FUN_004a94b5`: parse the spec
+  (`FUN_004a8df3`: e/E eyes, h/H head, b/B body, a/A eyes + head; stops at another
+  character), duration = ftol(seconds * 1000.0f) (0x666194), then
+  `FUN_00409b0d(eyes, head, body)` -> look controller (actor+0x70) `FUN_00415a76`
+  (mode per component: 1 look, 2 lock, 4 unlock; action type 8, vtable 0x665de8).
+  LookitCancel -> `FUN_00409b6b` -> `FUN_00415d9b` (stops a type-8 action).
+- CHARACTERS.TXT (`FUN_00454bc8`): HeadMeshIndex (default -1), HeadFOV (l, t, r, b),
+  HeadComfortableFOV (default CRect(0.75 * HeadFOV)).
+- HeadTurn (`FUN_004b438e`, "HeadTurn", vtable 0x67b430). Init `FUN_004b4554`: loads
+  "<model>TurnHeadL" / "TurnHeadR" / "TurnHeadUp" / "TurnHeadDown" (strings 0x67b464..),
+  measures each anim's head rotation frame 0 -> last (`FUN_004a39d7` yaw / `FUN_004a3a4f`
+  pitch, |angle| <= pi/2), limits = min(HeadFOV, anim angle), comfortable = min(
+  comfortable, limits), left/top stored negated; frames per radian = (frames - 1) /
+  angle.
+- Pose anims (`FUN_004a3631` / `FUN_004a3787` / `FUN_004a3ddb`): per mesh with transform
+  data, per frame delta = frame_k * inverse(frame_0) (row-vector 4x3, `FUN_00541270` is
+  this = this * arg; `FUN_00543a50` inverts). `FUN_004a3ac7` sets the target frame
+  (+0xb4, clamped), `FUN_004a3b9b` steps the current frame (+0xb8) toward it one frame
+  per frame time.
+- TurnHead `FUN_004b4c97`: yaw = x > 0 ? x * right * 0.01 : x * (-left) * -0.01 (consts
+  0x66597c / 0x67b4a4); pitch = y > 0 ? y * (-top) * 0.01 : y * bottom * -0.01; action
+  type 5 (vtable 0x67b498) holding ms; start `FUN_004b53a0` -> `FUN_004b5684` (fixed
+  angles, mode 2); end `FUN_004b52f6` -> `FUN_004b4e93` (mode 0, center).
+- Angles -> frames `FUN_004b56f6`: mode 1 (tracking) only takes a new angle that moved
+  >= 0.15 rad; yaw < 0 within -left -> TurnHeadL frame yaw * fpr (ftol), yaw > 0 within
+  right -> TurnHeadR; outside -> 0 for both axes; pitch likewise with Up (< 0) / Down.
+  `FUN_004b555c` / `FUN_004b55f0`: a slot on the other anim returns to 0 first.
+  `FUN_004b596f`: current angles = frame / fpr. Update `FUN_004b5415` per frame.
+- Look update (type-8 action, `FUN_0041607b`): eyes first (`FUN_0041641a` / non-quick
+  head looks `FUN_0041646c`: Eye Field Of View / Eye Short Field Of View via
+  `FUN_0040c3bb`, eye angles `FUN_0040c4ff`); if they can't reach, the head: target in
+  the body frame from the head (`FUN_00409601`: head mesh, else floor + WalkerHeight - 5;
+  rotate by -heading), yaw = atan2(x, z) (`FUN_0040aa92`), pitch = atan2(-y, z)
+  (`FUN_004162f2`); fits = `FUN_004b4b17` (yaw only); set = `FUN_004b50e9` (clamp
+  pitch, clamp yaw only when the body may turn; rect = HeadComfortableFOV unless quick).
+  Body turn (`FUN_004163a9`) when the body component is on, the actor idle (state 5)
+  and |yaw| > 0.1047 rad (6 degrees, 0x3dd67750 stored to 0x6fd110 at 0x416070).
+- Body turn, from the look update `FUN_0041607b`:
+  - The body may turn when the body component is in mode 1, the look owner's byte
+    +0x38 is 0, and the walker (actor+0x64) is in state 5 (+0x140 == 5, idle). That
+    flag is also passed to `FUN_004b50e9` as "body may turn", which clamps the head yaw.
+  - Order: the eyes (`FUN_0041641a` / `FUN_0041646c`) return early if they reach the
+    target. Then the head: `FUN_004b4b17` fits returns early. Only then the body.
+  - heading = `FUN_0040aa92` (atan2(dx, dz) from the walker position +0x110 to the
+    target), diff = heading - walker heading (+0x11c), wrapped to +-pi. If |diff| >
+    0.1047 (0x6fd110), `FUN_004163a9(position, heading)` -> `FUN_0041d29c`.
+  - `FUN_0041d29c` (only caller: the body turn) builds a walker request at the actor's
+    own position with the new heading (also 2.0f and 0.2618 = 15 degrees, purpose
+    unknown) and sends it to the walker, `FUN_0041d7c3`. So it's a turn in place.
+  - Lookit sysfuncs (`FUN_004a8ce9` -> `FUN_004a94b5`) take no waiter: a look never
+    blocks a wait block.
+- Eyes for a look (`FUN_0040c274` setup, `FUN_0040c3bb` reach test, `FUN_0040c4ff`
+  angles, `FUN_0040c642` look, `FUN_0040dec3` apply):
+  - Eye centers are (-+sep / 2, 0, sqrt(R^2 - (sep / 2)^2)) in head space, where sep is
+    FACES.TXT Eye Separation and R is Head Radius.
+  - Per eye: yaw = atan2(dx, dz), pitch = atan2(dy, dz), with |dz| raised to at least
+    1.5 R, and yaw clamped to +-pi/2 for targets behind.
+  - The eyes reach a target when both angles are within +-FOV / 2 (Eye Field Of View;
+    Eye Short Field Of View, default 0.75 x FOV, for non-quick looks with a head
+    component).
+  - look = -angle / (FOV / 2) x Max Look Distance, clamped. The left eye's value drives
+    the right eye texture and vice versa.
+- GAS: LOOKAT (node type 0x0c) `<target> [components="E"] [seconds=2]`, STOPLOOKAT
+  (0x12).
+
+### Location and actor name validation (found 2026-12-03)
+- Location lookup `FUN_004afb34` -> `FUN_0052362c` -> `FUN_00526c47` (case-insensitive
+  linear search, `FUN_005c3710`) over 84 char* codes at 0x6f5f24 ("non", "off", "bal",
+  ...). The found index is the location id; 0 ("non") and "not found" both count as
+  invalid.
+- Actor lookup `FUN_004af976` -> `FUN_00490eb4`:
+  - `FUN_004d8a48` turns the name into a noun id. "#n" gives n + 0x553. "NONE" (0x6ef250)
+    gives 0. Otherwise it does a case-insensitive binary search (`FUN_00526c90`) of
+    0x552 sorted nouns at 0x6ef254, and the noun id is index + 1. "LADY HOWARD" is an
+    alias for noun 0x293.
+  - `FUN_00490ee9` then finds the noun id among the 34 ints at 0x6eec9c (entry 0 = 0).
+    That index is the actor id: 33 actors, ABBE .. VAMPIRE_2, including
+    GABRIEL_DISGUISED, CAT, CHICKEN, DOG and GOAT.
+- Sysfuncs. Each returns 1 (error) on a bad name; int results are cleared to 0 first.
+  The game state is at `DAT_006ff838+0x444`:
+  - +0x38+0x40 is the actor location array; +0x60+0x10 is the current location and
+    +0x60+0x18 the last location.
+  - SetActorLocation `FUN_004a9774`: valid actor, and location "" or valid; "" stores 0
+    (offstage). SetActorOffstage `FUN_004a97be` = SetActorLocation(actor, "").
+  - IsActorAtLocation `FUN_004a8b65`: same checks. With location "", the result is
+    actor location != current location. IsActorOffstage `FUN_004a97d1` passes "", so
+    an actor placed in another location counts as offstage.
+  - IsCurrentLocation `FUN_004acc3b` / WasLastLocation `FUN_004acf29` compare the
+    location id.
+  - Get/SetEgoLocationCount `FUN_004a89b6` / `FUN_004a98d9` use +0x38+0xec, indexed
+    (timeblock + loc * 0x12). WasEgoEverInLocation `FUN_004a9edc` reads a byte per
+    location at +0x38+0x188c.
+  - SetLocation `FUN_004ae274` and SetLocationTime `FUN_004ae2a2` validate the location
+    (the latter also validates the time, `FUN_004afb4a`).
+  - SetActorOnMap `FUN_004a97e6` sets a per-actor byte at +0x38+200; setting it also
+    puts the actor offstage. IsActorOnMap `FUN_004a9834` reads that byte. No shipped
+    script uses either.
+
 ## Raw evidence files
 
 - `D:\tools\gk3-inspect-utf8.json` — REA inspect Evidence (layout, counts)
@@ -883,8 +1202,9 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
 
 ## Implications for the Godot port
 
-1. **Sheep VM**: implement `CallSheep` semantics with three call kinds (async / wait /
-   attach-or-start) and the `name$` function convention, mirroring `FUN_005a0e92`.
+1. **Sheep VM**: implement `CallSheep` semantics with the async and wait call kinds and
+   the `name$` function convention, mirroring `FUN_005a0e92`. (Kind 2, attach-or-start,
+   is the preload scan and isn't needed.)
    Your `scripts/interpreter.gd` currently loads scenes directly; Sheep function calls
    will need a per-instance thread model with wait/notify links.
 2. **Flags**: a fixed 187-bucket hash set with an `"Unknown"` sentinel; unknown names
@@ -894,8 +1214,8 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
    the pointer table, and duplicate sections are fatal in the original.
 4. **Score**: score lives behind the GameProgress singleton; score events are
    label-keyed and deduplicated (gengine `mScoreEvents`/`mScoreEventFlags`), max 965.
-5. **Console**: the dev console uses numeric command codes 5000-5999; not needed for
-   gameplay parity but useful for a debug overlay in Godot.
+5. **Console**: the earlier "commands 5000-5999" reading was wrong (that handler is
+   Sidney's Analyze screen). The retail console is the MiniConsole, see "MiniConsole".
 
 ## Toolchain
 

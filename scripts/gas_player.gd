@@ -11,6 +11,7 @@ class_name GK3GasPlayer
 #   distance(noun, other_noun) -> float           (< 0 if unknown; other "" = self)
 #   play_dialogue(yak, done) -> bool
 #   clear_flag(flag), set_location(location), set_idle(gas_name), load_gas(name)
+#   look_at(target, components, seconds) / stop_look_at()   (GAS LOOKAT / STOPLOOKAT)
 
 var owner_name := ""
 var start_animation := Callable()
@@ -21,6 +22,8 @@ var clear_flag := Callable()
 var set_location := Callable()
 var set_idle := Callable()
 var load_gas := Callable()
+var look_at := Callable()
+var stop_look_at := Callable()
 var rng := RandomNumberGenerator.new()
 
 var gas: GK3GasScript = null
@@ -197,6 +200,13 @@ func _execute(node: Dictionary) -> float:
 		"location":
 			if set_location.is_valid():
 				set_location.call(str(node.location))
+		"lookat":
+			# GK3.exe node type 0x0c. Assumed not to wait (the node holds no wait state).
+			if look_at.is_valid():
+				look_at.call(str(node.target), str(node.components), float(node.seconds))
+		"stoplookat":
+			if stop_look_at.is_valid():
+				stop_look_at.call()
 	return 0.0
 
 func _execute_anim(node: Dictionary) -> float:

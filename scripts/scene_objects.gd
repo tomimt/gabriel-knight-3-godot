@@ -18,6 +18,12 @@ var object_names := PackedStringArray()
 var _index_by_name := {}        # lower name -> object id
 var _states := {}               # object id -> { name, noun, verb, type, visible, interactive }
 var _triangles := {}            # object id -> PackedVector3Array (world space, 3 per tri)
+var _uvs := {}                  # object id -> PackedVector2Array (parallel to _triangles)
+var _tri_surfaces := {}         # object id -> PackedInt32Array (mesh surface per triangle)
+# (mesh surface index) -> Image or null: the surface's texture, magenta keyed to
+# alpha 0. Hit tests are transparent where it is (see _hit_test_passes).
+var surface_image := Callable()
+var _surface_images := {}
 var _boxes := {}                # lower name -> { node, aabb (world), noun, verb, visible }
 var _mask_image: Image
 var _undrawn := {}              # object id -> true (drawn by an overlay instead)
@@ -33,6 +39,9 @@ func setup(mesh: ArrayMesh, names: PackedStringArray) -> void:
 		_index_by_name[names[i].to_lower()] = i
 	_states.clear()
 	_triangles.clear()
+	_uvs.clear()
+	_tri_surfaces.clear()
+	_surface_images.clear()
 	_boxes.clear()
 	_undrawn.clear()
 	for s in mesh.get_surface_count():
@@ -40,17 +49,25 @@ func setup(mesh: ArrayMesh, names: PackedStringArray) -> void:
 		var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 		var colors: PackedColorArray = arrays[Mesh.ARRAY_COLOR] if arrays[Mesh.ARRAY_COLOR] != null else PackedColorArray()
 		var indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX]
+		var uv: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV] if arrays[Mesh.ARRAY_TEX_UV] != null else PackedVector2Array()
 		if colors.size() != verts.size():
 			continue
 		for t in range(0, indices.size() - 2, 3):
 			var id := object_id_from_color(colors[indices[t]])
 			if not _triangles.has(id):
 				_triangles[id] = PackedVector3Array()
+				_uvs[id] = PackedVector2Array()
+				_tri_surfaces[id] = PackedInt32Array()
 			var tris: PackedVector3Array = _triangles[id]
-			tris.append(verts[indices[t]])
-			tris.append(verts[indices[t + 1]])
-			tris.append(verts[indices[t + 2]])
+			var tri_uvs: PackedVector2Array = _uvs[id]
+			var surfs: PackedInt32Array = _tri_surfaces[id]
+			for k in 3:
+				tris.append(verts[indices[t + k]])
+				tri_uvs.append(uv[indices[t + k]] if uv.size() == verts.size() else Vector2.ZERO)
+			surfs.append(s)
 			_triangles[id] = tris
+			_uvs[id] = tri_uvs
+			_tri_surfaces[id] = surfs
 	var width := 256
 	var height := maxi(1, ceili(float(maxi(names.size(), 1)) / width))
 	_mask_image = Image.create(width, height, false, Image.FORMAT_R8)
@@ -229,11 +246,12 @@ func pick_any(origin: Vector3, direction: Vector3, max_t := INF, include_boxes :
 		if not bool(state.get("interactive", true)) or id >= object_names.size():
 			continue
 		var tris: PackedVector3Array = _triangles[id]
+		var hit_test := str(state.get("type", "")) == TYPE_HITTEST
 		for i in range(0, tris.size() - 2, 3):
 			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
 			if hit != null:
 				var t: float = (hit - origin).dot(direction) / direction.length_squared()
-				if t > 0.0 and t < best_t:
+				if t > 0.0 and t < best_t and (not hit_test or _hit_test_passes(id, i, hit)):
 					best_t = t
 					best = object_names[id]
 	return best
@@ -250,11 +268,12 @@ func pick(origin: Vector3, direction: Vector3, max_t := INF) -> Dictionary:
 		if not state.interactive or str(state.noun).is_empty() or not _triangles.has(id):
 			continue
 		var tris: PackedVector3Array = _triangles[id]
+		var hit_test := str(state.type) == TYPE_HITTEST
 		for i in range(0, tris.size(), 3):
 			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
 			if hit != null:
 				var t: float = (hit - origin).dot(direction) / direction.length_squared()
-				if t > 0.0 and t < best_t:
+				if t > 0.0 and t < best_t and (not hit_test or _hit_test_passes(id, i, hit)):
 					best_t = t
 					best = { "name": state.name, "noun": state.noun, "verb": state.verb, "t": t }
 	for key: String in _boxes:
@@ -274,3 +293,24 @@ func pick(origin: Vector3, direction: Vector3, max_t := INF) -> Dictionary:
 					best_t = t
 					best = { "name": key, "noun": box.noun, "verb": box.verb, "t": t }
 	return best
+
+# A hit-test polygon only counts where its texture is opaque: a ray through a
+# magenta (color-key) pixel goes on to what's behind (gengine BSP::RaycastPolygon).
+# CHU's four angel hit tests are the same quad stacked four times; each texture is
+# opaque over one angel only. `vert` is the triangle's first vertex index.
+func _hit_test_passes(id: int, vert: int, hit: Vector3) -> bool:
+	if not surface_image.is_valid() or not _tri_surfaces.has(id):
+		return true
+	var surface: int = (_tri_surfaces[id] as PackedInt32Array)[vert / 3]
+	if not _surface_images.has(surface):
+		_surface_images[surface] = surface_image.call(surface)
+	var img: Image = _surface_images[surface]
+	if img == null or img.get_width() == 0:
+		return true
+	var tris: PackedVector3Array = _triangles[id]
+	var uvs: PackedVector2Array = _uvs[id]
+	var bary := Geometry3D.get_triangle_barycentric_coords(hit, tris[vert], tris[vert + 1], tris[vert + 2])
+	var uv := uvs[vert] * bary.x + uvs[vert + 1] * bary.y + uvs[vert + 2] * bary.z
+	var x := posmod(int(floor(uv.x * img.get_width())), img.get_width())
+	var y := posmod(int(floor(uv.y * img.get_height())), img.get_height())
+	return img.get_pixel(x, y).a >= 0.5

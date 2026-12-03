@@ -24,7 +24,14 @@ class_name SheepVM
 #     leaves them on the stack).
 #   - A thread stopped from inside one of its own sysfunc calls is released once
 #     (gengine decrements the instance reference count twice).
-#   - Modulo by zero pushes 0 (gengine has undefined behavior).
+#
+# Opcode semantics follow GK3.exe's interpreter loop FUN_005a1f5b (opcodes 0x00-0x33):
+#   - Integer divide/modulo by zero and float divide by exactly 0.0 report
+#     "divide by zero error" and end the thread (FUN_005a1f45; result 4 -> thread
+#     state 3 -> FUN_005a1dce in FUN_005a1d5d).
+#   - 0x0C reports "internal fatal error" and ends the thread; any opcode above
+#     0x33 (including the compiler's breakpoint, 0x34) ends it too.
+#   - Float ==/!= compare exactly.
 #   - Yield parks the thread until the next tick() (gengine never resumes it).
 
 signal thread_started(thread_id: int, name: String)
@@ -43,7 +50,7 @@ enum Op {
 	BEGIN_WAIT = 0x09,
 	END_WAIT = 0x0A,
 	RETURN_V = 0x0B,
-	# 0x0C unused (deprecated "Export" per gengine notes)
+	INTERNAL_ERROR = 0x0C,  # FUN_005a1f5b: "internal fatal error", ends the thread
 	STORE_I = 0x0D,
 	STORE_F = 0x0E,
 	STORE_S = 0x0F,
@@ -563,8 +570,10 @@ func _continue_execution(thread: SheepThread) -> void:
 
 		var stop_reading := false
 		match op:
-			Op.SITN_SPIN, Op.DEBUG_BREAKPOINT:
+			Op.SITN_SPIN:
 				pass
+			Op.INTERNAL_ERROR:
+				_fail_thread(thread, "internal fatal error")
 			Op.YIELD:
 				thread.yielded = true
 				_yielded.append(thread)
@@ -635,11 +644,17 @@ func _continue_execution(thread: SheepThread) -> void:
 			Op.ADD_I, Op.SUB_I, Op.MUL_I, Op.DIV_I, Op.MOD, Op.AND, Op.OR, Op.EQ_I, Op.NE_I, Op.GT_I, Op.LT_I, Op.GE_I, Op.LE_I:
 				var b := _pop(thread).int_value
 				var a := _pop(thread).int_value
-				_push(thread, SheepValue.make_int(_int_binary(op, a, b)))
+				if b == 0 and (op == Op.DIV_I or op == Op.MOD):
+					_fail_thread(thread, "divide by zero error")
+				else:
+					_push(thread, SheepValue.make_int(_int_binary(op, a, b)))
 			Op.ADD_F, Op.SUB_F, Op.MUL_F, Op.DIV_F:
 				var b := _pop(thread).float_value
 				var a := _pop(thread).float_value
-				_push(thread, SheepValue.make_float(_float_binary(op, a, b)))
+				if op == Op.DIV_F and b == 0.0:
+					_fail_thread(thread, "divide by zero error")
+				else:
+					_push(thread, SheepValue.make_float(_float_binary(op, a, b)))
 			Op.EQ_F, Op.NE_F, Op.GT_F, Op.LT_F, Op.GE_F, Op.LE_F:
 				var b := _pop(thread).float_value
 				var a := _pop(thread).float_value
@@ -662,7 +677,8 @@ func _continue_execution(thread: SheepThread) -> void:
 				v.int_value = int(v.float_value)
 				v.type = VAL_INT
 			_:
-				push_warning("SheepVM: unknown instruction 0x%02x at %d in %s" % [op, op_pc, thread.get_name()])
+				# FUN_005a1f5b default: result 4, the thread ends with an error.
+				_fail_thread(thread, "unknown instruction 0x%02x at %d" % [op, op_pc])
 
 		if stop_reading or not thread.running:
 			break
@@ -677,6 +693,11 @@ func _continue_execution(thread: SheepThread) -> void:
 		push_warning("SheepVM: %s stopped in an unexpected state" % thread.get_name())
 
 	current_thread = prev_thread
+
+# An execution error: the thread ends (GK3.exe thread state 3).
+func _fail_thread(thread: SheepThread, message: String) -> void:
+	push_error("SheepVM: %s in %s" % [message, thread.get_name()])
+	thread.running = false
 
 func _call_sys_func(thread: SheepThread, sys_import: Dictionary) -> Variant:
 	var func_name := String(sys_import.get("name", ""))
@@ -720,15 +741,9 @@ func _int_binary(op: int, a: int, b: int) -> int:
 		Op.SUB_I: return _wrap32(a - b)
 		Op.MUL_I: return _wrap32(a * b)
 		Op.DIV_I:
-			if b == 0:
-				push_warning("SheepVM: integer divide by zero")
-				return 0
-			return _wrap32(a / b)
+			return _wrap32(a / b) if b != 0 else 0
 		Op.MOD:
-			if b == 0:
-				push_warning("SheepVM: modulo by zero")
-				return 0
-			return a % b
+			return a % b if b != 0 else 0
 		Op.AND: return 1 if (a != 0 and b != 0) else 0
 		Op.OR: return 1 if (a != 0 or b != 0) else 0
 		Op.EQ_I: return 1 if a == b else 0
@@ -745,16 +760,13 @@ func _float_binary(op: int, a: float, b: float) -> float:
 		Op.SUB_F: return a - b
 		Op.MUL_F: return a * b
 		Op.DIV_F:
-			if absf(b) <= FLOAT_EPSILON:
-				push_warning("SheepVM: float divide by zero")
-				return 0.0
-			return a / b
+			return a / b if b != 0.0 else 0.0
 	return 0.0
 
 func _float_compare(op: int, a: float, b: float) -> bool:
 	match op:
-		Op.EQ_F: return absf(a - b) <= FLOAT_EPSILON
-		Op.NE_F: return absf(a - b) > FLOAT_EPSILON
+		Op.EQ_F: return a == b   # FUN_005a1f5b: exact
+		Op.NE_F: return a != b
 		Op.GT_F: return a > b
 		Op.LT_F: return a < b
 		Op.GE_F: return a >= b
