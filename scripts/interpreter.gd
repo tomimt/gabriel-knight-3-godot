@@ -124,6 +124,17 @@ var _fidgets_by_model = {}       # model key -> GK3FidgetController
 var _gas_cache = {}
 # BSP objects + props/actors of the current scene (visibility, picking, collision).
 var scene_objects: GK3SceneObjects = null
+# The scene's puzzle class (SIF custom=; GK3CustomScene) and its kind.
+var custom_scene: GK3CustomScene = null
+var current_custom_kind := ""
+var scene_triggers: Array = []   # SIF [TRIGGERS]: { noun, rect } on the X/Z plane
+var _laser_heads: Variant = null   # GK3.exe CS2 head table, read once
+var _chess_board: Variant = null   # GK3.exe TE1 board table, read once
+var _bridge_squares: Variant = null   # GK3.exe TE5 square positions, read once
+var _pendulum_config: Variant = null  # TE3 PENDULUM.TXT, read once
+var _entity_nodes := {}               # lower model name -> SceneEntities node (custom scenes)
+var _dirty_model_geometry := {}       # models moved without updating their picking geometry
+var _actors_without_floor_snap := {}  # UPPER noun -> true: walks keep the actor's height (TE6 Asmodeus)
 # SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
 var scene_positions = {}
 # Non-ego actors by UPPER noun -> Node3D under BSPPreview (GK3 world space).
@@ -404,8 +415,15 @@ func _handle_scene_left_click() -> void:
 		if game_hud != null:
 			game_hud.show_interaction_prompt("Busy: %s" % GK3ActionManager.describe(scene_logic.actions.current_action))
 		return
+	# Models a custom scene moved this frame get their picking geometry now.
+	_refresh_dirty_model_geometry()
 	# Objects first (GK3: click an object -> verb bar, click the floor -> walk).
 	var picked = _pick_scene_object(ray_origin, ray_end - ray_origin, result)
+	# GK3.exe: the scene's custom class sees the click first (vtable +0x110).
+	if custom_scene != null:
+		var clicked_name = str(picked.name) if not picked.is_empty() else _scene_object_name_under_ray(ray_origin, ray_end - ray_origin)
+		if custom_scene.on_click(clicked_name):
+			return
 	if not picked.is_empty():
 		print("Picked %s (noun %s, verb %s)" % [picked.name, picked.noun, picked.verb])
 		_interact_with_object(str(picked.noun), str(picked.verb), str(picked.name))
@@ -437,6 +455,16 @@ func _pick_scene_object(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary
 		max_t = (solid_hit.position - ray_origin).dot(ray) / ray.length_squared() + 0.01
 	var to_world = bsp_node.global_transform.affine_inverse()
 	return scene_objects.pick(to_world * ray_origin, to_world.basis * ray, max_t)
+
+# Name of the visible BSP object under a preview-space ray ("" if none).
+func _scene_object_name_under_ray(ray_origin: Vector3, ray: Vector3) -> String:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if scene_objects == null or bsp_node == null:
+		return ""
+	var to_world = bsp_node.global_transform.affine_inverse()
+	# TE5's stepping squares are noun-less props (GK3BridgeScene.on_click).
+	var include_props = custom_scene != null and (custom_scene is GK3BridgeScene or custom_scene is GK3CircleScene)
+	return scene_objects.pick_any(to_world * ray_origin, to_world.basis * ray, INF, include_props)
 
 func _mark_debug_overlay(node: Node) -> void:
 	if node == null:
@@ -897,6 +925,9 @@ func _process(delta: float) -> void:
 		if gps != null and gps.visible:
 			gps.set_ego_position(_player_world_feet())
 	_update_blinks(delta)
+	if custom_scene != null:
+		custom_scene.advance(delta)
+	_check_scene_triggers()
 	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
 	if action_bar != null and action_bar.is_showing() and scene_logic != null and scene_logic.actions.is_action_playing():
 		action_bar.hide_bar(false)
@@ -1525,6 +1556,8 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 		print("Playable scene active: %s -> %s" % [scene_asset_name, scene_bsp_name if scene_bsp_name != "" else "<fallback BSP>"])
 		var selected_room_camera = _select_initial_room_camera(general_info, timeblock_info)
 		proxy_rotation_pivot = _transform_to_preview_space(selected_room_camera.get("pos", Vector3.ZERO))
+		current_custom_kind = str(timeblock_info.get("custom", general_info.get("custom", "")))
+		scene_triggers = general_info.get("triggers", []) + timeblock_info.get("triggers", [])
 		_apply_scene_object_states(general_info, timeblock_info)
 		_instantiate_sif_entities(general_info, timeblock_info)
 		_apply_initial_scene_camera(general_info, timeblock_info)
@@ -3575,7 +3608,7 @@ func _update_npc_walks(delta: float) -> void:
 				node.rotation.y = lerp_angle(node.rotation.y, atan2(to.x, to.z), clamp(10.0 * delta, 0.0, 1.0))
 				step = 0.0
 		var floor_y = _raycast_floor_height(node.position.x, node.position.z, node.position.y + FLOOR_SNAP_ABOVE)
-		if floor_y != null:
+		if floor_y != null and not _actors_without_floor_snap.has(str(key).to_upper()):
 			node.position.y = floor_y
 		if points.is_empty():
 			_npc_walks.erase(key)
@@ -4043,6 +4076,10 @@ func _show_death_screen() -> void:
 	if get_node_or_null("DeathScreen") != null:
 		return
 	_play_sound("TEMPLEDEATHTAG.WAV")
+	# GK3.exe FUN_004d5b85 (death layer shown): the scene class gets "restart"
+	# (no callback). Only Bridge/Chess/Circle handle that name.
+	if custom_scene != null and custom_scene.kind.to_lower() in ["bridge", "chess", "circle"]:
+		custom_scene.scene_function("restart", Callable())
 	var location = str(scene_logic.progress.get_location()) if scene_logic != null and scene_logic.progress != null else current_scene_key
 	_image_screen("DeathScreen", "DEATHSCREEN", [
 		{ "prefix": "DS_RTRY", "x": -98, "callback": func() -> void:
@@ -5068,6 +5105,7 @@ func _capture_scene_state() -> Dictionary:
 		"scene_override": str(_scene_override.get("name", "")),
 		"gps": is_gps_on(),   # gengine GPSOverlay::OnPersist
 		"camera_bounds": { "enabled": camera_bounds_enabled, "blocks": _camera_block_models.keys() },   # GameCamera::OnPersist
+		"custom": custom_scene.get_state() if custom_scene != null else {},   # the custom class's persisted fields
 	}
 
 # gengine SaveManager::LoadInternal: restore progress, (timeblock card if saved
@@ -5232,6 +5270,8 @@ func _apply_scene_state(scene: Dictionary) -> void:
 		controller.active = ""
 		if str(f.active) != "":
 			controller.start(str(f.active))
+	if custom_scene != null:
+		custom_scene.set_state(scene.get("custom", {}))
 	var cam: Dictionary = scene.get("camera", {})
 	var camera_node = get_node_or_null("Camera3D") as Camera3D
 	if camera_node != null and not cam.is_empty():
@@ -5301,10 +5341,13 @@ func _walker_obstacles(noun: String) -> PackedVector3Array:
 	return out
 
 # Sheep CallSceneFunction and each scene's "init" (gengine SceneFunctions: keyed
-# "<location>-<name>"). The init ones are gengine's own data workarounds; the
-# puzzle mechanisms (CS2 lasers, CHU angels, TE1 chessboard, TE3 pendulum, TE5
-# bridge, TE6 demon fight) and the GPS overlay are not implemented yet.
+# "<location>-<name>"). In GK3.exe CallSceneFunction goes to the scene's SIF
+# custom= class (GK3CustomScene); the "init" keys are gengine's own data
+# workarounds, and the GPS keys stand in for the GPS overlay's own hooks.
 func _on_scene_function(function_name: String, done: Callable, location_override := "") -> void:
+	if custom_scene != null and location_override == "" and custom_scene.kind.to_lower() in ["angels", "laser", "chess", "bridge", "circle", "holy"]:
+		custom_scene.scene_function(function_name, done)
+		return
 	var location = location_override if location_override != "" else (str(scene_logic.progress.get_location()) if scene_logic != null and scene_logic.progress != null else current_scene_key)
 	var key = ("%s-%s" % [location, function_name]).to_lower()
 	var timeblock = start_timeblock.to_upper()
@@ -5341,11 +5384,228 @@ func _on_scene_function(function_name: String, done: Callable, location_override
 			show_gps(location)
 		"ler-off", "mcf-off", "bec-off":
 			hide_gps()
-		_:
-			if key.begins_with("cs2-") or key.begins_with("chu-") or key.begins_with("te1-") or key in ["te3-init", "te5-init", "te6-init"]:
-				push_warning("Scene mechanism %s is not implemented yet" % key)
 	if done.is_valid():
 		done.call()
+
+# gengine Scene::Update: with no action playing, the ego standing inside a
+# trigger rect runs <noun>:WALK. Walker::FindEarliestPathNodeInsideActiveTriggerRegion
+# stops a free walk where it enters a trigger with a WALK action; stopping the
+# walk when the action starts has the same effect.
+func _check_scene_triggers() -> void:
+	if scene_triggers.is_empty() or player_body == null or not is_instance_valid(player_body):
+		return
+	if scene_logic == null or not scene_logic.is_ready() or scene_logic.actions.is_action_playing() or changing_timeblock:
+		return
+	var feet = _player_world_feet()
+	var xz = Vector2(feet.x, feet.z)
+	for trigger in scene_triggers:
+		if (trigger.rect as Rect2).has_point(xz) and scene_logic.actions.has_action(str(trigger.noun), "WALK"):
+			if scene_logic.actions.execute_action(str(trigger.noun), "WALK"):
+				player_body.stop_walking()
+			return
+
+# Creates the SIF custom= class for the scene just loaded (GK3.exe
+# FUN_0050fad5 picks the class; its load handler runs once the models exist).
+func _create_custom_scene() -> void:
+	if custom_scene != null:
+		custom_scene.close()
+	custom_scene = null
+	_entity_nodes.clear()
+	_dirty_model_geometry.clear()
+	_actors_without_floor_snap.clear()
+	if current_custom_kind == "":
+		return
+	var progress = scene_logic.progress
+	if current_custom_kind.to_lower() == "laser":
+		if _laser_heads == null:
+			_laser_heads = GK3ExeTables.load_laser_heads(scene_logic.exe_path)
+		var laser = GK3LaserScene.new(_laser_heads)
+		laser.set_model_transform = _set_world_model_transform
+		laser.cast_ray = _custom_scene_ray
+		laser.set_flag = func(flag: String, on: bool) -> void:
+			if on:
+				progress.set_flag(flag)
+			else:
+				progress.clear_flag(flag)
+		laser.kind = current_custom_kind
+		custom_scene = laser
+	elif current_custom_kind.to_lower() == "chess":
+		if _chess_board == null:
+			_chess_board = GK3ExeTables.load_chess_board(scene_logic.exe_path)
+		var chess = GK3ChessScene.new(_chess_board)
+		chess.set_scene_texture = func(model_name: String, texture: String) -> void: _on_scene_texture("", model_name, texture)
+		chess.set_flag = func(flag: String, on: bool) -> void:
+			if on:
+				progress.set_flag(flag)
+			else:
+				progress.clear_flag(flag)
+		chess.execute_action = func(noun: String, verb: String) -> void: scene_logic.actions.execute_action(noun, verb)
+		chess.kind = current_custom_kind
+		custom_scene = chess
+	elif current_custom_kind.to_lower() == "bridge":
+		if _bridge_squares == null:
+			_bridge_squares = GK3ExeTables.load_bridge_squares(scene_logic.exe_path)
+		var bridge = GK3BridgeScene.new(_bridge_squares)
+		bridge.set_model_transform = _set_world_model_transform
+		bridge.set_flag = func(flag: String, on: bool) -> void:
+			if on:
+				progress.set_flag(flag)
+			else:
+				progress.clear_flag(flag)
+		bridge.ego_position = func() -> Variant:
+			return _player_world_feet() if player_body != null and is_instance_valid(player_body) else null
+		bridge.position_of = func(position_name: String) -> Variant:
+			var entry = scene_positions.get(_normalize_position_label(position_name), {})
+			return entry.get("pos") if entry is Dictionary and entry.get("pos") is Vector3 else null
+		bridge.kind = current_custom_kind
+		custom_scene = bridge
+	elif current_custom_kind.to_lower() == "circle":
+		if _pendulum_config == null:
+			var text = asset_loader.read_asset(current_result_data, "PENDULUM.TXT").get_string_from_ascii() if asset_loader != null else ""
+			_pendulum_config = GK3CircleScene.parse_config(text)
+			if (_pendulum_config as Dictionary).is_empty():
+				push_warning("TE3: PENDULUM.TXT not found; the ring and pendulum stay still")
+		var circle = GK3CircleScene.new(_pendulum_config)
+		# The ring moves every frame: transforms only; picking geometry is
+		# refreshed when a click needs it (_refresh_dirty_model_geometry).
+		circle.set_model_transform = func(model_name: String, xf: Transform3D) -> void: _set_world_model_transform(model_name, xf, false)
+		circle.set_flag = func(flag: String, on: bool) -> void:
+			if on:
+				progress.set_flag(flag)
+			else:
+				progress.clear_flag(flag)
+		circle.ego_position = func() -> Variant:
+			return _player_world_feet() if player_body != null and is_instance_valid(player_body) else null
+		circle.position_of = func(position_name: String) -> Variant:
+			var entry = scene_positions.get(_normalize_position_label(position_name), {})
+			return entry.get("pos") if entry is Dictionary and entry.get("pos") is Vector3 else null
+		circle.rotate_ego = _rotate_ego_about_world_y
+		circle.place_ego = _place_ego_world
+		circle.model_center = func(model_name: String) -> Variant:
+			_refresh_dirty_model_geometry()
+			var box = scene_objects.get_world_aabb(model_name) if scene_objects != null else AABB()
+			return box.get_center() if box.size != Vector3.ZERO else null
+		circle.kind = current_custom_kind
+		custom_scene = circle
+	elif current_custom_kind.to_lower() == "holy":
+		var holy = GK3HolyScene.new()
+		holy.set_flag = func(flag: String, on: bool) -> void:
+			if on:
+				progress.set_flag(flag)
+			else:
+				progress.clear_flag(flag)
+		holy.set_actor_floor_snap = func(noun: String, snap: bool) -> void:
+			if snap:
+				_actors_without_floor_snap.erase(noun.to_upper())
+			else:
+				_actors_without_floor_snap[noun.to_upper()] = true
+		holy.kind = current_custom_kind
+		custom_scene = holy
+	else:
+		custom_scene = GK3CustomScene.create(current_custom_kind)
+	custom_scene.run_sheep = func(source: String, done: Callable) -> void:
+		var script = scene_logic.compiler.compile("{ %s }" % source, "custom scene %s" % current_custom_kind)
+		scene_logic.api.vm.execute(script, "", done, scene_logic.api.top_layer_tag)
+	custom_scene.set_model_visible = func(model_name: String, on: bool) -> void:
+		if scene_objects != null:
+			scene_objects.set_model_visible(model_name, on)
+		# A texture-swapped BSP object is drawn by its overlay (_on_scene_texture).
+		var bsp = get_node_or_null("BSPPreview")
+		var overlay = bsp.get_node_or_null("STex_" + model_name.to_lower()) if bsp != null else null
+		if overlay != null:
+			overlay.visible = on
+	custom_scene.get_nv_count = func(noun: String, verb: String) -> int: return int(progress.get_noun_verb_count(noun, verb))
+	custom_scene.set_nv_count = func(noun: String, verb: String, count: int) -> void: progress.set_noun_verb_count(noun, verb, count)
+	custom_scene.inc_nv_count = func(noun: String, verb: String) -> void: progress.inc_noun_verb_count(noun, verb)
+	custom_scene.ego_noun = func() -> String: return ego_noun
+	custom_scene.get_var = func(var_name: String) -> int: return int(progress.get_game_variable(var_name))
+	custom_scene.set_var = func(var_name: String, value: int) -> void: progress.set_game_variable(var_name, value)
+	custom_scene.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
+	custom_scene.scene_loaded()
+
+# Places a scene model (GK3 world space; the exe's model matrix) and keeps its
+# picking geometry in step.
+func _set_world_model_transform(model_name: String, xf: Transform3D, update_geometry := true) -> void:
+	var key = model_name.to_lower()
+	var node = _entity_nodes.get(key)
+	if node == null or not is_instance_valid(node):
+		node = null
+		var world_root = get_node_or_null("BSPPreview/SceneEntities")
+		if world_root == null:
+			return
+		for child in world_root.get_children():
+			if str(child.get_meta("model_name", "")).to_lower() == key:
+				node = child
+				_entity_nodes[key] = child
+				break
+		if node == null:
+			return
+	node.transform = xf
+	if update_geometry:
+		_update_model_geometry(key, node)
+	else:
+		_dirty_model_geometry[key] = node
+
+func _update_model_geometry(model_name: String, node: Node3D) -> void:
+	_dirty_model_geometry.erase(model_name)
+	var mesh_instance = node.get_node_or_null("Mesh") as MeshInstance3D
+	if mesh_instance != null and scene_objects != null:
+		scene_objects.set_box_geometry(model_name, _world_aabb(mesh_instance), _world_faces(mesh_instance))
+
+func _refresh_dirty_model_geometry() -> void:
+	for key in _dirty_model_geometry.keys():
+		var node = _dirty_model_geometry[key]
+		if node != null and is_instance_valid(node):
+			_update_model_geometry(key, node)
+	_dirty_model_geometry.clear()
+
+# TE3: Gabriel rides the ring (GK3CircleScene). GK3 headings grow with the
+# same rotation, and the player's yaw is -heading.
+func _rotate_ego_about_world_y(angle: float) -> void:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if player_body == null or not is_instance_valid(player_body) or bsp_node == null:
+		return
+	var feet = Basis(Vector3.UP, angle) * _player_world_feet()
+	player_body.position = bsp_node.transform * feet + Vector3(0.0, player_body.ground_offset, 0.0)
+	player_body.rotation.y -= angle
+	_notify_animated_actor_moved(ego_model_name)
+
+func _place_ego_world(world_position: Vector3, heading_radians: float) -> void:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if player_body == null or not is_instance_valid(player_body) or bsp_node == null:
+		return
+	if player_body.has_method("stop_walking"):
+		player_body.stop_walking()
+	player_body.position = bsp_node.transform * world_position + Vector3(0.0, player_body.ground_offset, 0.0)
+	_set_player_heading(rad_to_deg(heading_radians))
+	_notify_animated_actor_moved(ego_model_name)
+
+# Distance along a GK3-world ray to the BSP (and the player) or the first of
+# `models` (other than `ignore`); the full length if nothing is hit
+# (GK3.exe FUN_004c349c: BSP ray FUN_00548350, model rays FUN_00547c60).
+func _custom_scene_ray(from: Vector3, to: Vector3, models: Array, ignore: String) -> float:
+	var dist = from.distance_to(to)
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node != null:
+		var a = bsp_node.transform * from
+		var b = bsp_node.transform * to
+		var query = PhysicsRayQueryParameters3D.create(a, b)
+		query.collision_mask = 1
+		var hit = get_world_3d().direct_space_state.intersect_ray(query)
+		if not hit.is_empty():
+			dist = minf(dist, from.distance_to(bsp_node.transform.affine_inverse() * hit.position))
+	if scene_objects != null:
+		var dir = (to - from).normalized()
+		for model_name in models:
+			if str(model_name).nocasecmp_to(ignore) == 0 or not scene_objects.is_visible(str(model_name)):
+				continue
+			var box: Dictionary = scene_objects._boxes.get(str(model_name).to_lower(), {})
+			var tris: PackedVector3Array = box.get("faces", PackedVector3Array())
+			for i in range(0, tris.size() - 2, 3):
+				var p: Variant = Geometry3D.ray_intersects_triangle(from, dir, tris[i], tris[i + 1], tris[i + 2])
+				if p != null:
+					dist = minf(dist, from.distance_to(p))
+	return dist
 
 # gengine FaceController blinks: every Blink Frequency (ms, FACES.TXT, default
 # section as fallback) an actor plays one of its Blink Anims (weighted).
@@ -6352,6 +6612,8 @@ func _enter_scene_logic(result_data: Dictionary, report: Label, location_key: St
 	var loaded_sets = scene_logic.actions.get_loaded_action_sets()
 	# gengine Scene::Init runs SceneFunctions "Init" before SCENE:ENTER.
 	_on_scene_function("Init", Callable(), location_key)
+	# GK3.exe: the SIF custom= class sets itself up when the scene loads.
+	_create_custom_scene()
 	if not _pending_restore.is_empty():
 		# Loading a save: no location count / SCENE:ENTER (gengine LoadScene(..., false)).
 		_apply_pending_restore()

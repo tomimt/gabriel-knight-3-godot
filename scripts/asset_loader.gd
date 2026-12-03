@@ -353,7 +353,7 @@ var sif_condition_evaluator := Callable()
 # whose condition is false are skipped, so later met [GENERAL] blocks override
 # earlier ones (e.g. scene=r25_m at 110A). [ACTIONS] lines list NVC files.
 func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "inspect_cameras": [], "conversations": [], "default_room_camera": "", "actions": []}
+	var result = {"ok": false, "scene": "", "ambient": [], "actors": [], "models": [], "positions": {}, "cameras": [], "room_cameras": [], "inspect_cameras": [], "conversations": [], "default_room_camera": "", "actions": [], "triggers": []}
 	if data.is_empty():
 		return result
 
@@ -448,6 +448,15 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 				result["room_cameras"].append(room_camera)
 				if room_camera["default"]:
 					result["default_room_camera"] = room_camera_name
+		elif section == "triggers":
+			# noun=<noun>, rect={x1, z1, x2, z2}: the ego standing in the X/Z rect runs
+			# <noun>:WALK (gengine SceneInitFile [TRIGGERS], Scene::Update).
+			var trigger_record = _parse_gk3_sif_record(line)
+			var nums = str(trigger_record.get("rect", "")).replace("{", "").replace("}", "").split(",")
+			if trigger_record.has("noun") and nums.size() >= 4:
+				var a = Vector2(nums[0].strip_edges().to_float(), nums[1].strip_edges().to_float())
+				var b = Vector2(nums[2].strip_edges().to_float(), nums[3].strip_edges().to_float())
+				result["triggers"].append({"noun": str(trigger_record.noun), "rect": Rect2(a.min(b), (b - a).abs())})
 		elif section == "ambient":
 			var ambient_name = line.split("=", false, 1)[0].strip_edges()
 			if ambient_name != "":
@@ -485,6 +494,10 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 					if not result.has("camera_bounds"):
 						result["camera_bounds"] = []
 					result["camera_bounds"].append(bounds_model)
+			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "custom":
+				# custom=<kind>: the scene's puzzle class (GK3.exe FUN_0050fad5: Bridge,
+				# Chess, Circle, CoordinateDevice, Laser, Angels, Holy, Langolier).
+				result["custom"] = _strip_gk3_sif_quotes(line.substr(separator2 + 1).strip_edges())
 			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "boundary":
 				# boundary=<texture>, size={w, h}, offset={x, z}: the walker boundary map
 				# laid over the X/Z plane (gengine SceneInitFile [GENERAL] "boundary").

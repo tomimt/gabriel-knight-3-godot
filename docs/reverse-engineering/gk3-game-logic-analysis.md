@@ -649,6 +649,221 @@ Ported in `scripts/sidney_anagram.gd`. Open `FUN_006238f2`, timer messages
 - ERASE (`FUN_0062507b`): rows 3-5 clear, the last word goes back, words reappear
   (`FUN_00625e57`). EXIT closes the parser and shows the text window again.
 
+### Scene custom classes: CS2 lasers, CHU angels (found 2026-12-03)
+
+- SIF `[GENERAL] custom=<kind>` picks the scene class (`FUN_0050fad5`, stored at scene
+  +0x134): CoordinateDevice 4, Circle 3 (TE3), Chess 2 (TE1), Laser 7 (CS2), Bridge 1
+  (TE5), Angels 8 (CHU), Holy 9 (TE6), Langolier 10. Each kind is a Scene subclass;
+  vtables: Angels 0x6663f4, Bridge 0x668afc, Chess 0x673d74, Circle 0x673fcc, Holy
+  0x67b4d4, Laser 0x67c218 (the scene-function handler is at +0xe8 in each). Many of
+  their methods are only reached through the vtable; Ghidra needs them seeded
+  (`D:	ools\gk3-seeds.tsv`).
+- Sheep `CallSceneFunction(name)` calls the class's handler with the name and the Sheep
+  callback; the base handler (`FUN_00500fcd`) just runs the callback. There is no
+  "init" scene function in the exe (that is gengine's). TE3, TE5 and TE6 Sheep never
+  call CallSceneFunction: those classes run on their own.
+- Game variables are a fixed name table at 0x6eebc0 (index n at +4n, values in the game
+  state from +0x18c0): e.g. 16 LSRState, 32-39 Te1*, 40-44 Cs2Head1-5, 45 InitHeads.
+
+CHU, Angels (`FUN_0041ea31` handler):
+- Load (`FUN_0041e97a`): no dot (+0xec = 0), no lines (+0xe8 = 0), first-dot line
+  armed (+0xf1), solved line not spoken (+0xf2), a timer.
+- Handled only while the callback is null or (lines != 0x158 and
+  NounVerbCount(FOUR_ANGELS, TRACE) == 0); otherwise the callback runs.
+- `Angel<n>` (strnicmp 5; n = name[5] - '0'): with no dot, ERASE count = 1,
+  chu_laserdot0<n> shown, current = n; the first dot of the visit plays 18P1F0M021 if
+  the ego is Grace (actor id 0x211; Gabriel is 0x1fb), then the callback. Otherwise the
+  old dot hides and dot n shows; a new pair draws chu_laser0<k> with k from the sum
+  (2-3 counts as 2): 2→3, 3→2, 4→5, 5→1, 6→6, 7→4, and sets bit 2 << sum.
+- `FUN_0041eda3`: lines == 0x158 (the square): 5000 ms timer, the first time 18L9M0MZ81
+  (Gabriel) / 18P9M0MCE1 (Grace) with no wait, IncNounVerbCount(FOUR_ANGELS, TRACE); the
+  timer erases and runs the callback. lines == 0x1f8 (all six): 18L9M0MZ82 / 18P9M0MTB1,
+  then erase + callback (the +0xf0 guard is never set). Else current = n, callback.
+- `Erase` (`FUN_0041ef93`): dots 1-4 and lines 1-6 hidden, ERASE count 0, lines and
+  current 0. Notify (`FUN_0041e9fe`): param < 2 erases, then the callback.
+
+CS2, LaserScene:
+- Load (`FUN_004c2912`): heads cs2head01-05 at the table 0x6eef6c (3 floats each, read
+  at runtime); beam start = head with y = 57.0; lasers cs2laser_01-05 hidden. First time
+  (InitHeads == 0) every head turn is 2; else Cs2Head1-5. Headings
+  atan2(dx, dz) from each beam start to: head i+1, i+2, the centre (beam start mean),
+  i+3, i+4 (turn index 0..4). Head model matrix = rotY(heading) + head position (the
+  .MODs are modelled around the origin). StartAnimation("cs2lasersOff") (texture swap,
+  StopSoundTrack CS2LasersOnDrone).
+- Handler (`FUN_004c3023`): `turn<L|R><n>` → `FUN_004c3197`, and flag 18
+  (StaircaseOpen) is cleared; `toggleLasers` (stricmp) flips lasersOn, updates and
+  shows/hides the beams, StartAnimation cs2lasersOn / cs2lasersOff, callback.
+- Turn (`FUN_004c3197`): Grace's `GraCs2TrnHead<L|R><new index>` with the callback
+  (notify 0x54d) and a 450 ms timer (notify 0x4d2). Left adds 1 (mod 5), right 4.
+- Timer (`FUN_004c32b3`): the turn index and Cs2Head<n> update; the head rotates from
+  the old to the new heading (left positive, right negative, wrapping the long way if
+  needed) at diff / 1333.33 per ms (DAT_00700274 = 20 * 66.67, set at 0x4c23d2).
+- Update (vtable +0x20, `FUN_004c2d6a`): beams follow while on; the turning head is
+  placed each frame; on arrival, if head 1's index is 1 or 3 and all five match, flag
+  StaircaseOpen is set (the pentagram); the callback runs if the animation is done.
+- Notify 0x54d (`FUN_004c2f55`): animation done; a still-turning head snaps to its new
+  heading (no staircase check), then the callback.
+- Beam (`FUN_004c349c`): ray from the beam start 1000 units along the heading against
+  the BSP and the five heads + "gra" (minus its own head); laser matrix = scale(0.2,
+  0.2, (dist - 3) / 100), rotY(heading), at beam start + 3 * dir.
+
+TE1, ChessScene (vtable 0x673d74):
+- Board: 64 ints at 0x6ee23c (read at runtime), index row * 8 + column: 0 plain, 2 sword
+  (16), 3 skull. Tile models te1floor<'a' + column><row + 1>. Cells +0x17c: 1 lit sword,
+  2 sword, 3 skull, 4 gone.
+- Noun table at 0x6ef250 (0x1dc FLOOR, 0x1dd FLOOR_TILES, 0x40d SCENE); verb table at
+  0x6f61d4 (0x6f JUMP, 0x14d WALK).
+- Load (`FUN_00456ac7`): cells from the table, a timer, `FUN_00457613` builds per sword tile
+  Te1Light<c><r> / Te1UnLight<c><r> (`FUN_004574b9`: texture te1sword<b|w>_glow /
+  te1sword<b|w> on the tile, b when (r + c) is even), then `FUN_00456e54`: Te1GabeRow and
+  Te1GabeColumn -1, FLOOR:WALK and FLOOR_TILES:WALK 0, Te1SwordCount 0, flag 0xb8
+  (AllSwords) cleared, Te1godoor started and stopped.
+- Handler (`FUN_00456f39`, stricmp; row/column = Te1GabeRow/Column; Te1SwordCount is
+  written back after every name but "restart"):
+  - restart: `FUN_00456e54`, no callback.
+  - centerMe: Te1MoveCode = 1 if swords == 16, column 4, row 7, else 0.
+  - landed: cell 1 → Te1UnLight (callback after it), sound te1swordoff, swords + 1, cell 2,
+    16 swords sets AllSwords; cell 2/3 → tile hidden, te1trapdooropen, cell 4.
+  - badland: tile hidden, te1trapdooropen, cell 4.
+  - takeoff: cell 0 → 750 ms timer (notify 1000, `FUN_00456dfa`: tile hidden,
+    te1trapdooropen), cell 4.
+  - reset: cells from the table with 2 → 1, every tile shown, the 16 Te1Light; swords 0,
+    AllSwords cleared. clearTiles: the same with cells as in the table and Te1UnLight.
+  - hidecurrenttile: tile hidden. fell and the rest: callback.
+- Click hook (vtable +0x110, `FUN_00456b81`; other classes return 0 there):
+  - te1floor<c><r> (object type 10): Te1TileRow/Column, Te1TileState = cell. Off the board:
+    Te1MoveType 1 on row 0, else 0. On it: if |dc| < 3, |dr| < 3, |dc| + |dr| < 4:
+    Te1MoveCode = dr * 5 + 12 + dc, Te1MoveType 1 for a knight's move (sum 3), else 2;
+    otherwise 0. Not handled (the verb bar follows: JUMP actions read these).
+  - te1tilefloor while on the board: Sheep StartDialogue("1SERM44V51",1); handled.
+  - anything else while on the board: Te1MoveType 1 on row 0, else 2, then action
+    SCENE:JUMP (`FUN_0040694a`); handled. Off the board: the normal walk.
+
+TE5, BridgeScene (vtable 0x668afc; notify object at +0xd0, vtable [0x446ca2, 0x44594d]):
+- Squares: te5sq01..09 (SIF props, hidden). Load (`FUN_00445633` → `FUN_004463d0`) gives
+  each one an identity matrix translated to a table of 9 × 3 floats at 0x6ec920 (read at
+  runtime; all y = 0, square 1 at (-80, 0, -180), 45 units in front of STARTPOINT), and
+  hides them. Fields: +0x11c busy, +0x11e on the bridge (glimmer), +0x11f reshuffle due,
+  +0x120 PreFirstJump played, +0x124 cycle start, +0x128 / +0x12c start-glint / check
+  times, +0x134 last glint step (10), +0x138 pending hide (-1), +0x13c square (-1, 9 =
+  across), +0x140 random order.
+- Handler (`FUN_00445e13`): "restart" → `FUN_0044635f` (GabTe5Stand, notify 1 when it
+  ends; glimmer and reshuffle cleared); "BridgeStart" stores the callback at +0x104 and
+  never runs it; other names run the callback. The Sheep never calls it; the death
+  layer (`FUN_004d5b85`) calls every scene's handler with "restart" (no callback) after
+  CallSheep(<scene>, "Restart$").
+- Update (`FUN_00445688`, time in ms): off the bridge with square -1, once a second if
+  |dx| + |dz| (whole units) from the ego to STARTPOINT is < 30, then at most every 4 s:
+  te5sq01 shown and te5glint01 played (notify 10); the first time also CallSheep("te5",
+  "PreFirstJump"). On the bridge: a fresh random order of the 9 squares (rand-based pick
+  and remove) every cycle; step = (t - start) / 425 ms; each new step glints that square
+  (shown, te5glint%02d, notify 10 + i) unless Gabriel stands on it; step 9 → reshuffle.
+- Click hook (`FUN_00445e86`): busy → handled. "TE5SQ<n>" (strncmp, case-sensitive in the
+  exe): from -1 only square 1 counts (camera TILES, ego warped to STARTPOINT, code 0x44d,
+  glimmer on); from a square, legal jumps give these codes, anything else 0x1f:
+  0→1 0x462, 0→2 0x4bd; 1→0 0x4ee, 1→2 0x4d1; 2→1 0x481, 2→3 0x450; 3→2 0x4a0,
+  3→4 0x462; 4→3 0x4ee, 4→5 0x459; 5→4 0x4f9, 5→6 0x4d1; 6→5 0x481, 6→7 0x44d,
+  6→8 0x459; 7→6 0x49d, 7→8 0x462; 8→6 0x4f9, 8→7 0x4ee (squares 0-based). Then
+  busy, square = target, notify(code). Other names only count on squares 0-8:
+  te5_hittest_floor → 0x1f; te5hittestend / CS5_FAR_FLOOR_BAD_ from square 7 → 0x459,
+  from 8 → 0x44d (square 9, glimmer off), else 0x1f; te5_floor from 0 → 0x49d, from 1 →
+  0x4f9 (square -1, glimmer off); anything else is swallowed.
+- Notify (`FUN_0044594d`): 1 → busy clear, pending hide done. 10+i → glint over: square
+  hidden unless Gabriel is on it. 20+i → glow over: hidden (or pending if busy); if not
+  busy and Gabriel is still on it → square -1, CallSheep("te5", "FallDie"), busy.
+  0x1f → square -1, CallSheep("te5", "BishopFallDie"). Code 1TJ: T = turn
+  ((code - 1000) / 10), J = jump. 1TJ → turn animation (`FUN_00445d46`(T, 0): none for
+  T = 10, else "GabTe1TurnC" + "C" if (T > 19) xor reverse + 26/45/63/90/116/135/153/180
+  for T % 10 = 1-8), then 2TJ (immediately if no turn). 2TJ → "GabTe5Jump" + 01sq / 45 /
+  26Knight / 02sq, then 3TJ. 3TJ → GabTe5Stand (then 4TJ); square > 8 → flag 0xb9
+  (CrossedBridge) and CallSheep("te5", "GabeCrossedBridge$"); else the square is shown
+  and te5glow%02d played (notify 20 + i). 4TJ → the turn back (`FUN_00445d46`(T, 1)),
+  then notify 1.
+- Hover (`FUN_00446260`): c_zoom over TE5SQ* when not busy, c_point over
+  te5_hittest_floor (not ported).
+
+TE3, CircleScene (vtable 0x673fcc; notify object at +0xd0, vtable [0x45a5aa, 0x458c48]):
+- Tuning from the shipped core.brn text asset PENDULUM.TXT (`FUN_00459d83` loads
+  "pendulum"): circlePeriod (s per ring turn), pendulumCycle (blocks per swing),
+  pendulumAngle (deg), updateTime (ms), startSafe / endSafe (deg), landDist (deg).
+  Ring speed +0x1bc = 2π / (period · 1000) rad/ms; pendulum +0x1c0 = 2π / (cycle ·
+  period · 1000 / 24); amplitude +0x1c4 / +0x1c8.
+- Models: te3_r01..24 (+0xfc, reset to identity: the meshes are authored in place,
+  ring centre at the origin), te3_pendulum_center_code (+0x168, shown),
+  te3__pendulum_gabe (+0x164, hidden; the pendulum with Gabriel on it),
+  te3_pendulum_center (hidden; used by the death animations), "gab" (+0x160),
+  sound_bit (rides the blade end). Pivot height +0x1b4 = 2009.5; the pendulum turns
+  about (0, 2009.5, 0) on Z (`FUN_00541120`), the ring about Y (`FUN_005410b0`).
+- Load (`FUN_00457e4a`): state +0xdc = 0, init, flag 0xe Te3GabeAtAltar cleared, a
+  2000 ms timer object at +0xec. Init (`FUN_00459d83`, also the "restart" handler
+  `FUN_0045846c`, skipped in state 3): the fields above, phase zones (below), +0x188 /
+  +0x180 Gabriel's block / target = -2, sides +0xe4 = 2, +0xe8 = 0, te3_doorclose run
+  to its end. The handler never runs a callback (the Sheep never calls it).
+- Update (`FUN_00457eed`): fixed updateTime steps. Each step turns the ring (+0x1b8,
+  and +0x1d0 = the ring 1000 ms ahead) and the 24 models by dt · speed; in states
+  1/6/8/9 Gabriel (gab, gabmic, groundblood) turns with it. During a side jump
+  (+0x19c ms left of 800) he also slides by ±π/12 over 800 ms with weights 0.32
+  (first 66 ms), 0.8 (to 198 ms), 1.12 (rest). At 0: block = target, then +0x195 → hit,
+  +0x196 → grab. Then `FUN_00459abc`.
+- Pendulum (`FUN_00459abc`): phase = (t - start) · +0x1c0 in [0, 2π]; angle +0x1ac =
+  cos(phase) · amplitude, +0x1b0 = change. In state 1: `FUN_00458f70` maps a phase to
+  (side, zone): (325°, 355°) → (1, 1), (355°, 25°) → (2, 1), (145°, 175°) → (1, 2),
+  (175°, 205°) → (2, 2), else (0, 0) (from 0x40c644f8 = 355° and 0x40437a15 = 175°,
+  ±30°); k = trunc(ring angle · 24 / 2π); zone 1 → block (29 - k) % 24 (the +x end
+  of the swing, te3_r06 at rest), zone 2 → (41 - k) % 24 (−x, te3_r18). Side 2 uses
+  the block before ((b + 23) % 24). On entering side 1 or 2 the blade hits Gabriel if
+  he is on that block and not jumping (`FUN_00458f26` / `FUN_00458f4b` →
+  `FUN_0045858e`). +0x17c / +0xe8 = the same for the phase and ring 1000 ms ahead.
+- Clicks (`FUN_0045848e` by state):
+  - 0 (`FUN_0045906d`): "te3_r<nn>" → state 7, GabTE3JumpFS (notify 6).
+  - 1 (`FUN_004593d6`): "te3_pend*" when the blade end will be at Gabriel's block
+    (+0xe8 2/0 and +0x17c = block, or +0xe8 1 and +0x17c = block + 1) → GabJmpPndulm
+    and grab. Else if +0x17c = block - 1: swallowed. "te3_r<nn>" one block away and
+    not mid-jump: if the blade is not due at the target → left (n = block + 1, wrap)
+    GabTE3JumpLS (notify 9, +π/12) or right GabTE3JumpRS (notify 8, −π/12), state 9,
+    target n; otherwise only the KILL_LOW/HIGH camera and the kill / grab flags.
+    te3_pendulum_center_code → grab under the same block test. The four wall models →
+    not handled; anything else → StartDialogue("1SERM44V51",1).
+  - 2 (`FUN_00459736`): te3_hpaltar with the angle (deg) in (−startSafe, −endSafe)
+    rising or (endSafe, startSafe) falling → LONG_ALTAR, state 10, GabJmpOffPen
+    (notify 13).
+- Notify (`FUN_00458c48`): 6 → `FUN_00459117`: block = 23 - k, GabTE3JumpFE (notify 7),
+  te3_doorclose, state 8, Gabriel placed 775 units out toward the block model's
+  bounds centre (height kept), heading atan2(x, z) + π, camera JUMP_OUT. 7 → state 1.
+  8 / 9 → `FUN_004592d7`: GabTE3JumpRM / LM (notify 10 / 11), the 800 ms slide. 10 / 11
+  → GabTE3JumpRE / LE (notify 7). 0 → state 6, pendulum model back, AFTERKILL_LOW/HIGH,
+  timer → 1 → CallSheep("te3", "die$"). 2 → LONG_ALTAR. 13 → `FUN_0045898f`.
+- Hit (`FUN_0045858e`): KILL_LOW/HIGH (by the angle's sign), state 5, +0x197, the
+  pendulum model hidden and te3_pendulum_center shown, Sheep StartDialogue("1regj67q81",1)
+  + wait StartAnimation("GabTE3Pn<Ft if side 1 else Bk><L if angle ≤ 0 else H>")
+  (notify 0).
+- Grab (`FUN_0045871d`): KILL camera, state 2, block -3, amplitude − 2°, the riding
+  model replaces the plain one (turned half round about the pivot when on the other
+  side, +0x198), gab / gabmic hidden, score e_temple_grab_pendulum once (flag 0xf
+  Te3FirstPendGrab), timer → notify 2.
+- Landing (`FUN_0045898f`): the plain pendulum back, Gabriel shown at the blade's x
+  with gabe_fall_reference's height, heading ±1.3 rad. |angle| > landDist → FALL_DOWN,
+  GabeFallDeath (notify 1), state 4. Else ALTAR_STAND, ALTAR_UP, the pendulum stops
+  (+0x194 = 0, amplitude 0), state 3, score e_temple_drop_platform once (flag 0x10
+  Te3FirstPendDrop), flag Te3GabeAtAltar, CallSheep("te3", "GabeOnPillar$").
+- Not ported: hover cursors (`FUN_0045850e`), `FUN_0044c0f5` (a game+0x28 toggle around
+  the cut-scenes), the ring sound (`FUN_00549740`).
+
+TE6, HolyScene (vtable 0x67b4d4): the demon fight is Sheep (TE6.SHP Fight_Background,
+Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds little.
+- Load (+0x104, `FUN_004b625d`): the base load, then the actor with noun 0x4f (ASMODEUS)
+  gets +0x64 → +0x2e4 = 5. That field is the actor's floor mode: the per-frame grounding
+  (`FUN_00417e56`) sets the height from the feet (min / max / average for modes 1 / 2 /
+  other) except in mode 5, so Asmodeus keeps his positions' height (demon_1..5, y ≈ 21).
+  CircleScene sets the ego's mode to 0 in its init.
+- Click hook (+0x110, `FUN_004b62b4`): "te6_floor" → flag 0x26 Te6ClickedOnFloor (no
+  Sheep sets it; Fight_Background polls it to start GabeWalk_Background), handled, so
+  the ego never walks; "dem", "te6_tomblid", "te6_sarc_walls" → not handled (verb bar);
+  anything else → StartDialogue("1SERM44V51",1), handled.
+- Handler (`FUN_004b6360`): the base handler (callback). Hover (`FUN_004b6358`): 0.
+  Unload (`FUN_004b63e4`): empty. The other own slots (0x4b65a6..0x4b669a) forward
+  layer calls to a child at +0x48.
+
 ## Raw evidence files
 
 - `D:\tools\gk3-inspect-utf8.json` — REA inspect Evidence (layout, counts)

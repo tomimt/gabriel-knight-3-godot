@@ -132,6 +132,75 @@ static func load_flag_names(exe_path: String) -> PackedStringArray:
 		names.append(_read_cstring(exe, _va_to_offset(pe, exe.decode_u32(table + i * 4))).to_lower())
 	return names
 
+# CS2 laser heads (LaserScene init, FUN_004c2912): five head positions, three
+# floats each, at VA 0x6eef6c. All five share one height, which is used as a
+# sanity check against other exe builds.
+const LASER_HEADS_VA := 0x6eef6c
+
+# Returns the five head positions (GK3 world space) or [] if unreadable.
+static func load_laser_heads(exe_path: String) -> Array:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	if exe.is_empty():
+		return []
+	var pe := _parse_pe(exe)
+	var table := _va_to_offset(pe, LASER_HEADS_VA) if not pe.is_empty() else -1
+	if table < 0 or table + 60 > exe.size():
+		return []
+	var heads := []
+	for i in 5:
+		var o := table + i * 12
+		heads.append(Vector3(exe.decode_float(o), exe.decode_float(o + 4), exe.decode_float(o + 8)))
+	for h: Vector3 in heads:
+		if not is_equal_approx(h.y, (heads[0] as Vector3).y) or h.length() < 50.0 or h.length() > 500.0:
+			push_warning("GK3ExeTables: laser head table not found (different GK3.exe build?)")
+			return []
+	return heads
+
+# TE1 chessboard (ChessScene, FUN_00456ac7 / FUN_00456f39): 64 ints at VA
+# 0x6ee23c, index row * 8 + column: 0 plain, 2 sword (16 of them), 3 skull.
+const CHESS_BOARD_VA := 0x6ee23c
+
+# Returns the 64 tile kinds or [] if unreadable.
+static func load_chess_board(exe_path: String) -> Array:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	if exe.is_empty():
+		return []
+	var pe := _parse_pe(exe)
+	var table := _va_to_offset(pe, CHESS_BOARD_VA) if not pe.is_empty() else -1
+	if table < 0 or table + 256 > exe.size():
+		return []
+	var board := []
+	for i in 64:
+		board.append(exe.decode_u32(table + i * 4))
+	if board.count(2) != 16 or board.any(func(v: int) -> bool: return v > 3):
+		push_warning("GK3ExeTables: chessboard table not found (different GK3.exe build?)")
+		return []
+	return board
+
+# TE5 bridge squares (BridgeScene, FUN_004463d0): nine positions, three floats
+# each, at VA 0x6ec920, the translations for te5sq01..09. They all lie on the
+# floor (y = 0), which is used as a sanity check against other exe builds.
+const BRIDGE_SQUARES_VA := 0x6ec920
+
+# Returns the nine square positions (GK3 world space) or [] if unreadable.
+static func load_bridge_squares(exe_path: String) -> Array:
+	var exe := FileAccess.get_file_as_bytes(exe_path)
+	if exe.is_empty():
+		return []
+	var pe := _parse_pe(exe)
+	var table := _va_to_offset(pe, BRIDGE_SQUARES_VA) if not pe.is_empty() else -1
+	if table < 0 or table + 108 > exe.size():
+		return []
+	var squares := []
+	for i in 9:
+		var o := table + i * 12
+		var p := Vector3(exe.decode_float(o), exe.decode_float(o + 4), exe.decode_float(o + 8))
+		if p.y != 0.0 or p.length() < 10.0 or p.length() > 1000.0:
+			push_warning("GK3ExeTables: bridge square table not found (different GK3.exe build?)")
+			return []
+		squares.append(p)
+	return squares
+
 static func exe_path_for_data_dir(data_dir: String) -> String:
 	return data_dir.trim_suffix("/").trim_suffix("\\").get_base_dir().path_join("GK3.exe")
 

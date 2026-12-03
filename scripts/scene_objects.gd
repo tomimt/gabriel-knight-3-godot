@@ -202,6 +202,42 @@ func solid_faces() -> PackedVector3Array:
 		faces.append_array(_triangles[id])
 	return faces
 
+# Name of the nearest hit-testable BSP object along a world-space ray, noun or
+# not (GK3.exe click hooks see the hit object's name, e.g. TE1's "te1tilefloor").
+# With include_boxes, visible props/actors count too (TE5's te5sq squares are
+# noun-less props).
+func pick_any(origin: Vector3, direction: Vector3, max_t := INF, include_boxes := false) -> String:
+	var best := ""
+	var best_t := max_t
+	if include_boxes:
+		for key: String in _boxes:
+			var box: Dictionary = _boxes[key]
+			if not box.visible or (box.aabb as AABB).intersects_ray(origin, direction) == null:
+				continue
+			var box_tris: PackedVector3Array = box.get("faces", PackedVector3Array())
+			for i in range(0, box_tris.size() - 2, 3):
+				var box_hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, box_tris[i], box_tris[i + 1], box_tris[i + 2])
+				if box_hit != null:
+					var bt: float = (box_hit - origin).dot(direction) / direction.length_squared()
+					if bt > 0.0 and bt < best_t:
+						best_t = bt
+						best = key
+	# Every BSP object counts, SIF entry or not; hit tests too (they are drawn
+	# never but hit-tested unless hidden, e.g. TE5's te5_hittest_floor).
+	for id: int in _triangles:
+		var state: Dictionary = _states.get(id, {})
+		if not bool(state.get("interactive", true)) or id >= object_names.size():
+			continue
+		var tris: PackedVector3Array = _triangles[id]
+		for i in range(0, tris.size() - 2, 3):
+			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
+			if hit != null:
+				var t: float = (hit - origin).dot(direction) / direction.length_squared()
+				if t > 0.0 and t < best_t:
+					best_t = t
+					best = object_names[id]
+	return best
+
 # Nearest clickable thing along a world-space ray (t is parametric: origin +
 # t * direction, so it survives the preview<->world affine map): BSP objects with a noun
 # (including hit tests) and registered prop/actor boxes. Returns

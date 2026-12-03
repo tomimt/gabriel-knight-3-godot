@@ -948,12 +948,48 @@ runtime, so a Sheep compiler was the prerequisite.
   - `tests/test_sidney_map.gd` — 70 checks; `tests/test_sidney_anagram.gd` —
     31 checks; 0 failures.
 
+- [x] Scene custom classes, stage 1: SIF `custom=` picks a `GK3CustomScene`
+  (`scripts/custom_scene.gd`); CallSceneFunction goes to it (analysis doc, "Scene
+  custom classes").
+  - CHU Four Angels (`scripts/angels_scene.gd`, `GK3AngelsScene`): dots, lines, the
+    square solution (5 s, TRACE), all-six-lines line, Erase, first-dot line.
+  - CS2 laser heads (`scripts/laser_scene.gd`, `GK3LaserScene`): head positions from
+    GK3.exe (`GK3ExeTables.load_laser_heads`), head placement, Grace's turn animations,
+    the timed rotation, Cs2Head1-5 / InitHeads, beams raycast against the BSP and heads,
+    toggleLasers, StaircaseOpen on the pentagram.
+  - TE1 chessboard (`scripts/chess_scene.gd`, `GK3ChessScene`): board from GK3.exe
+    (`GK3ExeTables.load_chess_board`), the scene functions, sword lighting as BSP texture
+    swaps, dropping tiles, and the click hook (`on_click`: tile clicks set the Te1Tile* /
+    Te1Move* variables, floor clicks on the board run SCENE:JUMP).
+  - TE5 bridge (`scripts/bridge_scene.gd`, `GK3BridgeScene`): squares placed from GK3.exe
+    (`GK3ExeTables.load_bridge_squares`), the start glint and PreFirstJump, the random
+    glint cycle, the jump table and turn / jump / stand / turn-back chain, glows that
+    drop Gabriel, BishopFallDie, crossing (CrossedBridge, GabeCrossedBridge$). The death
+    screen sends "restart" to Bridge/Chess/Circle (FUN_004d5b85). Click picking
+    (`GK3SceneObjects.pick_any`) now sees every hit-testable BSP object (hit tests too)
+    and, for TE5 and TE3, noun-less props. Hover cursors not ported.
+  - TE3 ring and pendulum (`scripts/circle_scene.gd`, `GK3CircleScene`): tuning from the
+    shipped PENDULUM.TXT, the 24 ring blocks turning, Gabriel carried by the ring, side
+    jumps with the exe's 800 ms slide, blade strikes by phase zone and block, grabbing
+    the pendulum (riding model, score), the drop onto the altar inside the safe window
+    or the fall (landDist), the kill / after-kill / die$ chain. Ring transforms skip the
+    picking geometry until a click needs it (`_refresh_dirty_model_geometry`).
+  - TE6 demon fight (`scripts/holy_scene.gd`, `GK3HolyScene`): floor clicks set
+    Te6ClickedOnFloor instead of walking (the Sheep fight polls it), other clicks per the
+    exe, and Asmodeus keeps his height while walking (exe floor mode 5;
+    `_actors_without_floor_snap`). The fight itself is the shipped Sheep.
+  - SIF [TRIGGERS] (gengine Scene::Update): the ego inside a rect runs <noun>:WALK
+    (TE1's FLOOR / FLOOR_TILES light and unlight the board).
+  - Loaded on real data (CS2 212P, CHU 205P, TE1 309P, TE5 309P, TE3 309P, TE6 309P: classes, head
+    placement, beam lengths, board, overlays, square placement and picks, ring turning,
+    pendulum swing and strike blocks lining up with the blade); not played through yet.
+  - `tests/test_custom_scenes.gd` — 129 checks, 0 failures.
+
 ## Still open from Phases 1-3
 
 Gameplay-blocking:
-- Scene mechanisms (gengine SceneFunctions/Mechanisms): CS2 laser heads, CHU angel
-  lasers, TE1 chessboard, TE3 pendulum, TE5 bridge, TE6 demon fight. The
-  data-workaround inits (MS3, CSE, LBY, CD1) are done.
+- Scene custom classes: all six shipped kinds are ported (CHU, CS2, TE1, TE3, TE5, TE6);
+  none is played through yet. The data-workaround inits (MS3, CSE, LBY, CD1) are done.
 
 Fidelity / polish:
 - Eyes: FACES.TXT eye textures and jitter (Left/Right Eye Name/Offset, Jitter

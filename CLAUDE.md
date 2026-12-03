@@ -90,7 +90,7 @@ whether the timeblock is complete (`timeblock_rules.gd`, decoded from GK3.exe
 Text uses GK3's .FON bitmap fonts or a modern font, with a scalable text size
 (`gk3_bitmap_font.gd`, `ui_fonts.gd`, `game_settings.gd` autoload `GameSettings`,
 `options_panel.gd`). Open items are in the roadmap ("Still open from Phases 1-3":
-scene mechanisms CS2/CHU/TE1/TE3/TE5/TE6, then eyes, movie captions, soundtracks). Debug overlays are hidden; P toggles them.
+eyes, movie captions, soundtracks). Scene custom classes (SIF `custom=`) are all ported on `custom_scene.gd`: CS2 `laser_scene.gd`, CHU `angels_scene.gd`, TE1 `chess_scene.gd`, TE3 `circle_scene.gd`, TE5 `bridge_scene.gd`, TE6 `holy_scene.gd`. Debug overlays are hidden; P toggles them.
 `tests/test_sheep_api_real.gd` reports sysfunc coverage against the shipped scripts.
 
 Some game-logic tables are hard-coded in GK3.exe, not shipped as data. Read them at runtime
