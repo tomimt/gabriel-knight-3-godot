@@ -7,7 +7,6 @@ const MAX_SCENE_LIGHTS = 64
 const SCENE_LIGHT_INSET_FACTOR = 0.55
 const LIGHT_COLOR_SAMPLE_GRID = 8
 const ENABLE_SCENE_LIGHT_SHADOWS = false
-const ENABLE_GENERATED_NORMAL_MAPS = true
 const GENERATED_NORMAL_STRENGTH = 1.0
 const OUTDOOR_SUN_ENERGY = 1.6
 const DIRECTIONAL_SHADOW_ATLAS_SIZE = 8192   # default; GameSettings.shadow_resolution
@@ -16,6 +15,14 @@ const SSAO_SHADER = preload("res://shaders/gk3_ssao.gdshader")
 # (default 2.0); without it flat props shadow themselves in diagonal stripes.
 const SHADOW_BIAS = 0.1
 const SHADOW_NORMAL_BIAS = 1.5
+# CharacterShadowLight / CharacterShadowMask. The BSP casts into both, and its
+# self-shadowing acne differs between the two maps (different casters, so a
+# different depth fit). Where only the mask had it, shallow ground (in front of
+# the hotel, LHE; the DIN buffet table) showed bright bands, and the exterior
+# came out ~4% too bright. 3x the normal bias removes it (LHE 0.486 = original).
+const CHARACTER_SHADOW_NORMAL_BIAS = 4.5
+# CharacterShadowLight's minimum angle below the horizon (degrees).
+const CHARACTER_LIGHT_MIN_ELEVATION = 35.0
 const OUTDOOR_AMBIENT_ENERGY = 0.7
 const INDOOR_AMBIENT_ENERGY = 0.28
 const DEFAULT_START_LOCATION = "R25"
@@ -71,6 +78,10 @@ var current_scene_key = ""
 var current_result_data = {}
 var current_report_label = null
 var current_scene_is_interior = false
+var _character_light_key := ""   # BSP + light node the shadow light was last placed for
+var _character_light_scene := ""   # BSP the omni/directional choice was made for
+var _character_light_scene_frame := 0
+var _character_light_omni := false   # point light (under a ceiling) or directional
 var cached_mul_textures = []
 var cached_mul_asset_name = ""
 var current_lightmap_asset_name = ""
@@ -158,6 +169,7 @@ var _chess_board: Variant = null   # GK3.exe TE1 board table, read once
 var _bridge_squares: Variant = null   # GK3.exe TE5 square positions, read once
 var _pendulum_config: Variant = null  # TE3 PENDULUM.TXT, read once
 var _entity_nodes := {}               # lower model name -> SceneEntities node (custom scenes)
+var _billboards: Array = []   # [node, pivot (model space), anchor (parent space)]; see _update_billboards
 var _dirty_model_geometry := {}       # models moved without updating their picking geometry
 var _actors_without_floor_snap := {}  # UPPER noun -> true: walks keep the actor's height (TE6 Asmodeus)
 # SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
@@ -177,6 +189,7 @@ var debug_overlay_visible = false
 
 func _ready():
 	print("Interpreter ready")
+	RenderingServer.frame_pre_draw.connect(_update_billboards)
 	# Real-time shadows (sun on actors/props, modern character shadows): the
 	# directional shadow atlas size is the Options shadow resolution.
 	_apply_shadow_resolution()
@@ -682,7 +695,8 @@ func _update_actor_lighting() -> void:
 				model.apply_mesh.call(model.rig.build_mesh())
 
 # ---- Experimental modern lighting / shadows (Options; GameSettings [graphics]) ----
-# Visual layers: BSP = 4 (bit 3), characters = 2 (bit 2), the rest = 1.
+# Visual layers: BSP = 4 (bit 3), characters = 2 (bit 2), props = 8 (bit 4),
+# the rest = 1.
 #  - modern lighting: actor materials are per-pixel lit by the scene's Godot
 #    lights (+ the key light below) instead of the baked original lighting.
 #  - modern shadows: a directional "CharacterShadowLight" aimed from the SIF
@@ -693,6 +707,10 @@ func _update_actor_lighting() -> void:
 const LAYER_DEFAULT = 1
 const LAYER_ACTORS = 2
 const LAYER_BSP = 4
+const LAYER_PROPS = 8   # scene models (_spawn_world_model); cast with GameSettings.prop_shadows
+# CharacterShadowMask's colour: gk3_lightmapped_shadowed tells it from
+# CharacterShadowLight (grey) by blue > 2 x red.
+const SHADOW_MASK_LIGHT_COLOR = Color(0.0, 0.0, 1.0)
 const LIGHTMAPPED_SHADOWED_SHADER = preload("res://shaders/gk3_lightmapped_shadowed.gdshader")
 const WATER_SHADER = preload("res://shaders/gk3_water.gdshader")
 # Experimental modern water: the shipped water textures (found by scanning every
@@ -713,15 +731,17 @@ func _graphics_setting(name: String) -> bool:
 func _apply_graphics_settings() -> void:
 	var modern_lighting = _graphics_setting("modern_lighting")
 	var shadows = _graphics_setting("modern_shadows")
+	var prop_shadows = shadows and _graphics_setting("prop_shadows")
 	var bsp = get_node_or_null("BSPPreview") as MeshInstance3D
 	if bsp != null:
 		bsp.layers = LAYER_BSP
-		# Only characters cast real-time shadows; the room's own are in its lightmaps.
-		bsp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF if shadows else GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		# The BSP casts so it occludes character shadows; its own shadows are in
+		# the lightmaps and cancel out (see CharacterShadowMask below).
+		bsp.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 		var shader = LIGHTMAPPED_SHADOWED_SHADER if shadows else LIGHTMAPPED_SHADER
 		for i in bsp.get_surface_override_material_count():
 			var material = bsp.get_surface_override_material(i) as ShaderMaterial
-			if material != null and material.shader != shader:
+			if material != null and material.shader != shader and not material.get_meta("translucent", false):
 				material.shader = shader
 	# Characters on their own layer; scene lights and the sun never touch the BSP.
 	for mesh in _character_meshes():
@@ -735,28 +755,58 @@ func _apply_graphics_settings() -> void:
 			var model = animator._models[key]
 			if model != null and model.kind == GK3AnimatedModel.KIND_ACTOR:
 				_set_actor_lighting_mode(model, modern_lighting)
-	var light = get_node_or_null("CharacterShadowLight") as DirectionalLight3D
-	if (shadows or modern_lighting) and light == null:
-		light = DirectionalLight3D.new()
-		light.name = "CharacterShadowLight"
-		add_child(light)
+	# Under a ceiling, a point light inside the room (gengine's uLightPos is a
+	# point light too). A directional light acts like a sun outside the BSP: the
+	# roof, the storey above and other upward-facing geometry over the room
+	# shadowed the whole floor, so the mask cancelled every character shadow
+	# (LBY, R25). In the open, the directional light from the globalLight.
+	# (Not current_scene_is_interior: rooms with windows have a skybox. Decided
+	# in _aim_character_light, once the scene's collision mesh is in place.)
+	var omni: bool = _character_light_omni
+	var light := _character_shadow_light("CharacterShadowLight", omni, shadows or modern_lighting)
 	if light != null:
 		light.visible = shadows or modern_lighting
 		light.shadow_enabled = shadows
 		light.light_cull_mask = LAYER_BSP | LAYER_ACTORS if shadows else LAYER_ACTORS
+		# Casters: characters and the BSP, plus props with the prop shadows option
+		# (Godot 4.3+ picks casters by shadow_caster_mask, all layers by default,
+		# not by the cull mask). The BSP cancels out in the shader (see
+		# CharacterShadowMask), so whatever else casts is what shows.
+		light.shadow_caster_mask = LAYER_ACTORS | LAYER_BSP | (LAYER_PROPS if prop_shadows else 0)
 		light.light_color = ACTOR_LIGHT_COLOR
 		light.light_energy = 1.0 if modern_lighting else 0.0001   # shadow only with the original lighting
 		light.light_specular = 0.0
-		light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
-		light.directional_shadow_max_distance = maxf(scene_preview_size.length() * 1.5, 4.0)
 		light.shadow_bias = SHADOW_BIAS
-		light.shadow_normal_bias = SHADOW_NORMAL_BIAS
+		light.shadow_normal_bias = CHARACTER_SHADOW_NORMAL_BIAS
 		light.shadow_blur = 1.0
+		_configure_character_light_shape(light)
+	# A second, identical shadow light that only the BSP casts into (and only
+	# the BSP receives; its blue colour marks it in gk3_lightmapped_shadowed).
+	# The shader shows a character shadow where CharacterShadowLight is blocked
+	# and this one isn't: only a character is in the way. Without it, character
+	# shadows went through walls and furniture (the BSP doesn't occlude a
+	# shadow it doesn't cast), and the room's own shadows can't double the
+	# lightmaps' either.
+	var mask := _character_shadow_light("CharacterShadowMask", omni, shadows)
+	if mask != null:
+		mask.visible = shadows
+		mask.shadow_enabled = shadows
+		mask.light_cull_mask = LAYER_BSP
+		mask.shadow_caster_mask = LAYER_BSP
+		mask.light_color = SHADOW_MASK_LIGHT_COLOR
+		mask.light_energy = 1.0
+		mask.light_specular = 0.0
+		mask.shadow_bias = SHADOW_BIAS
+		mask.shadow_normal_bias = CHARACTER_SHADOW_NORMAL_BIAS
+		mask.shadow_blur = 1.0
+		_configure_character_light_shape(mask)
+	if light != null:
 		_aim_character_light()
 	_fit_sun_shadows()
 	_apply_shadow_resolution()
 	_apply_ambient_occlusion()
 	_apply_modern_water()
+	_apply_normal_maps()
 
 func _apply_shadow_resolution() -> void:
 	var settings = _settings()
@@ -898,6 +948,12 @@ func _refresh_water_pass(material: Material, enabled: bool) -> void:
 # props/actors (mesh overrides) and animated models.
 func _apply_modern_water() -> void:
 	var enabled := _graphics_setting("modern_water")
+	for material in _scene_materials():
+		_refresh_water_pass(material, enabled)
+
+# Every material in the scene once: BSP, props/actors (SIFProxyRoot) and the
+# animated models' rig materials.
+func _scene_materials() -> Array:
 	var seen := {}
 	var materials: Array = []
 	var bsp = get_node_or_null("BSPPreview") as MeshInstance3D
@@ -924,11 +980,42 @@ func _apply_modern_water() -> void:
 			var model = animator._models[key]
 			if model != null:
 				materials.append_array(model.rig.materials)
+	var unique: Array = []
 	for material in materials:
 		if material == null or seen.has(material):
 			continue
 		seen[material] = true
-		_refresh_water_pass(material, enabled)
+		unique.append(material)
+	return unique
+
+# Experimental generated normal maps (GameSettings.generated_normal_maps): a
+# normal map derived from each model texture's brightness (asset_loader
+# generate_normal_map_image). Not in the original. Only lit materials show it:
+# props, and actors under modern lighting; BSP surfaces are lightmapped.
+func _apply_normal_maps() -> void:
+	var enabled := _graphics_setting("generated_normal_maps")
+	for material in _scene_materials():
+		if material is StandardMaterial3D:
+			_refresh_normal_map(material as StandardMaterial3D, enabled)
+
+func _refresh_normal_map(material: StandardMaterial3D, enabled: bool) -> void:
+	if not enabled:
+		material.normal_enabled = false
+		return
+	if material.albedo_texture == null:
+		return
+	if material.normal_texture == null:
+		var key := str(material.get_meta("texture_name", ""))
+		var image := material.albedo_texture.get_image()
+		if key == "" or image == null:
+			return
+		# Same cache key as _create_surface_material (the resolved asset name).
+		var resolved := str(_resolve_texture_asset_name(current_result_data, key))
+		var normal_image: Image = asset_loader.get_cached_normal_map_image(resolved if resolved != "" else key, image, GENERATED_NORMAL_STRENGTH)
+		if normal_image == null:
+			return
+		material.normal_texture = ImageTexture.create_from_image(normal_image)
+	material.normal_enabled = true
 
 func _character_meshes() -> Array:
 	var meshes = []
@@ -960,25 +1047,155 @@ func _set_actor_lighting_mode(model: GK3AnimatedModel, modern: bool) -> void:
 		_enable_actor_lighting(model)
 		model.rig.ambient = Color(-1, -1, -1)   # force the next lighting update to rebuild
 
-# The key/shadow light shines from the SIF globalLight toward ego (gengine
-# uLightPos is a point light; one directional light approximates it).
+# CharacterShadowLight / CharacterShadowMask as an OmniLight3D (interiors) or a
+# DirectionalLight3D (exteriors); swaps the node when the kind changes. Null
+# when it doesn't exist and isn't wanted.
+func _character_shadow_light(node_name: String, omni: bool, wanted: bool) -> Light3D:
+	var light = get_node_or_null(node_name) as Light3D
+	if light != null and (light is OmniLight3D) != omni:
+		remove_child(light)
+		light.queue_free()
+		light = null
+	if light == null and wanted:
+		light = OmniLight3D.new() if omni else DirectionalLight3D.new()
+		light.name = node_name
+		add_child(light)
+	return light
+
+func _configure_character_light_shape(light: Light3D) -> void:
+	var span := maxf(scene_preview_size.length(), 4.0)
+	if light is OmniLight3D:
+		var omni_light := light as OmniLight3D
+		# Far beyond the room and no falloff: ATTENUATION stays the shadow term
+		# (Godot's range window, (1 - (d/r)^4)^2, is >= 0.99 at d <= r/4).
+		omni_light.omni_range = span * 4.0
+		omni_light.omni_attenuation = 0.0
+		omni_light.omni_shadow_mode = OmniLight3D.SHADOW_CUBE
+	elif light is DirectionalLight3D:
+		var sun := light as DirectionalLight3D
+		sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+		sun.directional_shadow_max_distance = span * 1.5
+
+# Places the key/shadow light once per scene (gengine uLightPos is a fixed
+# point light). It must not follow ego: aimed at him, it swung as he walked and
+# every shadow in the room moved with him.
+#  - Interior (omni): from ego's floor point at the time, up to 80% of the way
+#    to the ceiling, then toward the SIF globalLight (horizontally, at most
+#    halfway to the nearest wall), so it hangs inside the room like a lamp.
+#  - Exterior (directional): from the globalLight toward the scene centre, at
+#    least CHARACTER_LIGHT_MIN_ELEVATION below the horizon.
 func _aim_character_light() -> void:
-	var light = get_node_or_null("CharacterShadowLight") as DirectionalLight3D
+	var light = get_node_or_null("CharacterShadowLight") as Light3D
 	var bsp = get_node_or_null("BSPPreview") as Node3D
 	if light == null or not light.visible or bsp == null:
 		return
-	var target_world = _player_world_feet() if player_body != null and is_instance_valid(player_body) else scene_preview_bounds_center
-	var from_preview = bsp.global_transform * _global_light_world
-	var to_preview = bsp.global_transform * target_world
-	var direction = (to_preview - from_preview)
-	if direction.length_squared() < 0.000001:
+	var scene_key := str(bsp.get_instance_id())
+	if scene_key != _character_light_scene:
+		_character_light_scene = scene_key
+		_character_light_scene_frame = Engine.get_physics_frames()
+		_character_light_key = ""
+	if _character_light_key == "" and Engine.get_physics_frames() < _character_light_scene_frame + 2:
+		return   # the new BSP collision isn't in the physics space yet
+	if _character_light_key == "":
+		var omni := _under_ceiling()
+		if omni != _character_light_omni:
+			_character_light_omni = omni
+			_apply_graphics_settings()   # swaps the light kind, then places it
+			return
+	var key := "%s:%d" % [scene_key, light.get_instance_id()]
+	if key == _character_light_key:
 		return
-	# Keep it from grazing the floor: at least ~35 degrees down.
-	direction = direction.normalized()
-	if direction.y > -0.57:
-		direction.y = -0.57
+	var placed: Transform3D
+	if light is OmniLight3D:
+		if player_body == null or not is_instance_valid(player_body):
+			return
+		placed = Transform3D(Basis(), _interior_light_position(bsp))
+	else:
+		var from_preview = bsp.global_transform * _global_light_world
+		var to_preview = bsp.global_transform * scene_preview_bounds_center
+		var direction = (to_preview - from_preview)
+		if direction.length_squared() < 0.000001:
+			return
 		direction = direction.normalized()
-	light.global_transform = Transform3D(Basis.looking_at(direction, Vector3.UP if absf(direction.y) < 0.99 else Vector3.FORWARD), to_preview)
+		var min_down := sin(deg_to_rad(CHARACTER_LIGHT_MIN_ELEVATION))
+		if direction.y > -min_down:
+			var flat := Vector3(direction.x, 0.0, direction.z)
+			flat = flat.normalized() if flat.length_squared() > 0.000001 else Vector3.FORWARD
+			direction = flat * sqrt(1.0 - min_down * min_down) + Vector3.DOWN * min_down
+		placed = Transform3D(Basis.looking_at(direction, Vector3.UP if absf(direction.y) < 0.99 else Vector3.FORWARD), to_preview)
+	_character_light_key = key
+	light.global_transform = placed
+	var mask = get_node_or_null("CharacterShadowMask") as Light3D
+	if mask != null:
+		mask.global_transform = placed
+
+# Whether ego (or the scene centre without him) is under a ceiling.
+func _under_ceiling() -> bool:
+	var bsp = get_node_or_null("BSPPreview") as Node3D
+	if bsp == null:
+		return false
+	var feet: Vector3 = bsp.global_transform * (_player_world_feet() if player_body != null and is_instance_valid(player_body) else scene_preview_bounds_center)
+	# Five rays from head height, ego's spot and a body height around it: at
+	# least four must hit (a sign or an arch over him outdoors isn't a ceiling;
+	# RC1).
+	var head := _character_head_height(bsp)
+	var up := Vector3.UP * maxf(scene_preview_size.length(), 4.0)
+	var hits := 0
+	for offset in [Vector3.ZERO, Vector3(head, 0, 0), Vector3(-head, 0, 0), Vector3(0, 0, head), Vector3(0, 0, -head)]:
+		var from: Vector3 = feet + offset + Vector3.UP * head
+		if not _bsp_ray(from, from + up).is_empty():
+			hits += 1
+	return hits >= 4
+
+# About a character's height in preview units (GK3 world units are ~inches;
+# Gabriel's model is ~72 tall).
+func _character_head_height(bsp: Node3D) -> float:
+	return 72.0 * absf(bsp.global_transform.basis.get_scale().y)
+
+# Preview-space point inside the room for the interior shadow light (see
+# _aim_character_light), found with rays against the BSP collision mesh.
+func _interior_light_position(bsp: Node3D) -> Vector3:
+	var feet: Vector3 = bsp.global_transform * _player_world_feet()
+	var span := maxf(scene_preview_size.length(), 4.0)
+	# Search from head height: rugs, steps and tables near the floor aren't the
+	# ceiling (LBY put the light on the floor).
+	var head := feet + Vector3.UP * _character_head_height(bsp)
+	var ceiling := span * 0.25   # no ceiling found: a quarter of the scene up
+	var hit := _bsp_ray(head, head + Vector3.UP * span)
+	if not hit.is_empty():
+		ceiling = (hit["position"] as Vector3).y - feet.y
+	var point := feet + Vector3.UP * (ceiling * 0.8)
+	var toward = bsp.global_transform * _global_light_world - point
+	toward.y = 0.0
+	if toward.length_squared() > 0.000001:
+		var reach: float = toward.length()
+		var dir: Vector3 = toward / reach
+		var wall := _bsp_ray(point, point + dir * reach)
+		if not wall.is_empty():
+			reach = point.distance_to(wall["position"])
+		point += dir * (reach * 0.5)
+	return point
+
+# First hit on the BSP collision mesh between two preview-space points
+# (other colliders are skipped); {} if none.
+func _bsp_ray(from: Vector3, to: Vector3) -> Dictionary:
+	var collision = get_node_or_null("BSPPreview/BSPCollision") as CollisionObject3D
+	var space_state = get_world_3d().direct_space_state
+	if collision == null or space_state == null:
+		return {}
+	var query = PhysicsRayQueryParameters3D.create(from, to)
+	query.collision_mask = collision.collision_layer
+	query.hit_back_faces = true
+	var exclude: Array[RID] = []
+	if player_body != null and is_instance_valid(player_body):
+		exclude.append(player_body.get_rid())
+	for _i in 16:
+		query.exclude = exclude
+		var hit: Dictionary = space_state.intersect_ray(query)
+		if hit.is_empty() or hit.get("collider") == collision:
+			return hit
+		exclude.append(hit["rid"])
+	return {}
 
 # ---- Mouse look (M / middle mouse button) ----
 # Two mouse modes: the default point-and-click interaction, and mouse look,
@@ -1652,7 +1869,10 @@ func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, obje
 	var unresolved_texture_names = {}
 	var lightmap_atlas: Image = mesh_bundle.get("lightmap_atlas", null)
 	var lightmap_texture: ImageTexture = ImageTexture.create_from_image(lightmap_atlas) if lightmap_atlas != null else null
-	for texture_name in mesh_bundle["surface_texture_names"]:
+	var translucent_flags: Array = mesh_bundle.get("surface_translucent", [])
+	for surface_index in mesh_bundle["surface_texture_names"].size():
+		var texture_name: String = mesh_bundle["surface_texture_names"][surface_index]
+		var translucent: bool = surface_index < translucent_flags.size() and int(translucent_flags[surface_index]) != 0
 		if texture_name != "" and _resolve_texture_asset_name(result_data, texture_name) == "":
 			unresolved_texture_names[texture_name] = true
 		var material = _create_surface_material(result_data, texture_name, attempted_texture_names, texture_cache, normal_texture_cache)
@@ -1660,7 +1880,10 @@ func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, obje
 			textured_surface_count += 1
 		if lightmap_texture != null:
 			var lightmapped = _create_lightmapped_material(material.albedo_texture, lightmap_texture)
-			if _graphics_setting("modern_shadows"):
+			if translucent:
+				lightmapped.shader = lightmapped_translucent_shader()
+				lightmapped.set_meta("translucent", true)
+			elif _graphics_setting("modern_shadows"):
 				lightmapped.shader = LIGHTMAPPED_SHADOWED_SHADER
 			lightmapped.set_shader_parameter("object_hidden_mask", objects.mask_texture)
 			lightmapped.set_shader_parameter("use_object_mask", true)
@@ -1669,6 +1892,18 @@ func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, obje
 		else:
 			surface_materials.append(material)
 	return { "materials": surface_materials, "textured": textured_surface_count, "unresolved": unresolved_texture_names }
+
+# BSP shadow/decal surfaces (asset_loader BSP_SHADOW_TEXTURE_FLAG): the same
+# lightmapped shader (their lightmap is the neutral texel, x2 = 1), multiplied
+# onto what's behind, two-sided, not writing depth (gengine Renderer::Render
+# translucent world pass: BlendMode::Multiply, no depth write, CullMode::None).
+static var _lightmapped_translucent_shader: Shader
+
+static func lightmapped_translucent_shader() -> Shader:
+	if _lightmapped_translucent_shader == null:
+		_lightmapped_translucent_shader = Shader.new()
+		_lightmapped_translucent_shader.code = LIGHTMAPPED_SHADER.code.replace("render_mode unshaded, cull_back;", "render_mode unshaded, blend_mul, depth_draw_never, cull_disabled, shadows_disabled;")
+	return _lightmapped_translucent_shader
 
 # ---- Scene BSP override (gengine Scene::OverrideSceneAsset; Sheep SetScene, binoculars) ----
 # Only the geometry changes: actors, positions and the camera stay, and the
@@ -1850,7 +2085,7 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
 	material.alpha_scissor_threshold = 0.1
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_PER_PIXEL
-	material.normal_enabled = true
+	material.normal_enabled = false   # set with the normal map (generated_normal_maps)
 	material.roughness = 0.9
 	material.metallic = 0.0
 	material.normal_scale = 2.0
@@ -1860,6 +2095,7 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 		material.albedo_texture = texture_cache[resolved_texture_name]
 		if normal_texture_cache.has(resolved_texture_name):
 			material.normal_texture = normal_texture_cache[resolved_texture_name]
+			material.normal_enabled = true
 		return material
 	if resolved_texture_name == "" or attempted_texture_names.size() >= MAX_INITIAL_SCENE_TEXTURES:
 		return material
@@ -1871,12 +2107,13 @@ func _create_surface_material(result_data: Dictionary, texture_name: String, att
 		# albedo_color multiplies the texture: the placeholder tint must not stay.
 		material.albedo_color = Color.WHITE
 		material.albedo_texture = texture
-		if ENABLE_GENERATED_NORMAL_MAPS:
+		if _graphics_setting("generated_normal_maps"):
 			var normal_image = asset_loader.get_cached_normal_map_image(resolved_texture_name, texture_image, GENERATED_NORMAL_STRENGTH)
 			if normal_image != null:
 				var normal_texture = ImageTexture.create_from_image(normal_image)
 				normal_texture_cache[resolved_texture_name] = normal_texture
 				material.normal_texture = normal_texture
+				material.normal_enabled = true
 	return material
 
 # Spawns the scene's actors and props where GK3 puts them (gengine Scene::Load,
@@ -2041,8 +2278,10 @@ static func _timeblock_order(timeblock: String) -> int:
 # get_or_build_actor_mesh / GK3ModelRig). gengine MeshRenderer: each submesh
 # material is its texture (or white) times this color.
 func _model_surface_colors(model_asset: String) -> Array:
+	return _model_surface_colors_of(asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, model_asset)))
+
+func _model_surface_colors_of(decoded: Dictionary) -> Array:
 	var colors = []
-	var decoded = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, model_asset))
 	for mesh_block in decoded.get("meshes", []):
 		for sub in mesh_block.get("submeshes", []):
 			if (sub.vertices as PackedVector3Array).is_empty() or (sub.indices as PackedInt32Array).is_empty():
@@ -2075,11 +2314,14 @@ func _spawn_world_model(world_root: Node3D, model_name: String, node_name: Strin
 	mesh_instance.name = "Mesh"
 	mesh_instance.mesh = mesh
 	mesh_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	if not is_actor:
+		mesh_instance.layers = LAYER_PROPS   # actors get LAYER_ACTORS in _apply_graphics_settings
 	var attempted = {}
 	var texture_cache = {}
 	var normal_cache = {}
 	var surface_names: Array = bundle["surface_texture_names"]
-	var colors = _model_surface_colors(resolved)
+	var decoded: Dictionary = asset_loader.decode_gk3_model(asset_loader.read_asset(current_result_data, resolved))
+	var colors = _model_surface_colors_of(decoded)
 	for i in range(surface_names.size()):
 		var material = _create_surface_material(current_result_data, surface_names[i], attempted, texture_cache, normal_cache)
 		if i < colors.size():
@@ -2087,9 +2329,53 @@ func _spawn_world_model(world_root: Node3D, model_name: String, node_name: Strin
 		mesh_instance.set_surface_override_material(i, material)
 	node.add_child(mesh_instance)
 	node.visible = visible
+	var pivot: Variant = null if is_actor else asset_loader.billboard_pivot(decoded)
+	if pivot != null:
+		_billboards.append([node, pivot, node.transform * (pivot as Vector3)])
+		_update_billboard(_billboards[-1], get_viewport().get_camera_3d())
 	if scene_objects != null:
 		scene_objects.register_box(model_name, node, _world_aabb(mesh_instance), noun, verb, visible, _world_faces(mesh_instance))
 	return node
+
+# Billboard models (MOD flags & 2: trees, the church's saint statues) turn
+# about the vertical axis to face the camera every frame, keeping their pivot
+# in place (gengine Billboard::OnLateUpdate: the model's +Z follows the camera's
+# forward on the floor plane). Runs just before drawing, after the camera moved.
+func _update_billboards() -> void:
+	if _billboards.is_empty():
+		return
+	var camera := get_viewport().get_camera_3d()
+	var kept: Array = []
+	for entry in _billboards:
+		var node = entry[0]
+		if node == null or not is_instance_valid(node) or not node.is_inside_tree():
+			continue
+		kept.append(entry)
+		if _update_billboard(entry, camera):
+			_dirty_model_geometry[str(node.get_meta("model_name", "")).to_lower()] = node
+	_billboards = kept
+
+# A billboard's transform in its parent's space: turned about +Y so the model's
+# +Z points along the camera's forward (in the parent's space, flattened), with
+# the model-space pivot kept at anchor.
+static func billboard_transform(pivot: Vector3, anchor: Vector3, camera_forward: Vector3) -> Transform3D:
+	var turn := Basis(Vector3.UP, atan2(camera_forward.x, camera_forward.z))
+	return Transform3D(turn, anchor - turn * pivot)
+
+# Returns true when the billboard turned (its picking geometry is stale).
+func _update_billboard(entry: Array, camera: Camera3D) -> bool:
+	var node := entry[0] as Node3D
+	var parent := node.get_parent() as Node3D
+	if camera == null or parent == null:
+		return false
+	var forward: Vector3 = parent.global_transform.basis.inverse() * -camera.global_transform.basis.z
+	if Vector2(forward.x, forward.z).length_squared() < 0.000001:
+		return false
+	var placed := billboard_transform(entry[1], entry[2], forward)
+	if node.transform.is_equal_approx(placed):
+		return false
+	node.transform = placed
+	return true
 
 func _world_faces(mesh_instance: MeshInstance3D) -> PackedVector3Array:
 	var to_world = mesh_instance.get_parent().transform * mesh_instance.transform
@@ -3619,6 +3905,10 @@ func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name
 	var material = model.rig.materials[surface].duplicate()
 	material.albedo_texture = texture
 	material.set_meta("texture_name", texture_name)
+	if material is StandardMaterial3D:
+		# The old texture's normal map doesn't fit the new one.
+		(material as StandardMaterial3D).normal_texture = null
+		_refresh_normal_map(material as StandardMaterial3D, _graphics_setting("generated_normal_maps"))
 	_refresh_water_pass(material, _graphics_setting("modern_water"))
 	model.rig.materials[surface] = material
 	model.rig.dirty = true

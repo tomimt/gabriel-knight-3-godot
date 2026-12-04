@@ -637,6 +637,46 @@ runtime, so a Sheep compiler was the prerequisite.
     - mouse picking stays exact (the click ray lands within 0.03 units of the
       target)
   - `tests/test_fonts.gd` now 49 checks.
+  - Aspect ratio (2026-12-04; Options row "Aspect ratio", GameSettings `[display]
+    aspect_ratio`): Display (default, the window's own), 4:3 (the original
+    640x480), 16:10, 16:9 or 21:9.
+    - A fixed ratio sets the content size to the largest rect of that shape in the
+      window (`GameSettings.view_size_for`) with `content_scale_aspect = KEEP`.
+      Godot draws the game there 1:1 (3D still at native pixels) with black bars,
+      and nothing stretches. The UI scale follows the fitted height.
+    - Verified on 1920x1080: 4:3 gives 1440x1080 (side bars), 21:9 gives 1920x824
+      (top/bottom bars), and the HUD and 3D view fit inside the rect.
+    - `tests/test_fonts.gd` now 70 checks.
+
+- [x] BSP shadow/decal surfaces (2026-12-04): Larry's car in LHE stood on a pale
+  opaque quad.
+  - BSP surfaces with flag 64 (gengine `BSPSurface::kShadowTextureFlag` /
+    `IsTranslucent`: some RC1, ARM, CDB, LHE, PLO, TE5 objects) skipped the lightmap
+    but were drawn opaque. gengine draws them after the opaque world with a
+    multiply blend, no depth write and no culling (`Renderer::Render`, "Render
+    Translucent World Geometry").
+  - `asset_loader._build_mesh_from_geometry` now gives them their own mesh surface
+    (`surface_translucent`, mesh cache bumped to `meshes_v5`). Their material uses
+    `interpreter.lightmapped_translucent_shader()`: gk3_lightmapped with
+    `blend_mul, depth_draw_never, cull_disabled`, left alone by the modern-shadows
+    shader swap.
+  - LHE has three: `rc1genvanshadow` (the car shadow), `HecarTireTracksShadow` and
+    `lhewindowglass`. Verified: the car shadow darkens the ground, with no quad.
+  - `tests/test_bsp_translucent.gd`: 5 checks.
+
+- [x] Generated normal maps as an option (2026-12-04; "Experimental: generated normal
+  maps", GameSettings `[graphics] generated_normal_maps`, off by default).
+  - Model materials (props, actors) used to always get a normal map from
+    `asset_loader.generate_normal_map_image`, behind a hard-coded
+    `ENABLE_GENERATED_NORMAL_MAPS = true`. It's now a setting, which isn't in the
+    original. Only lit materials show it: props, and actors under modern lighting.
+    BSP surfaces are lightmapped and never had one.
+  - Live toggle (`interpreter._apply_normal_maps` over `_scene_materials()`, the
+    gatherer shared with modern water). Turning it on generates maps for materials
+    created while it was off, using the same disk cache key, and takes 84-266 ms.
+    MTEXTURES texture swaps drop the old normal map and regenerate it.
+  - Verified: R25 87/87 and MOP 92/92 textured materials switch both ways.
+  - `tests/test_fonts.gd` now 72 checks.
 
 - [x] Walking facing (gengine GKActor mModelFacingHelper / GetModelFacingDirection
   scenario A, Scene: DOR_<model> per actor).
@@ -911,8 +951,18 @@ runtime, so a Sheep compiler was the prerequisite.
     from the scene's Godot lights plus a 0.6 grey key light from the SIF globalLight.
     This is not the original look, and the 8-lights-per-object limit can flicker again.
   - **Real-time character shadows:**
-    - A directional `CharacterShadowLight` aimed from the globalLight toward ego (at
-      least ~35° down), orthogonal shadow map, with the BSP not casting.
+    - `CharacterShadowLight` is placed once per scene (gengine's uLightPos is a
+      fixed point). It used to aim at ego, so all shadows swung as he walked.
+      - Under a ceiling (at least 4 of 5 upward rays around ego hit the BSP;
+        not the skybox test, since rooms with windows have a skybox): an
+        `OmniLight3D` inside the room. From ego's spot at the time it sits 80% of
+        the way to the ceiling, then moves toward the globalLight, at most halfway
+        to the nearest wall. Range is 4× the scene and there's no falloff.
+      - In the open: a directional light from the globalLight toward the scene
+        centre (at least 35° down), with an orthogonal shadow map.
+      - Why the point light: a directional light acts like a sun outside the BSP.
+        The roof, the storey above, etc. shadowed the whole LBY/R25 floor, so the
+        mask cancelled every character shadow there.
     - The BSP swaps to `shaders/gk3_lightmapped_shadowed.gdshader`: lit, but the
       light's own contribution is ignored, and only its shadow attenuation darkens the
       lightmapped texel (strength 0.6). Unshadowed surfaces look unchanged.
@@ -925,7 +975,80 @@ runtime, so a Sheep compiler was the prerequisite.
       dark-end toe. R25/LBY with shadows on: 0.264/0.175, against 0.270/0.181
       without. Actors under modern lighting already render darker than the
       original (Gabriel 0.41 vs 0.54), so their lights stay as they are.
-  - Layers: BSP = 4, characters = 2, the rest = 1. Scene Omni lights and the sun are
+    - Casters fix (2026-12-04): props were casting too. Godot 4.3+ picks shadow
+      casters by `shadow_caster_mask`, which defaults to all layers, not by the
+      cull mask. Since the BSP doesn't cast, prop shadows went through tabletops
+      onto the cloth below (cups and a carafe on a tablecloth's front) and the LBY
+      ceiling fans threw shadows into the room. Now `shadow_caster_mask =
+      LAYER_ACTORS | LAYER_BSP` (BSP added by the occlusion fix below).
+    - The shader also ignores the shadow on faces turned away from the light
+      (`smoothstep(0, 0.15, dot(NORMAL, LIGHT))`), so a character's shadow can't
+      reach the far side of a wall or a ceiling. Verified in LBY: Gabriel's and
+      the clerk's shadows remain, and the prop/fan patches are gone.
+    - Occlusion fix (2026-12-04): a character's shadow still went through walls
+      and furniture (the HAL wall, the LBY desk), because the BSP didn't cast, so
+      nothing stopped it. Now the BSP always casts, with a second light,
+      `CharacterShadowMask`. It has the same direction and shadow setup, it is
+      blue, and only the BSP casts into it or receives it. `light()` adds
+      `lit` for the grey light and `1 - lit` for the mask. The sum is 1 except where
+      only a character blocks the light. So the BSP's own shadows, already in the
+      lightmap, cancel, and the BSP occludes character shadows. `NORMAL` is
+      now the visible face's normal from `dFdx/dFdy(VERTEX)`: the BSP's stored
+      normals point away from the visible side, which inverted the facing test.
+    - Brightness recalibration: the old `0.5x` inverse was measured with two lit
+      passes, because the exterior `SceneSun` reaches the BSP pass despite its cull
+      mask. Interiors only had one. One additive pass shows
+      `linear_to_srgb(srgb_to_linear(ALBEDO) * DIFFUSE)` (ALBEDO 0.5 with DIFFUSE
+      2/3/4 measured 175/210/239, predicted 175/210/238). Now `light()` ignores
+      any other directional light, and `lit_pass_input` is the one-pass inverse:
+      the identity with a dark-end toe. LBY/R25/HAL with shadows on:
+      0.179/0.267/0.155, against 0.182/0.272/0.156 without.
+    - Prop shadows option (2026-12-04): Options → "Experimental: real-time prop
+      shadows" (`GameSettings.prop_shadows`; it can only be ticked with character
+      shadows on). Scene models from `_spawn_world_model` (furniture, trees,
+      signs, ...; not the BSP) go on their own layer, `LAYER_PROPS` = 8. With
+      the option on, it is added to `CharacterShadowLight.shadow_caster_mask`.
+      The BSP now casts and the mask cancels its own shadows, so the old problem
+      of prop shadows going through tabletops can't come back. Model materials
+      are alpha-scissored with culling off, so tree and foliage cards cast cutout
+      shadows. Props and characters don't receive shadows (baked or unshaded
+      materials). Verified in RC1: with the option on, prop shadows darken the
+      steps and the ground. `tests/test_fonts.gd` now 77 checks.
+  - Banding / exterior brightness fix (2026-12-04): bright bands on shallow
+    ground (in front of the hotel, LHE; the DIN buffet table), and LHE about
+    4% too bright with character shadows on. Causes and fixes:
+    - Each pass shows `linear_to_srgb(srgb_to_linear(ALBEDO) * DIFFUSE)`, so
+      the light's `lit` and the mask's `1 - lit` added up to more than the colour
+      wherever the shadow was partial. `light()` now uses `pass_diffuse`, which
+      makes each pass's output linear in its shadow term.
+    - The BSP self-shadow acne differed between the two shadow maps. Now
+      `CHARACTER_SHADOW_NORMAL_BIAS` = 4.5 (3× `SHADOW_NORMAL_BIAS`).
+    - The `lit_pass_input` toe is now 0.035.
+    - LHE/LBY/R25/DIN/HAL/RC1 with shadows on: 0.487/0.181/0.270/0.142/0.157/
+      0.382, against 0.486/0.182/0.272/0.143/0.156/0.384 without.
+  - Billboard models (2026-12-04): models whose MOD header flags have bit 2 set
+    (`decode_gk3_model` read the flag, but nothing used it) now turn to face
+    the camera every frame, about the vertical axis. Examples: tree and pine
+    leaves, lantern chains, the CHU saint statues ("...FF" models).
+    - This follows gengine `Billboard::OnLateUpdate`: the model's +Z follows
+      the camera's forward vector projected onto the floor plane, so all
+      billboards stay parallel to the view.
+    - The prop is moved back so its pivot stays put
+      (`Billboard::GetRotatePosition`). One mesh: the bottom centre of its
+      vertices. Several meshes: the mesh origin nearest the bounds centre.
+    - Code: `asset_loader.billboard_pivot`, `interpreter.billboard_transform`,
+      `_update_billboards` (on `RenderingServer.frame_pre_draw`, after the
+      camera moved). Picking geometry is refreshed lazily.
+    - Not yet checked against GK3.exe.
+    - Seen: RC1 (31 billboards), CHU (5 saints), CSE (6 trees).
+      `tests/test_billboard.gd`: 16 checks.
+  - Options tabs (2026-12-04): `options_panel.gd` is now a `TabContainer` with two
+    tabs. "General" has font, text size and preview, display, aspect ratio, UI
+    size, the camera speeds and the debug free camera. "Advanced graphics" has
+    shadow resolution and the experimental options. The panel keeps one size
+    across tabs (`use_hidden_tabs_for_min_size`). `tests/test_fonts.gd` now 80
+    checks.
+  - Layers: BSP = 4, characters = 2, props = 8, the rest = 1. Scene Omni lights and the sun are
     culled off the BSP layer.
   - Switching is live: the shaders, materials and light are swapped in place.
   - Verified: a test box and Gabriel cast shadows onto the BSP (difference images);

@@ -5,6 +5,8 @@ class_name GK3SceneMeshCache
 # user://gk3_cache/meshes so repeat launches skip the GDScript BSP parser.
 @export var mesh: ArrayMesh
 @export var surface_texture_names: PackedStringArray = PackedStringArray()
+# Per mesh surface: drawn translucent (BSP kShadowTextureFlag, multiply blend).
+@export var surface_translucent: PackedByteArray = PackedByteArray()
 @export var light_positions: PackedVector3Array = PackedVector3Array()
 @export var light_radii: PackedFloat32Array = PackedFloat32Array()
 @export var light_surfaces: PackedInt32Array = PackedInt32Array()

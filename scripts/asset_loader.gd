@@ -1075,13 +1075,15 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 	# v3: meshes carry lightmap UV2s, the lightmap atlas, and BSP object ids in
 	# vertex COLOR (r + g*256, see _build_mesh_from_geometry).
 	var cache_key = bsp_asset_name + ("__" + mul_name if mul_name != "" else "")
-	var cache_path = _cache_file_path("meshes_v4", cache_key)   # v4: GK3 winding kept
+	# v4: GK3 winding kept; v5: shadow-texture surfaces split out (surface_translucent).
+	var cache_path = _cache_file_path("meshes_v5", cache_key)
 	var cached = _load_cached_resource(cache_path)
 	if cached != null and cached.mesh != null:
 		return {
 			"ok": true,
 			"mesh": cached.mesh,
 			"surface_texture_names": Array(cached.surface_texture_names),
+			"surface_translucent": Array(cached.surface_translucent),
 			"lights": _lights_from_cache(cached),
 			"lightmap_atlas": cached.lightmap_atlas,
 			"object_names": cached.object_names,
@@ -1109,6 +1111,7 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 		"ok": true,
 		"mesh": built["mesh"],
 		"surface_texture_names": built["surface_texture_names"],
+		"surface_translucent": built["surface_translucent"],
 		"lights": geometry.get("lights", []),
 		"lightmap_atlas": atlas.get("image", null),
 		"object_names": geometry.get("object_names", PackedStringArray()),
@@ -1123,6 +1126,11 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 # Surfaces with these flags skip lightmapping (gengine BSPSurface::kIgnoreLightmapFlag
 # and kShadowTextureFlag; see BSPSurface::Activate).
 const BSP_IGNORE_LIGHTMAP_FLAG = 8 | 64
+# gengine BSPSurface::kShadowTextureFlag (IsTranslucent): car/van shadows and
+# other decals, drawn after the opaque world with a multiply blend, no depth
+# write and no culling (gengine Renderer::Render, "Render Translucent World
+# Geometry"). Without it the shadow texture shows as a pale opaque quad.
+const BSP_SHADOW_TEXTURE_FLAG = 64
 # Atlas texel used by surfaces without a lightmap: raw 128 x the 2x multiplier = 1.0.
 const LIGHTMAP_NEUTRAL_VALUE = 128.0 / 255.0
 
@@ -1208,8 +1216,14 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 		if source_surface_index >= 0 and source_surface_index < geometry["surface_names"].size():
 			texture_name = geometry["surface_names"][source_surface_index]
 		var group_key = texture_name if texture_name != "" else "__surface_%d" % int(source_surface_index)
+		# Translucent (shadow) surfaces get their own mesh surface and material.
+		var surface_lightmaps: Array = geometry.get("surface_lightmaps", [])
+		var surface_flags: int = int(surface_lightmaps[source_surface_index].get("flags", 0)) if source_surface_index < surface_lightmaps.size() else 0
+		var translucent: bool = (surface_flags & BSP_SHADOW_TEXTURE_FLAG) != 0
+		if translucent:
+			group_key += "#translucent"
 		if not mesh_surface_groups.has(group_key):
-			mesh_surface_groups[group_key] = {"texture_name": texture_name, "surfaces": []}
+			mesh_surface_groups[group_key] = {"texture_name": texture_name, "surfaces": [], "translucent": translucent}
 		mesh_surface_groups[group_key]["surfaces"].append(source_surface_index)
 
 	var vertices: PackedVector3Array = geometry["vertices"]
@@ -1222,6 +1236,7 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 	var rects: Array = atlas.get("rects", [])
 	var neutral_rect: Rect2i = atlas.get("neutral_rect", Rect2i())
 	var surface_texture_names = []
+	var surface_translucent = []
 	for group_key in mesh_surface_groups.keys():
 		var group = mesh_surface_groups[group_key]
 		var out_vertices = PackedVector3Array()
@@ -1269,7 +1284,8 @@ func _build_mesh_from_geometry(geometry: Dictionary, atlas: Dictionary = {}) -> 
 		surface_arrays[Mesh.ARRAY_INDEX] = out_indices
 		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, surface_arrays)
 		surface_texture_names.append(group.get("texture_name", ""))
-	return {"mesh": mesh, "surface_texture_names": surface_texture_names}
+		surface_translucent.append(1 if group.get("translucent", false) else 0)
+	return {"mesh": mesh, "surface_texture_names": surface_texture_names, "surface_translucent": surface_translucent}
 
 func _lights_from_cache(cached: Resource) -> Array:
 	var lights = []
@@ -1291,6 +1307,7 @@ func _store_scene_mesh_cache(cache_path: String, result: Dictionary) -> void:
 	var cache_resource = cache_script.new()
 	cache_resource.mesh = result["mesh"]
 	cache_resource.surface_texture_names = PackedStringArray(result["surface_texture_names"])
+	cache_resource.surface_translucent = PackedByteArray(result.get("surface_translucent", []))
 	var positions = PackedVector3Array()
 	var radii = PackedFloat32Array()
 	var surfaces = PackedInt32Array()
@@ -1451,6 +1468,55 @@ func decode_gk3_model(data: PackedByteArray) -> Dictionary:
 
 	result["ok"] = true
 	return result
+
+# Model-space point a billboard model turns about, or null if the model isn't a
+# billboard (MOD header flags & 2). gengine Billboard::GetRotatePosition:
+#  - one mesh: the bottom centre of its vertices (the mean of the vertices,
+#    accumulated and divided per submesh as gengine does, at the lowest y), in
+#    the mesh's transform;
+#  - several meshes (pine trees): the mesh origin nearest the model's bounds
+#    centre.
+static func billboard_pivot(model: Dictionary) -> Variant:
+	if not model.get("ok", false) or not model.get("billboard", false):
+		return null
+	var meshes: Array = model.get("meshes", [])
+	if meshes.is_empty():
+		return null
+	if meshes.size() == 1:
+		var sum := Vector3.ZERO
+		var min_y := INF
+		for sub in meshes[0].get("submeshes", []):
+			var points: PackedVector3Array = sub.get("local_vertices", PackedVector3Array())
+			if points.is_empty():
+				continue
+			for point in points:
+				sum += point
+				min_y = minf(min_y, point.y)
+			sum /= float(points.size())
+		if min_y == INF:
+			return null
+		sum.y = min_y
+		return (meshes[0].get("transform", Transform3D()) as Transform3D) * sum
+	var bounds := AABB()
+	var first := true
+	for mesh in meshes:
+		for sub in mesh.get("submeshes", []):
+			for point in (sub.get("vertices", PackedVector3Array()) as PackedVector3Array):
+				if first:
+					bounds = AABB(point, Vector3.ZERO)
+					first = false
+				else:
+					bounds = bounds.expand(point)
+	var center := bounds.get_center()
+	var best := Vector3.ZERO
+	var best_distance := INF
+	for mesh in meshes:
+		var origin: Vector3 = (mesh.get("transform", Transform3D()) as Transform3D).origin
+		var distance := origin.distance_squared_to(center)
+		if distance < best_distance:
+			best_distance = distance
+			best = origin
+	return best
 
 # Builds (or reuses a cached) ArrayMesh for a GK3 actor/prop .MOD model,
 # combining every mesh block's submeshes into one mesh (one surface each).

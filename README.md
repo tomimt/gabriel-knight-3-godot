@@ -92,8 +92,8 @@ owners and are not part of this project.
 - Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays,
   Ctrl+Shift+backquote (`` ` ``) the MiniConsole (a Sheep line such as `SetFlag("X")`, or a jump such as `R25 110A`).
 - On the driving map, click a location to go there. `Escape` or right click drives back to where you came from. That isn't in the original, which only lets you pick a location.
-- Right click → Options sets the display (windowed/fullscreen), UI size, font, text size, mouse look speed and camera move speed.
-- Options also sets the real-time shadow resolution (2048 / 4096 / 8192) and has four experimental graphics settings: modern (real-time) character lighting, real-time character shadows, modern water (an animated water shader with ripples, reflections and glints on the fountains and streams) and screen-space ambient occlusion. All four are off by default, which keeps the original look.
+- Right click → Options sets the display (windowed/fullscreen), aspect ratio (the display's own by default; 4:3 for the original look, with black bars instead of stretching), UI size, font, text size, mouse look speed and camera move speed.
+- The Options panel has two tabs. **General** covers text (font, size), display mode, aspect ratio, UI size and camera speeds. **Advanced graphics** sets the real-time shadow resolution (2048 / 4096 / 8192) and has six experimental graphics settings: modern (real-time) character lighting, real-time character shadows, real-time prop shadows (scene objects such as furniture and trees cast them too; needs character shadows), modern water (an animated water shader with ripples, reflections and glints on the fountains and streams), screen-space ambient occlusion and generated normal maps (surface relief on objects, derived from their textures). All six are off by default, which keeps the original look.
 - `F11` or `Alt+Enter` toggles fullscreen. The game renders at the screen's native resolution; the UI (verb icons, HUD, screens) scales up automatically on larger screens (2x at 1080p), or by the chosen UI size.
 
 ### Build the native helpers (optional, development only)

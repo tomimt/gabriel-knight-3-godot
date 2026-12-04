@@ -1,10 +1,11 @@
 extends Control
 class_name GK3OptionsPanel
 
-# GK3OptionsPanel — game options (GameSettings): font style (original GK3
-# bitmap fonts / modern) and text size (auto or a fixed scale), with a caption
-# preview, plus mouse-look and camera movement speeds. Changes apply and save
-# at once.
+# GK3OptionsPanel — game options (GameSettings) in two tabs. General: font
+# style (original GK3 bitmap fonts / modern) and text size with a caption
+# preview, display mode, aspect ratio, UI size, and the mouse-look and camera
+# movement speeds. Advanced graphics: shadow resolution and the experimental
+# graphics options. Changes apply and save at once.
 
 signal closed
 
@@ -24,11 +25,15 @@ var _move_value: Label
 var _free_camera: CheckBox
 var _modern_lighting: CheckBox
 var _modern_shadows: CheckBox
+var _prop_shadows: CheckBox
 var _modern_water: CheckBox
+var _normal_maps: CheckBox
 var _shadow_res: OptionButton
 var _ambient_occlusion: CheckBox
 var _window: OptionButton
 var _ui_scale: OptionButton
+var _aspect: OptionButton
+var _tabs: TabContainer
 
 
 func _init() -> void:
@@ -52,10 +57,12 @@ func _init() -> void:
 	title.text = "Options"
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	box.add_child(title)
-	var grid := GridContainer.new()
-	grid.columns = 2
-	grid.add_theme_constant_override("h_separation", 16)
-	box.add_child(grid)
+	_tabs = TabContainer.new()
+	_tabs.use_hidden_tabs_for_min_size = true   # same panel size on every tab
+	box.add_child(_tabs)
+	# General: text, display and controls.
+	var general := _add_tab("General")
+	var grid := _add_grid(general)
 	var font_label := Label.new()
 	font_label.text = "Font"
 	grid.add_child(font_label)
@@ -82,6 +89,16 @@ func _init() -> void:
 		if settings != null:
 			settings.set_window_mode("windowed" if i == 0 else "fullscreen"))
 	grid.add_child(_window)
+	var aspect_label := Label.new()
+	aspect_label.text = "Aspect ratio"
+	grid.add_child(aspect_label)
+	_aspect = OptionButton.new()
+	for t in ["Display", "4:3 (original)", "16:10", "16:9", "21:9"]:
+		_aspect.add_item(t)
+	_aspect.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_aspect_ratio(float(GameSettingsAspects.values()[i])))
+	grid.add_child(_aspect)
 	var ui_label := Label.new()
 	ui_label.text = "UI size (icons, screens)"
 	grid.add_child(ui_label)
@@ -92,17 +109,6 @@ func _init() -> void:
 		if settings != null:
 			settings.set_ui_scale(float(GameSettingsScales.values()[i])))
 	grid.add_child(_ui_scale)
-	var shadow_label := Label.new()
-	shadow_label.text = "Shadow resolution"
-	grid.add_child(shadow_label)
-	_shadow_res = OptionButton.new()
-	for t in ["Low (2048)", "Medium (4096)", "High (8192)"]:
-		_shadow_res.add_item(t)
-	_shadow_res.tooltip_text = "Sharpness of real-time shadows. Higher uses more video memory."
-	_shadow_res.item_selected.connect(func(i: int) -> void:
-		if settings != null:
-			settings.set_shadow_resolution(int(GameSettingsShadows.values()[i])))
-	grid.add_child(_shadow_res)
 	_look_speed = _add_speed_row(grid, "Mouse look speed")
 	_look_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
 	_look_speed.value_changed.connect(func(v: float) -> void:
@@ -115,57 +121,111 @@ func _init() -> void:
 		_move_value.text = "%.1fx" % v
 		if settings != null:
 			settings.set_camera_move_speed(v))
+	_free_camera = CheckBox.new()
+	_free_camera.text = "Debug: free camera (ignore camera bounds)"
+	_free_camera.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_debug_free_camera(on))
+	general.add_child(_free_camera)
+	_note = Label.new()
+	_note.text = "Original fonts scale in whole steps to stay sharp."
+	_note.modulate = Color(1, 1, 1, 0.7)
+	general.add_child(_note)
+	var preview_box := PanelContainer.new()
+	var preview_bg := StyleBoxFlat.new()
+	preview_bg.bg_color = Color(0.08, 0.08, 0.1)
+	preview_bg.set_content_margin_all(12)
+	preview_box.add_theme_stylebox_override("panel", preview_bg)
+	general.add_child(preview_box)
+	_preview = Label.new()
+	_preview.text = "Mosely, what are you doing here?"
+	_preview.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	preview_box.add_child(_preview)
+	# Advanced graphics: real-time shadows and the experimental (non-original) looks.
+	var graphics := _add_tab("Advanced graphics")
+	var graphics_grid := _add_grid(graphics)
+	var shadow_label := Label.new()
+	shadow_label.text = "Shadow resolution"
+	graphics_grid.add_child(shadow_label)
+	_shadow_res = OptionButton.new()
+	for t in ["Low (2048)", "Medium (4096)", "High (8192)"]:
+		_shadow_res.add_item(t)
+	_shadow_res.tooltip_text = "Sharpness of real-time shadows. Higher uses more video memory."
+	_shadow_res.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_shadow_resolution(int(GameSettingsShadows.values()[i])))
+	graphics_grid.add_child(_shadow_res)
 	_modern_lighting = CheckBox.new()
 	_modern_lighting.text = "Experimental: modern character lighting"
 	_modern_lighting.tooltip_text = "Characters are lit by real-time lights instead of the original lighting."
 	_modern_lighting.toggled.connect(func(on: bool) -> void:
 		if settings != null:
 			settings.set_modern_lighting(on))
-	box.add_child(_modern_lighting)
+	graphics.add_child(_modern_lighting)
 	_modern_shadows = CheckBox.new()
 	_modern_shadows.text = "Experimental: real-time character shadows"
 	_modern_shadows.toggled.connect(func(on: bool) -> void:
+		_prop_shadows.disabled = not on
 		if settings != null:
 			settings.set_modern_shadows(on))
-	box.add_child(_modern_shadows)
+	graphics.add_child(_modern_shadows)
+	_prop_shadows = CheckBox.new()
+	_prop_shadows.text = "Experimental: real-time prop shadows"
+	_prop_shadows.tooltip_text = "Objects in the scene (furniture, trees, ...) cast real-time shadows too. Needs character shadows."
+	_prop_shadows.disabled = true
+	_prop_shadows.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_prop_shadows(on))
+	graphics.add_child(_prop_shadows)
 	_modern_water = CheckBox.new()
 	_modern_water.text = "Experimental: modern water"
 	_modern_water.tooltip_text = "Fountains and streams use an animated water shader with ripples and reflections."
 	_modern_water.toggled.connect(func(on: bool) -> void:
 		if settings != null:
 			settings.set_modern_water(on))
-	box.add_child(_modern_water)
+	graphics.add_child(_modern_water)
+	_normal_maps = CheckBox.new()
+	_normal_maps.text = "Experimental: generated normal maps"
+	_normal_maps.tooltip_text = "Objects get surface relief from normal maps generated from their textures (characters too with modern lighting)."
+	_normal_maps.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_generated_normal_maps(on))
+	graphics.add_child(_normal_maps)
 	_ambient_occlusion = CheckBox.new()
 	_ambient_occlusion.text = "Experimental: ambient occlusion"
 	_ambient_occlusion.tooltip_text = "Soft contact shadows in corners and under characters and objects (screen-space)."
 	_ambient_occlusion.toggled.connect(func(on: bool) -> void:
 		if settings != null:
 			settings.set_ambient_occlusion(on))
-	box.add_child(_ambient_occlusion)
-	_free_camera = CheckBox.new()
-	_free_camera.text = "Debug: free camera (ignore camera bounds)"
-	_free_camera.toggled.connect(func(on: bool) -> void:
-		if settings != null:
-			settings.set_debug_free_camera(on))
-	box.add_child(_free_camera)
-	_note = Label.new()
-	_note.text = "Original fonts scale in whole steps to stay sharp."
-	_note.modulate = Color(1, 1, 1, 0.7)
-	box.add_child(_note)
-	var preview_box := PanelContainer.new()
-	var preview_bg := StyleBoxFlat.new()
-	preview_bg.bg_color = Color(0.08, 0.08, 0.1)
-	preview_bg.set_content_margin_all(12)
-	preview_box.add_theme_stylebox_override("panel", preview_bg)
-	box.add_child(preview_box)
-	_preview = Label.new()
-	_preview.text = "Mosely, what are you doing here?"
-	_preview.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	preview_box.add_child(_preview)
+	graphics.add_child(_ambient_occlusion)
+	var graphics_note := Label.new()
+	graphics_note.text = "Experimental options change the original look. All are off by default."
+	graphics_note.modulate = Color(1, 1, 1, 0.7)
+	graphics.add_child(graphics_note)
 	var close := Button.new()
 	close.text = "Close"
 	close.pressed.connect(close_panel)
 	box.add_child(close)
+
+# A tab page (a padded VBox) titled `title`.
+func _add_tab(title: String) -> VBoxContainer:
+	var margin := MarginContainer.new()
+	margin.name = title.replace(" ", "")
+	for side in ["margin_left", "margin_right", "margin_top", "margin_bottom"]:
+		margin.add_theme_constant_override(side, 10)
+	_tabs.add_child(margin)
+	_tabs.set_tab_title(_tabs.get_tab_count() - 1, title)
+	var page := VBoxContainer.new()
+	page.add_theme_constant_override("separation", 10)
+	margin.add_child(page)
+	return page
+
+func _add_grid(page: VBoxContainer) -> GridContainer:
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 16)
+	page.add_child(grid)
+	return grid
 
 # A label + [slider, value] row; returns the slider (0.1x-5x, default 1x).
 func _add_speed_row(grid: GridContainer, text: String) -> HSlider:
@@ -197,7 +257,10 @@ func open() -> void:
 		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
 		_modern_lighting.set_pressed_no_signal(bool(settings.modern_lighting))
 		_modern_shadows.set_pressed_no_signal(bool(settings.modern_shadows))
+		_prop_shadows.set_pressed_no_signal(bool(settings.prop_shadows))
+		_prop_shadows.disabled = not bool(settings.modern_shadows)
 		_modern_water.set_pressed_no_signal(bool(settings.modern_water))
+		_normal_maps.set_pressed_no_signal(bool(settings.generated_normal_maps))
 		_ambient_occlusion.set_pressed_no_signal(bool(settings.ambient_occlusion))
 		_shadow_res.select(maxi(0, GameSettingsShadows.values().find(int(settings.shadow_resolution))))
 		_window.select(1 if str(settings.window_mode) == "fullscreen" else 0)
@@ -206,6 +269,11 @@ func open() -> void:
 			if is_equal_approx(float(GameSettingsScales.values()[i]), float(settings.ui_scale)):
 				ui_index = i
 		_ui_scale.select(ui_index)
+		var aspect_index := 0
+		for i in GameSettingsAspects.values().size():
+			if is_equal_approx(float(GameSettingsAspects.values()[i]), float(settings.aspect_ratio)):
+				aspect_index = i
+		_aspect.select(aspect_index)
 		_font.select(0 if settings.is_original_font() else 1)
 		var index := 0
 		for i in GameSettingsScales.values().size():
@@ -246,6 +314,11 @@ func _unhandled_key_input(event: InputEvent) -> void:
 class GameSettingsScales:
 	static func values() -> Array:
 		return [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
+
+# GameSettings.ASPECT_RATIOS, for the same reason.
+class GameSettingsAspects:
+	static func values() -> Array:
+		return [0.0, 4.0 / 3.0, 16.0 / 10.0, 16.0 / 9.0, 21.0 / 9.0]
 
 # GameSettings.SHADOW_RESOLUTIONS, for the same reason.
 class GameSettingsShadows:

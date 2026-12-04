@@ -13,23 +13,31 @@ extends Node
 #   modern_lighting  experimental: characters lit by Godot's real-time lights
 #                    (per pixel) instead of the original baked ambient + key light
 #   modern_shadows   experimental: characters cast real-time shadows on the room
+#   prop_shadows     experimental, with modern_shadows: scene models (furniture,
+#                    trees, ...) cast those shadows too
 #   shadow_resolution  real-time shadow map size (directional shadow atlas):
 #                      2048 / 4096 / 8192
 #   ambient_occlusion  experimental: screen-space ambient occlusion (contact
 #                      darkening in corners and under characters/props)
 #   modern_water     experimental: water textures (fountains, streams) drawn with
 #                    an animated water shader (ripples, reflections, highlights)
+#   generated_normal_maps  experimental: normal maps derived from the model
+#                    textures (bumpy props, and actors under modern lighting)
 #   window_mode  "windowed" (maximized, native pixels) or "fullscreen" (borderless at
 #                the desktop resolution); F11 / Alt+Enter toggles
 #   ui_scale     0 = auto, or a fixed factor for all 2D UI (verb icons, HUD,
 #                screens, menus) over the native-resolution 3D view. Auto follows
 #                gengine UI::GetScaleFactor: floor(window height / 480), so the
 #                640x480-authored art keeps its proportions and stays pixel-exact.
+#   aspect_ratio 0 = the display's own, or a fixed width/height (4:3 = the
+#                original 640x480 game, 16:10, 16:9, 21:9). A fixed ratio shows
+#                the game in the largest rect of that shape, with black bars (no
+#                stretching).
 
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
 signal display_changed    # window mode / UI scale
-signal graphics_changed   # modern lighting / shadows / water / AO / shadow resolution
+signal graphics_changed   # modern lighting / shadows / water / AO / normal maps / shadow resolution
 
 const PATH := "user://settings.cfg"
 const FONT_ORIGINAL := "original"
@@ -41,6 +49,7 @@ const WINDOWED := "windowed"
 const FULLSCREEN := "fullscreen"
 const UI_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
 const SHADOW_RESOLUTIONS := [2048, 4096, 8192]
+const ASPECT_RATIOS := [0.0, 4.0 / 3.0, 16.0 / 10.0, 16.0 / 9.0, 21.0 / 9.0]
 
 var font_style := FONT_ORIGINAL
 var text_scale := 0.0
@@ -50,10 +59,13 @@ var debug_free_camera := false
 var window_mode := WINDOWED
 var modern_lighting := false
 var modern_shadows := false
+var prop_shadows := false
 var modern_water := false
 var shadow_resolution := 8192
 var ambient_occlusion := false
+var generated_normal_maps := false
 var ui_scale := 0.0
+var aspect_ratio := 0.0
 var path := PATH   # tests point this elsewhere
 
 
@@ -77,8 +89,22 @@ func sync_content_scale() -> void:
 	var size := root_window.size
 	if size.x <= 0 or size.y <= 0:
 		return
-	root_window.content_scale_size = size
-	root_window.content_scale_factor = effective_ui_scale(size.y)
+	var view := view_size_for(size, aspect_ratio)
+	# KEEP with the content size = the fitted rect: Godot draws the view there at
+	# 1:1 and fills the rest with black bars; IGNORE fills the window.
+	root_window.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE if view == size else Window.CONTENT_SCALE_ASPECT_KEEP
+	root_window.content_scale_size = view
+	root_window.content_scale_factor = effective_ui_scale(view.y)
+
+# The game view for a `window` of pixels: the window itself (aspect 0), or the
+# largest rect of `aspect` (width / height) that fits in it.
+static func view_size_for(window: Vector2i, aspect: float) -> Vector2i:
+	if aspect <= 0.0 or window.x <= 0 or window.y <= 0:
+		return window
+	var w := int(round(window.y * aspect))
+	if w <= window.x:
+		return Vector2i(w, window.y)
+	return Vector2i(window.x, mini(window.y, int(round(window.x / aspect))))
 
 # F11 / Alt+Enter toggle fullscreen anywhere.
 func _input(event: InputEvent) -> void:
@@ -102,12 +128,15 @@ func load_settings() -> void:
 	var mode := str(cfg.get_value("display", "window_mode", WINDOWED))
 	window_mode = mode if mode in [WINDOWED, FULLSCREEN] else WINDOWED
 	ui_scale = maxf(0.0, float(cfg.get_value("display", "ui_scale", 0.0)))
+	aspect_ratio = _known_aspect(float(cfg.get_value("display", "aspect_ratio", 0.0)))
 	modern_lighting = bool(cfg.get_value("graphics", "modern_lighting", false))
 	modern_shadows = bool(cfg.get_value("graphics", "modern_shadows", false))
+	prop_shadows = bool(cfg.get_value("graphics", "prop_shadows", false))
 	modern_water = bool(cfg.get_value("graphics", "modern_water", false))
 	var res := int(cfg.get_value("graphics", "shadow_resolution", 8192))
 	shadow_resolution = res if res in SHADOW_RESOLUTIONS else 8192
 	ambient_occlusion = bool(cfg.get_value("graphics", "ambient_occlusion", false))
+	generated_normal_maps = bool(cfg.get_value("graphics", "generated_normal_maps", false))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -119,11 +148,14 @@ func save_settings() -> void:
 	cfg.set_value("debug", "free_camera", debug_free_camera)
 	cfg.set_value("display", "window_mode", window_mode)
 	cfg.set_value("display", "ui_scale", ui_scale)
+	cfg.set_value("display", "aspect_ratio", aspect_ratio)
 	cfg.set_value("graphics", "modern_lighting", modern_lighting)
 	cfg.set_value("graphics", "modern_shadows", modern_shadows)
+	cfg.set_value("graphics", "prop_shadows", prop_shadows)
 	cfg.set_value("graphics", "modern_water", modern_water)
 	cfg.set_value("graphics", "shadow_resolution", shadow_resolution)
 	cfg.set_value("graphics", "ambient_occlusion", ambient_occlusion)
+	cfg.set_value("graphics", "generated_normal_maps", generated_normal_maps)
 	cfg.save(path)
 
 func set_font_style(style: String) -> void:
@@ -178,6 +210,13 @@ func set_modern_shadows(enabled: bool) -> void:
 	save_settings()
 	graphics_changed.emit()
 
+func set_prop_shadows(enabled: bool) -> void:
+	if enabled == prop_shadows:
+		return
+	prop_shadows = enabled
+	save_settings()
+	graphics_changed.emit()
+
 func set_modern_water(enabled: bool) -> void:
 	if enabled == modern_water:
 		return
@@ -199,6 +238,13 @@ func set_ambient_occlusion(enabled: bool) -> void:
 	save_settings()
 	graphics_changed.emit()
 
+func set_generated_normal_maps(enabled: bool) -> void:
+	if enabled == generated_normal_maps:
+		return
+	generated_normal_maps = enabled
+	save_settings()
+	graphics_changed.emit()
+
 func set_window_mode(mode: String) -> void:
 	if mode == window_mode or not mode in [WINDOWED, FULLSCREEN]:
 		return
@@ -214,6 +260,21 @@ func set_ui_scale(value: float) -> void:
 	ui_scale = value
 	save_settings()
 	display_changed.emit()
+
+func set_aspect_ratio(value: float) -> void:
+	value = _known_aspect(value)
+	if is_equal_approx(value, aspect_ratio):
+		return
+	aspect_ratio = value
+	save_settings()
+	display_changed.emit()
+
+# One of ASPECT_RATIOS (0 = the display's own) for a stored/requested value.
+static func _known_aspect(value: float) -> float:
+	for known in ASPECT_RATIOS:
+		if absf(float(known) - value) < 0.001:
+			return float(known)
+	return 0.0
 
 # The 2D UI scale for a window `window_height` pixels tall.
 func effective_ui_scale(window_height: float) -> float:
