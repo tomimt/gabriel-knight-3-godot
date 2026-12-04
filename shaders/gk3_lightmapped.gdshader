@@ -6,7 +6,7 @@
 // renderer, unshaded ALBEDO reaches the screen unchanged (0.214 in -> 54/255 out),
 // so no linear conversion is wanted.
 shader_type spatial;
-render_mode unshaded, cull_disabled;
+render_mode unshaded, cull_back;
 
 uniform sampler2D albedo_texture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D lightmap_texture : filter_linear, repeat_disable;

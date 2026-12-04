@@ -55,6 +55,11 @@ func scene_function(_function_name: String, done: Callable) -> void:
 func on_click(_object_name: String) -> bool:
 	return false
 
+# The scene class's hover (GK3.exe vtable +0x114): the cursor for the object under
+# the mouse, or "" to leave it to the normal scene hover (GK3CursorHover).
+func hover_cursor(_object_name: String) -> String:
+	return ""
+
 func advance(_delta: float) -> void:
 	pass
 

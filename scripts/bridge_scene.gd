@@ -21,7 +21,7 @@ extends GK3CustomScene
 #   FUN_0044594d  notify: the turn / jump / stand / turn-back chain and glows
 #   FUN_00445d46  turn animation names (GabTe1TurnC[C]<angle>)
 #   FUN_00446260  hover (+0x114): c_zoom over a square, c_point over the
-#                 floor hit test (not ported; the port has no cursor hook)
+#                 floor hit test (hover_cursor)
 #   FUN_004d5b85  the death layer calls the class handler with "restart"
 #
 # A notify code 1TJ: T is the turn ((code - 1000) / 10, 10 = none; the tens
@@ -122,6 +122,14 @@ func scene_function(function_name: String, done: Callable) -> void:
 			_finish(done)
 
 # FUN_00445e86.
+# FUN_00446260: c_zoom over a bridge square (TE5SQ*) unless a jump is under way.
+# Anything else is left to the normal hover (the exe sets c_point first, which
+# the normal hover then replaces or keeps).
+func hover_cursor(object_name: String) -> String:
+	if object_name.begins_with("TE5SQ") and not busy:
+		return "C_ZOOM"
+	return ""
+
 func on_click(object_name: String) -> bool:
 	if busy:
 		return true

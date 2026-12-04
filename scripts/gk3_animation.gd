@@ -104,7 +104,7 @@ func _add_row(section: String, e: PackedStringArray) -> void:
 		"MVISIBILITY":
 			node.merge({ "type": NODE_MODEL_VISIBILITY, "model": _key(e[1]), "mesh": -1, "submesh": -1 })
 			if e.size() > 4:
-				node.merge({ "mesh": e[2].to_int(), "submesh": e[3].to_int(), "visible": parse_bool(e[4]) })
+				node.merge({ "mesh": e[2].to_int(), "submesh": e[3].to_int(), "visible": parse_bool(e[4]) }, true)  # overwrite the -1 defaults
 			elif e.size() > 2:
 				node.visible = parse_bool(e[2])
 			else:

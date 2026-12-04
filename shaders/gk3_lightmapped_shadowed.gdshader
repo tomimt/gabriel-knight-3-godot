@@ -6,7 +6,7 @@
 // identical to the unlit shader. Ambient light is disabled, and other lights
 // are kept off this surface's visual layer.
 shader_type spatial;
-render_mode cull_disabled, ambient_light_disabled, specular_disabled;
+render_mode cull_back, ambient_light_disabled, specular_disabled;
 
 uniform sampler2D albedo_texture : filter_linear_mipmap, repeat_enable;
 uniform sampler2D lightmap_texture : filter_linear, repeat_disable;

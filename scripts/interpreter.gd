@@ -19,6 +19,8 @@ const CAMERA_SPRINT_SPEED = 6.0
 const CAMERA_PITCH_LIMIT = 1.5
 const FLIP_SCENE_GEOMETRY_X = true
 const LIGHTMAPPED_SHADER = preload("res://shaders/gk3_lightmapped.gdshader")
+const SKYBOX_SHADER = preload("res://shaders/gk3_skybox.gdshader")
+const GK3_DEFAULT_CAMERA_FOV = 60.0   # degrees, vertical (gengine SceneCamera / Camera mFovAngleRad)
 # Multiplier on top of GK3's own 2x lightmap brightness; 1.0 = original look.
 const LIGHTMAP_BRIGHTNESS = 1.0
 const SIF_PROXY_YAW_DEGREES = 0.0
@@ -83,6 +85,11 @@ var _strings = {}                            # STRINGS.TXT key (lower) -> text, 
 var mouse_look = false
 var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
+var _current_cursor = ""          # .CUR name shown now
+var _cursor_hover := GK3CursorHover.new()
+var _wait_cursor := GK3CursorHover.WaitStack.new()
+var _hover_mouse := Vector2(-1, -1)
+var _hover_timer := 0.0
 var _topic_choice_callback = Callable()   # a screen picks from a topic bar (fingerprint glasses)
 var _binocs = {}                  # binocular view state while it is up (see show_binocs)
 var _binocs_use_case_cache = {}   # parsed BINOCS.TXT
@@ -942,6 +949,7 @@ func _process(delta: float) -> void:
 	_update_blinks(delta)
 	_update_eyes(delta)
 	_update_heads(delta)
+	_update_hover_cursor(delta)
 	if custom_scene != null:
 		custom_scene.advance(delta)
 	if soundtracks != null:
@@ -1297,7 +1305,14 @@ func _clear_scene_preview_nodes() -> void:
 		if old_skybox:
 			_free_node_now(old_skybox)
 
+# Scene changes and restores run under the wait cursor (GK3.exe FUN_00520b49 /
+# FUN_0049a145 hold the FUN_00476d9f guard).
 func _show_selected_scene(result_data: Dictionary, report: Label) -> void:
+	_begin_wait_cursor()
+	_load_selected_scene(result_data, report)
+	_end_wait_cursor()
+
+func _load_selected_scene(result_data: Dictionary, report: Label) -> void:
 	_clear_scene_preview_nodes()
 	current_scene_is_interior = false
 	var active_location_key = _resolve_state_location_for_scene(result_data, current_scene_key)
@@ -1377,6 +1392,7 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	# Named BSP objects (beds, doors, hit tests): visibility mask + picking.
 	scene_objects = GK3SceneObjects.new()
 	scene_objects.setup(mesh, mesh_bundle.get("object_names", PackedStringArray()))
+	scene_objects.visibility_changed.connect(_sync_scene_texture_overlays)
 	scene_objects.surface_image = _surface_image_lookup(result_data, mesh_bundle)
 	scene_floor_faces = mesh.get_faces()
 	_floor_grid_faces_size = -1
@@ -1530,6 +1546,8 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 	for i in built.materials.size():
 		instance.set_surface_override_material(i, built.materials[i])
 	scene_objects = objects
+	scene_objects.visibility_changed.connect(_sync_scene_texture_overlays)
+	_sync_scene_texture_overlays()
 	_scene_override["name"] = asset.get_basename().to_upper()
 	_rebuild_bsp_collision()
 	print("SetScene: %s (BSP %s)" % [asset, bsp_name])
@@ -1550,6 +1568,7 @@ func _clear_scene_override() -> void:
 	scene_floor_faces = _scene_override.faces
 	_floor_grid_faces_size = -1
 	_scene_override = {}
+	_sync_scene_texture_overlays()
 
 func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_key: String) -> void:
 	var location_key = _resolve_state_location_for_scene(result_data, scene_key)
@@ -2126,7 +2145,7 @@ func _select_initial_room_camera(general_info: Dictionary, timeblock_info: Dicti
 					print("No room cameras parsed; using start-position camera: %s" % fallback_position_camera)
 					return candidate
 		print("No room cameras parsed; using scene-centered fallback camera")
-		return {"name": "fallback", "pos": Vector3(0, 0, 10), "angle": "0,0", "fov": 75.0}
+		return {"name": "fallback", "pos": Vector3(0, 0, 10), "angle": "0,0", "fov": GK3_DEFAULT_CAMERA_FOV}
 	var override_camera_name = _resolve_initial_position_camera_name(general_info, timeblock_info)
 	if override_camera_name != "":
 		for candidate in room_cameras:
@@ -2176,13 +2195,23 @@ func _update_camera_debug(message: String) -> void:
 	if camera_debug_label != null:
 		camera_debug_label.text = message
 
-func _apply_room_camera_view(camera: Camera3D, room_camera: Dictionary) -> void:
+# A cut to a SIF camera also sets its FOV: the entry's fov=, else 60 degrees
+# (gengine Scene::SetCameraPosition / SetCameraPositionForConversation; SceneCamera
+# defaults fov to 60). Before, an entry without fov kept the previous camera's,
+# so after a 20-30 degree dialogue close-up every later view stayed zoomed in.
+# The FOV is vertical (gengine RenderTransforms::MakePerspective; Godot keeps the
+# height), so a wide window shows more at the sides, not less at the top.
+# Glides (inspect, GlideToCameraAngle) keep the current FOV, as in gengine.
+func _apply_room_camera_view(camera: Camera3D, room_camera: Dictionary, apply_fov := true) -> void:
 	var camera_position = _transform_to_preview_space(room_camera.get("pos", Vector3.ZERO))
 	camera.position = camera_position
 	print("[MovementDebug] Initial SIF room camera '%s': raw_pos=%s -> camera_pos=%s" % [room_camera.get("name", ""), _format_vec3(room_camera.get("pos", Vector3.ZERO)), _format_vec3(camera_position)])
-	var camera_fov = str(room_camera.get("fov", "")).strip_edges()
-	if camera_fov != "":
-		camera.fov = float(camera_fov)
+	if apply_fov:
+		camera.keep_aspect = Camera3D.KEEP_HEIGHT
+		camera.fov = GK3_DEFAULT_CAMERA_FOV
+		var camera_fov = str(room_camera.get("fov", "")).strip_edges()
+		if camera_fov != "" and float(camera_fov) > 0.0:
+			camera.fov = clamp(float(camera_fov), 1.0, 179.0)
 	var look_target = camera.position + Vector3(0, 0, -32)
 	var camera_angle = str(room_camera.get("angle", "")).strip_edges()
 	camera_angle = camera_angle.replace("{", "").replace("}", "")
@@ -3300,7 +3329,11 @@ func _face_for(noun: String) -> Dictionary:
 		if node != null and is_instance_valid(node):
 			model_name = _model_name_of(node)
 			mesh_instance = node.get_node_or_null("Mesh") as MeshInstance3D
-	var face_id = model_name.get_basename().to_upper()
+	# CHARACTERS.TXT MouthName picks the face (gengine CharacterManager: LH2 -> LHO),
+	# else the model's own code.
+	_character_config(model_name)   # parses CHARACTERS.TXT once
+	var character: Dictionary = character_configs.get(model_name.get_basename().to_upper(), {})
+	var face_id = str(character.get("mouth_name", model_name.get_basename())).to_upper()
 	var config = GK3FaceEyes.resolve(_face_configs(), face_id)
 	if mesh_instance != null and mesh_instance.mesh != null and not config.is_empty():
 		var offset_parts = str(config.get("mouth offset", "0,0")).split(",")
@@ -3344,6 +3377,9 @@ func _setup_face_eyes(face: Dictionary) -> void:
 		if config.has("eyelids alpha channel"):
 			alpha = asset_loader.get_cached_texture_image(current_result_data, str(config["eyelids alpha channel"]).get_basename().to_upper() + ".BMP")
 		face["eyelids"] = GK3FaceEyes.apply_alpha(eyelids, alpha)
+		var opening = GK3FaceEyes.eye_opening(alpha)
+		if opening != null:
+			face["eye_opening"] = opening
 	var left = _eye_grid(str(config.get("left eye name", "")))
 	var right = _eye_grid(str(config.get("right eye name", "")))
 	if left.is_empty() and right.is_empty():
@@ -3470,8 +3506,23 @@ func _on_scene_texture(_scene: String, model_name: String, texture_name: String)
 	overlay.name = overlay_name
 	overlay.mesh = mesh
 	overlay.material_override = material
+	overlay.set_meta("stex_object", model_name.to_lower())
 	bsp.add_child(overlay)
 	scene_objects.set_object_drawn(model_name, false)
+	_sync_scene_texture_overlays()
+
+# An STEXTURES overlay stands in for its BSP object, so it follows the object's
+# HideSceneModel/ShowSceneModel state (R25 Window_Open$ hides R25BACKGROUND, whose
+# texture an ANM animates; left drawn, it blocks the Look_out_window camera). It
+# also hides while a SetScene override replaces the BSP it was cut from.
+func _sync_scene_texture_overlays() -> void:
+	var bsp = get_node_or_null("BSPPreview")
+	if bsp == null or scene_objects == null:
+		return
+	for child in bsp.get_children():
+		if child is MeshInstance3D and child.has_meta("stex_object"):
+			var object_name = str(child.get_meta("stex_object"))
+			child.visible = _scene_override.is_empty() and scene_objects.has_object(object_name) and scene_objects.is_visible(object_name)
 
 
 # ---- Dialogue (YAK lines, captions, speaker fidgets, conversations) ----
@@ -3975,7 +4026,7 @@ func _on_scene_request(kind: String, args: Array, done: Callable) -> void:
 			# yaw/pitch in degrees + GK3 world position, like a SIF camera entry.
 			var camera_node = get_node_or_null("Camera3D") as Camera3D
 			if camera_node != null:
-				_apply_room_camera_view(camera_node, { "name": "X", "pos": Vector3(float(args[2]), float(args[3]), float(args[4])), "angle": "{%f, %f}" % [float(args[0]), float(args[1])] })
+				_apply_room_camera_view(camera_node, { "name": "X", "pos": Vector3(float(args[2]), float(args[3]), float(args[4])), "angle": "{%f, %f}" % [float(args[0]), float(args[1])] }, false)
 		"camera_fov":
 			var camera_node = get_node_or_null("Camera3D") as Camera3D
 			if camera_node != null:
@@ -4157,7 +4208,12 @@ func _compose_face(face: Dictionary) -> void:
 			var placed = GK3FaceEyes.place(position, eyes.jitter, int(grid.a), int(grid.b))
 			var cell: Image = grid.cells[placed.cell.y * int(grid.a) + placed.cell.x]
 			var at = Vector2i(eyes[side + "_offset"]) + placed.pixel
-			composed.blit_rect(cell, Rect2i(Vector2i.ZERO, cell.get_size()), at)
+			if face.has("eye_opening"):
+				# Only through the eyelid opening (GK3FaceEyes.eye_opening).
+				var shown = GK3FaceEyes.masked_cell(cell, at, face.eye_opening, Vector2i(GK3FaceEyes.vec2(config, "eyelids offset")))
+				composed.blend_rect(shown, Rect2i(Vector2i.ZERO, shown.get_size()), at)
+			else:
+				composed.blit_rect(cell, Rect2i(Vector2i.ZERO, cell.get_size()), at)
 	if layers.has("E"):
 		_blend_face_layer(composed, layers["E"], GK3FaceEyes.vec2(config, "eyelids offset"))
 	elif face.has("eyelids"):
@@ -4958,6 +5014,7 @@ func _get_driving_screen() -> GK3DrivingScreen:
 		screen.path_data = GK3DrivingScreen.parse_path_data(asset_loader.read_asset(current_result_data, "PATHDATA.TXT").get_string_from_ascii())
 	screen.texture_loader = _texture_by_name
 	screen.text_lookup = _localized_string
+	screen.set_cursor = _set_game_cursor
 	var progress = scene_logic.progress
 	screen.get_timeblock = func() -> String: return str(progress.get_timeblock())
 	screen.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
@@ -4973,19 +5030,6 @@ func _get_driving_screen() -> GK3DrivingScreen:
 	screen.play_soundtrack = _play_soundtrack
 	screen.stop_soundtrack = func(soundtrack_name: String) -> void: _stop_soundtracks(soundtrack_name)
 	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
-	screen.loop_sound = func(sound_name: String) -> void:
-		_stop_sounds(sound_name)
-		var stream = _sound_stream(sound_name)
-		if stream == null:
-			return
-		var player = AudioStreamPlayer.new()
-		player.stream = stream
-		player.set_meta("sound_name", sound_name.to_upper())
-		player.add_to_group("gk3_sounds")
-		player.finished.connect(player.play)
-		add_child(player)
-		player.play()
-	screen.stop_sound = func(sound_name: String) -> void: _stop_sounds(sound_name)
 	screen.location_chosen.connect(func(location: String) -> void: _change_location(location.to_upper()))
 	screen.closed.connect(func() -> void:
 		if game_hud != null:
@@ -5231,6 +5275,19 @@ func _get_sidney_screen() -> GK3SidneyScreen:
 			if done.is_valid():
 				done.call())
 	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
+	screen.loop_sound = func(sound_name: String) -> void:
+		_stop_sounds(sound_name)
+		var stream = _sound_stream(sound_name)
+		if stream == null:
+			return
+		var player = AudioStreamPlayer.new()
+		player.stream = stream
+		player.set_meta("sound_name", sound_name.to_upper())
+		player.add_to_group("gk3_sounds")
+		player.finished.connect(player.play)
+		add_child(player)
+		player.play()
+	screen.stop_sound = func(sound_name: String) -> void: _stop_sounds(sound_name)
 	screen.ego_name = _ego_name
 	screen.get_timeblock = func() -> String: return str(progress.get_timeblock())
 	screen.get_flag = func(flag: String) -> bool: return bool(progress.get_flag(flag))
@@ -5327,11 +5384,31 @@ func show_fingerprint(noun: String) -> void:
 	_get_fingerprint_screen().show_object(noun, str(scene_logic.progress.get_timeblock()))
 
 # Mouse cursor from a GK3 .CUR file ("Hotspot=x,y", "Sprite Name=<bmp>",
-# "Frame Count=n": frames side by side); "" restores the default cursor.
+# "Frame Count=n": frames side by side); "" is the default cursor, c_point
+# (GK3.exe FUN_00476200(NULL)).
 func _set_game_cursor(cursor_name: String) -> void:
-	if cursor_name == "":
-		Input.set_custom_mouse_cursor(null)
+	var apply: Variant = _wait_cursor.set_normal(cursor_name)
+	if apply != null:
+		_apply_game_cursor(str(apply))
+
+# The wait cursor around blocking work (GK3CursorHover.WaitStack; GK3.exe
+# FUN_00476d9f / FUN_00476dea). The OS cursor changes at once, so it shows while
+# the main thread is busy.
+func _begin_wait_cursor() -> void:
+	var apply: Variant = _wait_cursor.begin()
+	if apply != null:
+		_apply_game_cursor(str(apply))
+
+func _end_wait_cursor() -> void:
+	var apply: Variant = _wait_cursor.end()
+	if apply != null:
+		_apply_game_cursor(str(apply))
+
+func _apply_game_cursor(cursor_name: String) -> void:
+	if asset_loader == null or current_result_data.is_empty():
 		return
+	if cursor_name == "":
+		cursor_name = GK3CursorHover.DEFAULT
 	var ui_factor = maxi(1, int(round(get_tree().root.content_scale_factor)))
 	var key = "%s@%d" % [cursor_name.to_upper(), ui_factor]
 	if not _cursor_cache.has(key):
@@ -5356,11 +5433,66 @@ func _set_game_cursor(cursor_name: String) -> void:
 					hotspot *= ui_factor
 				entry = { "texture": ImageTexture.create_from_image(image), "hotspot": hotspot }
 		_cursor_cache[key] = entry
+	if key == _current_cursor:
+		return
+	_current_cursor = key
 	var cursor = _cursor_cache[key]
 	if cursor == null:
 		Input.set_custom_mouse_cursor(null)
 	else:
 		Input.set_custom_mouse_cursor(cursor.texture, Input.CURSOR_ARROW, cursor.hotspot)
+
+# The scene hover cursor (GK3CursorHover; GK3.exe FUN_00500b06), run while the
+# scene takes mouse input. Re-picked when the mouse moves, else every 0.1 s
+# (objects move too).
+func _update_hover_cursor(delta: float) -> void:
+	if asset_loader == null or current_result_data.is_empty():
+		return
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	var scene_input = camera != null and not mouse_look and not changing_timeblock and not _ui_screen_showing() 			and not _ingame_menu_visible() and (action_bar == null or not action_bar.is_showing())
+	if not scene_input:
+		_cursor_hover.reset()
+		_hover_mouse = Vector2(-1, -1)
+		# Leaving the scene: drop a scene highlight (screens set their own cursors).
+		if not _current_cursor.begins_with(GK3CursorHover.DEFAULT + "@") and not is_fingerprint_showing() and not is_driving_screen_showing():
+			_set_game_cursor("")
+		return
+	# No scene interaction while an action plays (gengine GameCamera::SceneUpdateInteract
+	# leaves the cursor as it is).
+	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
+		_cursor_hover.reset()
+		return
+	var mouse = get_viewport().get_mouse_position()
+	if get_viewport().gui_get_hovered_control() != null:
+		_cursor_hover.reset()
+		_set_game_cursor("")
+		return
+	_hover_timer -= delta
+	if mouse == _hover_mouse and _hover_timer > 0.0:
+		return
+	_hover_mouse = mouse
+	_hover_timer = 0.1
+	var ray_origin = camera.project_ray_origin(mouse)
+	var ray = camera.project_ray_normal(mouse) * 200.0
+	var solid_hit = {}
+	var space_state = get_world_3d().direct_space_state
+	if space_state != null:
+		var query = PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray)
+		query.collision_mask = 1
+		if player_body != null and is_instance_valid(player_body):
+			query.exclude = [player_body.get_rid()]
+		solid_hit = space_state.intersect_ray(query)
+	var picked = _pick_scene_object(ray_origin, ray, solid_hit)
+	var object_name = str(picked.name) if not picked.is_empty() else _scene_object_name_under_ray(ray_origin, ray)
+	var noun = str(picked.get("noun", "")) if not picked.is_empty() else ""
+	var custom_cursor = custom_scene.hover_cursor(object_name) if custom_scene != null and object_name != "" else ""
+	var verb_cursor = ""
+	var verb = GK3CursorHover.hover_verb(str(picked.get("verb", "")), noun, inspect_noun) if not picked.is_empty() else ""
+	if verb != "" and scene_logic != null:
+		verb_cursor = str(scene_logic.verbs.get_verb_icon(verb).get("cursor", ""))
+	var cursor = _cursor_hover.update(object_name, noun, custom_cursor, verb_cursor)
+	if cursor != "":
+		_set_game_cursor(cursor)
 
 # ---- Text fonts and scaling (GameSettings; GK3UIFonts) ----
 
@@ -6077,8 +6209,13 @@ func _check_scene_triggers() -> void:
 	var xz = Vector2(feet.x, feet.z)
 	for trigger in scene_triggers:
 		if (trigger.rect as Rect2).has_point(xz) and scene_logic.actions.has_action(str(trigger.noun), "WALK"):
-			if scene_logic.actions.execute_action(str(trigger.noun), "WALK"):
-				player_body.stop_walking()
+			# Stop first: stop_walking() drops the pending walk callback, so stopping
+			# after the action started would orphan a walk/turn the action's Sheep
+			# began synchronously (LBY 110A FRONT_DESK:WALK -> SetConversation /
+			# WalkTo hung forever, blocking every later click). The approach that
+			# was under way (e.g. FRONT_DOOR:OPEN) is abandoned, as in gengine.
+			player_body.stop_walking()
+			scene_logic.actions.execute_action(str(trigger.noun), "WALK")
 			return
 
 # Creates the SIF custom= class for the scene just loaded (GK3.exe
@@ -6942,59 +7079,46 @@ func _show_scene_skybox(result_data: Dictionary, report: Label, scene_asset_name
 	if skybox_names.is_empty():
 		report.text += "\nSkybox: no faces defined in %s" % resolved_scene_asset
 		return
-	var loaded_faces = _create_camera_skybox(result_data, skybox_names)
+	var loaded_faces = _create_camera_skybox(result_data, skybox_names, float(scene_info.get("skybox_azimuth", 0.0)))
 	print("Skybox loaded: %d/%d faces" % [loaded_faces, skybox_names.size()])
 	report.text += "\nSkybox: %d/%d faces loaded" % [loaded_faces, skybox_names.size()]
 
-func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary) -> int:
-	var camera = get_node_or_null("Camera3D") as Camera3D
-	if not camera:
+# The scene skybox as the environment's sky (shaders/gk3_skybox.gdshader, after
+# gengine Skybox): sampled by view direction, so it stays put in the world while
+# the camera turns. Missing faces reuse another face (gengine CreateMeshAndCubemap).
+func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary, azimuth_degrees := 0.0) -> int:
+	var world_environment = _get_scene_environment()
+	if world_environment == null or world_environment.environment == null:
 		return 0
-	var old_skybox = camera.get_node_or_null("Skybox")
-	if old_skybox:
-		_free_node_now(old_skybox)
-	var skybox = Node3D.new()
-	skybox.name = "Skybox"
-	camera.add_child(skybox)
-	var corrected_names = skybox_names.duplicate()
-	var original_front = corrected_names.get("front", "")
-	corrected_names["front"] = corrected_names.get("back", "")
-	corrected_names["back"] = original_front
-	var faces = {
-		"left": [Vector3(-50, 0, 0), Vector3(0, PI / 2.0, 0)],
-		"right": [Vector3(50, 0, 0), Vector3(0, -PI / 2.0, 0)],
-		"front": [Vector3(0, 0, -50), Vector3(0, 0, 0)],
-		"back": [Vector3(0, 0, 50), Vector3(0, PI, 0)],
-		"up": [Vector3(0, 50, 0), Vector3(PI / 2.0, 0, 0)],
-		"down": [Vector3(0, -50, 0), Vector3(-PI / 2.0, 0, 0)],
-	}
-	var loaded_faces = 0
-	for face_name in faces:
-		if not corrected_names.has(face_name):
-			continue
-		var face_texture_name = str(corrected_names.get(face_name, "")).strip_edges()
+	# SCN key -> cubemap face (SceneAsset::FixGK3SkyboxTextures swaps front/back).
+	var face_keys = { "right": "pos_x", "left": "neg_x", "up": "pos_y", "down": "neg_y", "back": "pos_z", "front": "neg_z" }
+	var textures = {}
+	for key in face_keys:
+		var face_texture_name = str(skybox_names.get(key, "")).strip_edges()
 		if face_texture_name == "":
 			continue
 		var image = _load_gk3_texture_image(result_data, face_texture_name)
 		if image == null:
 			continue
-		if face_name == "up" or face_name == "down":
+		if key == "up" or key == "down":
 			image = _rotate_image_counterclockwise(image)
-		var quad = MeshInstance3D.new()
-		quad.name = "Skybox_%s" % face_name
-		var mesh = QuadMesh.new()
-		mesh.size = Vector2(100, 100)
-		quad.mesh = mesh
-		quad.position = faces[face_name][0]
-		quad.rotation = faces[face_name][1]
-		var material = StandardMaterial3D.new()
-		material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-		material.cull_mode = BaseMaterial3D.CULL_DISABLED
-		material.albedo_texture = ImageTexture.create_from_image(image)
-		quad.material_override = material
-		skybox.add_child(quad)
-		loaded_faces += 1
-	return loaded_faces
+		textures[face_keys[key]] = ImageTexture.create_from_image(image)
+	if textures.is_empty():
+		return 0
+	var fallback: Texture2D = textures.values()[0]
+	var material = ShaderMaterial.new()
+	material.shader = SKYBOX_SHADER
+	for key in face_keys:
+		material.set_shader_parameter(face_keys[key], textures.get(face_keys[key], fallback))
+	material.set_shader_parameter("azimuth", deg_to_rad(azimuth_degrees))
+	material.set_shader_parameter("flip_x", -1.0 if FLIP_SCENE_GEOMETRY_X else 1.0)
+	var sky = Sky.new()
+	sky.sky_material = material
+	var environment = world_environment.environment
+	environment.sky = sky
+	environment.background_mode = Environment.BG_SKY
+	environment.reflected_light_source = Environment.REFLECTION_SOURCE_DISABLED
+	return textures.size()
 
 func _resolve_texture_asset_name(result_data: Dictionary, texture_name: String) -> String:
 	var candidate = texture_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")

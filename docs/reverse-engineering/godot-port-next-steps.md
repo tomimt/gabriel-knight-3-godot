@@ -418,9 +418,9 @@ runtime, so a Sheep compiler was the prerequisite.
     SetCameraAngleType, UploadSceneLightmaps, ClearDefaultDialogueCamera, Add*,
     IsCameraGlideEnabled (= 1). Camera boundaries were implemented later (see
     "Camera bounds"); forced cuts lock the camera (see "Camera lock").
-  - Not implemented (warn + continue): ShowSidney. SetScene, the binoculars, the
-    fingerprint kit, the LSR book and the driving map (ShowDrivingInterface /
-    FollowOnDrivingMap) were added later (GK3 UI subsystems).
+  - ShowSidney, SetScene, the binoculars, the fingerprint kit, the LSR book and the
+    driving map (ShowDrivingInterface / FollowOnDrivingMap) were added later (GK3 UI
+    subsystems).
   - Tested: `tests/test_sheep_api.gd` — 74 checks, 0 failures.
 
 ## Save / load
@@ -644,6 +644,89 @@ runtime, so a Sheep compiler was the prerequisite.
     hip sway in that metric.
   - Tested: `tests/test_animation.gd` now 48 checks.
 
+- [x] ANM per-submesh visibility (2026-12-03):
+  - `MVISIBILITY` rows `frame,model,mesh,submesh,ON|OFF` lost their mesh and submesh.
+    `Dictionary.merge` doesn't overwrite by default, so the -1 defaults stayed.
+  - The animator then hid the whole model. Lady Howard vanished in MS3 110A because
+    her clothes anim LH2CLOTHES110A only hides her glasses (mesh 12).
+  - Now: gengine `ModelVisibilityAnimNode` → `MeshRenderer::SetVisibility(mesh,
+    submesh)`. `GK3ModelRig.hidden_surfaces` draws a hidden submesh with a discard
+    material in its own surface slot, so materials stay aligned and MTEXTURES still
+    apply.
+  - 28 of 4066 shipped ANMs use it. Besides Lady Howard's clothes anims (110A, 207A,
+    307A) and glasses anims, these include Larry's hat and pipe on/off, the Hesses'
+    glasses, EM2PACKOFF, GAGTE4GET*GLOVE1, GABJMP* (the gabmic prop), the CS8 pour
+    (VM3CS8POURC) and the CSE pails.
+  - Verified: MS3 110A shows Lady Howard with Estelle.
+
+- [x] BSP back-face culling, original winding (2026-12-03):
+  - RC1's signpost (RC2_SIGNPOST01) showed mirrored text. The BSP shaders drew both
+    sides (`cull_disabled`), so a sign's front texture showed through its back.
+    The back is a separate polygon with its own texture (RC2CHRCHSIGN /
+    RC2CHRCHSIGNBK, ...).
+  - Culling was off because `decode_gk3_bsp` re-oriented every triangle to face away
+    from the scene centre, which left the winding inconsistent.
+  - Now GK3's polygon winding is kept, and the lightmapped shaders cull back faces,
+    as gengine's opaque pass does (`Renderer`, `CullMode::Back`). The mesh cache
+    moved to `meshes_v4`.
+  - Verified: R25 and RC2 are closed with no missing walls; the RC1 signpost reads
+    correctly from all four sides.
+  - Still two-sided: model materials (`_create_surface_material`). gengine culls
+    those too.
+
+- [x] Faces use CHARACTERS.TXT MouthName (2026-12-03):
+  - Lady Howard (model LH2) had no lip sync or eyes. The face id was the model code,
+    but LH2's face is LHO (`MouthName=lho`; FACES.TXT [LHO], LHO_FACE,
+    LHO_MOUTHnn).
+  - Now `GK3CharacterConfig` keeps `mouth_name`, and `_face_for` uses it (gengine
+    CharacterManager faceIdentifier). Also fixes EM2, JA2, MA2, MOV, MO2, MO3,
+    VI2, VM1, VR3 and WI2.
+  - Tested: `tests/test_animation.gd` 66 checks.
+
+- [x] Camera FOV on cuts (2026-12-03):
+  - A cut to a SIF camera only set the FOV when the entry had `fov=`. Dialogue
+    cameras use 20-40 degrees, so after a conversation every later camera (and the
+    inspect glides, which keep the FOV) stayed zoomed in. The LBY register inspect
+    after talking to Jean or Emilio came out far too close.
+  - The base FOV was Godot's 75 degrees, not GK3's 60.
+  - Now every cut sets the entry's fov or 60 (gengine `Scene::SetCameraPosition` /
+    `SetCameraPositionForConversation`; `SceneCamera` default 60). The FOV is
+    vertical (`RenderTransforms::MakePerspective`; Camera3D `KEEP_HEIGHT`), so
+    widescreen adds width without cutting height. Glides keep the FOV, as in
+    gengine. The dev-only CutToCameraAngleX leaves it alone.
+  - Not checked against GK3.exe: whether the original's FOV is vertical. If it were
+    horizontal (at 4:3), the views would be 1.3x tighter than now.
+
+- [x] Skybox fixed in the world (2026-12-03):
+  - The six skybox quads were children of the camera, so the sky turned with the
+    view and stayed in place on screen.
+  - Now the SCN [SKYBOX] is the environment's sky (`shaders/gk3_skybox.gdshader`),
+    after gengine `Skybox`: a cubemap lookup by view direction. Faces follow
+    `GAPI_OpenGL::CreateCubemap` order and `SceneAsset::FixGK3SkyboxTextures`
+    (front/back swapped, up/down rotated counter-clockwise). The Godot direction
+    maps to GK3 axes by flipping X (`FLIP_SCENE_GEOMETRY_X`).
+  - SCN `azimuth` was ignored; now it rotates the sky (gengine `Skybox::SetAzimuth`,
+    `Matrix4::MakeRotateY`). Many exteriors use it (ARM 50, BEC -735, CEM/CHU -73,
+    CD1/CDB -70, ...). The sign follows gengine; not yet checked against GK3.exe.
+  - Verified in RC1: the panorama is continuous through a full turn and at steep
+    pitch (no seams). Tested: `tests/test_scene_asset.gd` 10 checks.
+
+- [x] STEXTURES overlays follow Show/HideSceneModel (2026-12-03):
+  - R25 WINDOW OPEN (`R25_ALL.SHP` Window_Open$) hides R25BACKGROUND, the painted
+    outside wall seen through the window. Then it cuts to `Look_out_window`, a
+    camera on the roof looking back in at Gabriel.
+  - An ANM animates R25BACKGROUND's texture, so it was drawn as an STEXTURES overlay
+    with the object mask off. HideSceneModel masked only the original triangles, and
+    the overlay stayed in front of the camera, showing a blurred brick wall.
+  - Now `interpreter._sync_scene_texture_overlays` shows an overlay only while its
+    object is visible (driven by `GK3SceneObjects.visibility_changed`). Overlays are
+    also hidden during a SetScene override.
+  - The camera lock while outside is not a port bug. SetForcedCameraCuts(1) locks the
+    camera (gengine `GameCamera` forced cinematic mode); WINDOW EXIT FROM_OUTSIDE
+    (GoInSide$) clears it. Verified live: outside view shows Gabriel in the window;
+    WINDOW EXIT returns inside with the camera free.
+  - Tested: `tests/test_animation.gd` now 65 checks.
+
 - [x] Model name resolution: a bare SIF model name now resolves to `<name>.MOD` first.
   - find_asset's extension fallback tries .BMP/.ACT/.ANM/.GAS/... before .MOD, so a
     model whose name matches another asset was never spawned. For example, Mosely
@@ -804,7 +887,7 @@ runtime, so a Sheep compiler was the prerequisite.
   - Not done: FlashLocation is implemented, but the hint system that calls it isn't.
   - Verified in game: R25 → map → PLO loads PLO with BikeLocation 12. Following
     Wilkes at 102P ends at PL4, and LER appears with Wilkes at LER.
-  - `tests/test_driving_screen.gd` — 71 checks, 0 failures.
+  - `tests/test_driving_screen.gd` — 76 checks, 0 failures.
 
 - [x] Sidney, stage 1 (shell): `scripts/sidney_screen.gd` (`GK3SidneyScreen`) and
   `scripts/sidney_files.gd` (`GK3SidneyFiles`); gengine Sidney, SidneyFiles,
@@ -970,7 +1053,7 @@ runtime, so a Sheep compiler was the prerequisite.
     drop Gabriel, BishopFallDie, crossing (CrossedBridge, GabeCrossedBridge$). The death
     screen sends "restart" to Bridge/Chess/Circle (FUN_004d5b85). Click picking
     (`GK3SceneObjects.pick_any`) now sees every hit-testable BSP object (hit tests too)
-    and, for TE5 and TE3, noun-less props. Hover cursors not ported.
+    and, for TE5 and TE3, noun-less props. Hover cursors: see "Hover cursors" below.
   - TE3 ring and pendulum (`scripts/circle_scene.gd`, `GK3CircleScene`): tuning from the
     shipped PENDULUM.TXT, the 24 ring blocks turning, Gabriel carried by the ring, side
     jumps with the exe's 800 ms slide, blade strikes by phase zone and block, grabbing
@@ -983,6 +1066,11 @@ runtime, so a Sheep compiler was the prerequisite.
     `_actors_without_floor_snap`). The fight itself is the shipped Sheep.
   - SIF [TRIGGERS] (gengine Scene::Update): the ego inside a rect runs <noun>:WALK
     (TE1's FLOOR / FLOOR_TILES light and unlight the board).
+    - Fixed 2026-12-03: the walk is stopped before the trigger action starts.
+      Stopping afterwards dropped the callback of a walk or turn the action had
+      already begun. In LBY 110A, walking out past the desk ran FRONT_DESK:WALK, which
+      then hung forever, and every later click was ignored. Verified: entering from
+      HAL and heading for FRONT_DOOR now plays Jean's lines and opens her topic bar.
   - Loaded on real data (CS2 212P, CHU 205P, TE1 309P, TE5 309P, TE3 309P, TE6 309P: classes, head
     placement, beam lengths, board, overlays, square placement and picks, ring turning,
     pendulum swing and strike blocks lining up with the blade); not played through yet.
@@ -1031,7 +1119,16 @@ runtime, so a Sheep compiler was the prerequisite.
   - Real data: a target 30 degrees right gives a -1.0 look; one above looks up; one
     behind gives none; an "he" look at 50 degrees turns the head about 46 degrees and
     the eyes cover the rest.
-  - `tests/test_face_eyes.gd` — 55 checks, 0 failures.
+  - Eye mask fix (2026-12-03):
+    - The eye bitmaps carry a dark maroon socket border. Their 24x25 cells are larger
+      than the eyelid ring and stick out of the eyelids rect, so the opaque blit
+      painted a maroon frame around every character's eyes.
+    - The cells are now drawn only through the eye opening: the inverted Eyelids Alpha
+      Channel (`GK3FaceEyes.eye_opening` / `masked_cell`). The ring then goes on top.
+      All 32 faces with eyes have an alpha channel.
+    - This is inferred from the data, not traced: the exe's layer compositor masking
+      is open (see the analysis doc).
+  - `tests/test_face_eyes.gd` — 62 checks, 0 failures.
 - [x] Movie captions: a movie's captions are `<movie>.YAK` (SpeakerCaption lines). The
   exe loads it when the movie starts, if captions are on (GK3.exe FUN_004d8021,
   ".yak" at 0x6eee3c), starts it as an animation with the movie (FUN_004d8378) and stops
@@ -1106,6 +1203,40 @@ runtime, so a Sheep compiler was the prerequisite.
   - `tests/test_sheep_api.gd` — 87 checks, 0 failures; `test_sheep_api_real.gd` — 0
     problems.
 
+- [x] Hover cursors (2026-12-03): `scripts/cursor_hover.gd` (`GK3CursorHover`), wired in
+  `interpreter._update_hover_cursor`. From GK3.exe:
+  - Scene hover `FUN_00500b06` / `FUN_00500e7d`:
+    - c_point when nothing is under the mouse or the object has no usable noun.
+    - An object's custom verb shows its VERBS.TXT cursor, e.g. C_EXIT_FORWARD.
+      INSPECT turns into INSPECT_UNDO on the object being inspected (`FUN_004da433`).
+    - Otherwise an interactive noun shows c_zoom. Moving straight onto another noun
+      switches between c_zoom and c_zoom_2, so neighbouring objects can be told apart.
+  - Custom scene hovers (vtable +0x114), via `GK3CustomScene.hover_cursor`:
+    - TE5 `FUN_00446260`: c_zoom over a square when not busy.
+    - TE3 `FUN_0045850e`: c_zoom over reachable ring blocks, c_grab over the pendulum
+      or the altar when grabbable.
+  - c_point is now the default cursor everywhere (`FUN_00476200(NULL)`); before, the
+    OS arrow showed.
+  - The scene hover is paused while an action plays, as in gengine; the cursor stays.
+  - Verified in R25 110A with a mouse sweep: the highlights alternate over
+    WINDOW/DUMB_WAITER/BED/DRESSER/..., and the exit shows C_EXIT_FORWARD.
+  - Driving map `FUN_0047dedc` (`GK3DrivingScreen.hover_step`): c_zoom over an
+    enabled location button, c_point elsewhere. "MapSwoosh" plays only when the hovered
+    button changes, which replaces the old play-on-mouse_entered. The cursor is left
+    alone while the map is busy (follow mode). Verified live: LHE → C_ZOOM and one
+    swoosh; off the button → C_POINT.
+  - c_wait (`GK3CursorHover.WaitStack`): a counted guard (`FUN_00476d9f` /
+    `FUN_00476dea`) wraps `interpreter._show_selected_scene`, which covers scene
+    changes (`FUN_00520b49`) and save restores (`FUN_0049a145`). The cursor set during
+    a wait is restored afterwards. Not ported: the 750 ms "Auto Wait Delay" stall
+    watchdog, a timer thread in the exe. C_WAIT.CUR has frames, but only the first
+    is shown, as with every .CUR.
+  - Fixed on the way: since 908ac55, `_get_driving_screen` set the Sidney anagram's
+    `loop_sound`/`stop_sound` callbacks. GK3DrivingScreen has no such members, so
+    the map failed to open with a script error, and the anagram's looped scramble
+    sound never played. Both callbacks now go to `_get_sidney_screen`.
+  - `tests/test_cursor_hover.gd`: 29 checks; `test_driving_screen.gd`: 76.
+
 ## Still open from Phases 1-3
 
 Gameplay-blocking:
@@ -1145,8 +1276,8 @@ Fidelity / polish:
   game_progress (done in Phase 3: dialogue, captions, lip sync, conversations).
 - [x] Videos from Sheep — PlayFullScreenMovie(X) and timeblock begin/end movies via
   `interpreter._play_movie` (launch-sequence conversion helpers). A separate
-  `cinematic_player.gd` turned out unnecessary. Not yet: movie captions, which the
-  launch sequence has for the intro.
+  `cinematic_player.gd` turned out unnecessary. Movie captions: `<movie>.YAK` starts
+  with the movie (see "Movie captions").
 
 ## Phase 5 — Debug/parity tooling
 

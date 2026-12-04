@@ -8,7 +8,8 @@ class_name GK3DrivingScreen
 #
 # - Map: DM_BASE.BMP fit to the window (aspect preserved) on black.
 # - Buttons: DM_<id>_UL.BMP (up) / DM_<id>.BMP (hover), at fixed pixel
-#   positions on the map. Hovering plays MAPSWOOSH.WAV; the tooltip is the
+#   positions on the map. Hover (FUN_0047dedc): c_zoom over an enabled button,
+#   c_point elsewhere; MAPSWOOSH.WAV when the hovered button changes. The tooltip is the
 #   STRINGS key "dm_<id>". Which buttons are enabled depends on the timeblock,
 #   flags and FOLLOW counts (enabled_buttons()).
 # - Blips: 6x6 dots moving along PATHDATA.TXT (nodes linked by point
@@ -90,6 +91,7 @@ var run_sheep := Callable()           # (sheep source, done)
 var play_soundtrack := Callable()     # (name)
 var stop_soundtrack := Callable()     # (name)
 var play_sound := Callable()          # (name)
+var set_cursor := Callable()          # (cursor name; "" = default c_point)
 
 var path_data := {}                   # parse_path_data() result
 var driving_from := ""                # where we drove from (ego start / follow start)
@@ -106,6 +108,7 @@ var _flashing: Array = []
 var _flash_timer := 0.0
 var _flash_count := 0
 var _flash_on := false
+var _hovered := ""                    # +0x1cc: the hovered button id ("" = none)
 
 const NPC1 := 0
 const NPC2 := 1
@@ -113,6 +116,16 @@ const EGO := 2
 
 
 # ---- Pure helpers (tested directly) ----
+
+# GK3.exe FUN_0047dedc (DrivingLayer hover, per frame, when not busy +0x1c0):
+# the hovered enabled button gets c_zoom, nothing hovered c_point. When the
+# hovered button differs from the last one (+0x1cc), its highlight goes on
+# (FUN_00481cd0(1)) and "MapSwoosh" plays (FUN_005ae090). +0x1cc is then set to
+# the hovered index, so leaving to empty map and coming back swooshes again.
+static func hover_step(hovered: String, last: String) -> Dictionary:
+	if hovered == "":
+		return { "cursor": "C_POINT", "swoosh": false }
+	return { "cursor": "C_ZOOM", "swoosh": hovered != last }
 
 # "110A" -> sortable day*100 + 24h hour (gengine Timeblock comparisons).
 static func timeblock_order(timeblock: String) -> int:
@@ -461,9 +474,6 @@ func _build() -> void:
 		var tip := str(text_lookup.call("dm_" + id)) if text_lookup.is_valid() else ""
 		button.tooltip_text = tip
 		var code: String = entry[0]
-		button.mouse_entered.connect(func() -> void:
-			if _interactive and not button.disabled and play_sound.is_valid():
-				play_sound.call("MAPSWOOSH.WAV"))
 		button.pressed.connect(func() -> void: press_location(code))
 		_map.add_child(button)
 		_buttons[id] = { "button": button, "code": code, "up": up, "hover": hover, "enabled": true }
@@ -736,6 +746,29 @@ func advance(delta: float) -> void:
 
 func _process(delta: float) -> void:
 	advance(delta)
+	_update_hover()
+
+# FUN_0047dedc. Only visible, enabled buttons count (btn[2]); while the map is
+# busy (follow mode: buttons inactive) the exe leaves the cursor alone.
+func _hovered_button() -> String:
+	var control := get_viewport().gui_get_hovered_control()
+	for id in _buttons:
+		var entry: Dictionary = _buttons[id]
+		if entry.button == control and bool(entry.enabled):
+			return id
+	return ""
+
+func _update_hover() -> void:
+	if not _showing or not _interactive:
+		_hovered = ""
+		return
+	var hovered := _hovered_button()
+	var step := hover_step(hovered, _hovered)
+	_hovered = hovered
+	if set_cursor.is_valid():
+		set_cursor.call("" if step.cursor == "C_POINT" else str(step.cursor))
+	if step.swoosh and play_sound.is_valid():
+		play_sound.call("MAPSWOOSH.WAV")
 
 func _sync_blips() -> void:
 	for i in _blips.size():

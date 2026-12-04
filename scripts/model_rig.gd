@@ -26,6 +26,41 @@ var ambient := Color(0.5, 0.5, 0.5)
 # Head turning (GK3HeadTurn): mesh index -> mesh-local delta drawn on top of the
 # mesh transform (GK3.exe FUN_004a3ddb: frame_k * inverse(frame_0), applied before it).
 var mesh_deltas := {}
+# ANM MVISIBILITY per submesh (gengine ModelVisibilityAnimNode ->
+# MeshRenderer::SetVisibility(mesh, submesh, visible)): hidden surfaces, e.g.
+# LH2CLOTHES110A hides lh2 mesh 12. They keep their surface slot (materials stay
+# aligned) and draw with a material that discards everything.
+var hidden_surfaces := {}   # surface index -> true
+
+static var _hidden_material: ShaderMaterial
+
+static func hidden_material() -> ShaderMaterial:
+	if _hidden_material == null:
+		var shader := Shader.new()
+		shader.code = "shader_type spatial;
+render_mode unshaded;
+void fragment() { discard; }
+"
+		_hidden_material = ShaderMaterial.new()
+		_hidden_material.shader = shader
+	return _hidden_material
+
+# Returns false if the mesh/submesh has no surface.
+func set_submesh_visible(mesh_index: int, submesh_index: int, visible: bool) -> bool:
+	if mesh_index < 0 or mesh_index >= meshes.size():
+		return false
+	var subs: Array = meshes[mesh_index].submeshes
+	if submesh_index < 0 or submesh_index >= subs.size() or int(subs[submesh_index].surface) < 0:
+		return false
+	var surface := int(subs[submesh_index].surface)
+	if visible == not hidden_surfaces.has(surface):
+		return true
+	if visible:
+		hidden_surfaces.erase(surface)
+	else:
+		hidden_surfaces[surface] = true
+	dirty = true
+	return true
 
 
 static func from_model(decoded: Dictionary, name: String) -> GK3ModelRig:
@@ -170,7 +205,9 @@ func build_mesh() -> ArrayMesh:
 			arrays[Mesh.ARRAY_INDEX] = sub.indices
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 			var surface := mesh.get_surface_count() - 1
-			if surface < materials.size() and materials[surface] != null:
+			if hidden_surfaces.has(surface):
+				mesh.surface_set_material(surface, hidden_material())
+			elif surface < materials.size() and materials[surface] != null:
 				mesh.surface_set_material(surface, materials[surface])
 	dirty = false
 	return mesh

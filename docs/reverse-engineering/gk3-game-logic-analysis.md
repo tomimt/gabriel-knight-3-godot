@@ -646,6 +646,69 @@ Ported in `scripts/debug_console.gd`.
     SetLocationTime / SetLocation / SetTime instead.
 - Not recovered: what the display line shows. The port shows the last command's result.
 
+### Hover cursors (found 2026-12-03)
+
+Ported in `scripts/cursor_hover.gd`.
+- **Cursor table** at 0x6ee5ec: c_playaction x3, c_point, c_zoom, c_zoom_2, c_wait.
+  `FUN_00476200(name)` finds or loads a cursor; an empty name gives the default
+  (c_point). `FUN_00466aed(name)` / `FUN_00466ac6` set it.
+- **`FUN_00500b06`** (scene layer, per frame) raycasts at the mouse (vtable +0xc4):
+  - No hit: the default cursor.
+  - A hit goes to the custom class hover first (vtable +0x114), then to
+    `FUN_00500e7d`. If neither handles it, the default cursor.
+  - Every path except "handled by `FUN_00500e7d`" clears +0x88 (last noun) and
+    +0x8c (toggle).
+- **`FUN_00500e7d`**:
+  - The name must map to a noun (`FUN_004d90bd`).
+  - The object's verb (`FUN_004da433`: +0x18; INSPECT 0x6c becomes INSPECT_UNDO 0x6d
+    when the object's name matches the camera's inspected object, game+0x444 → +0x28 →
+    +0x1cc) shows that verb's cursor (`FUN_00527855`).
+  - Otherwise, if the object is interactive (`FUN_004da33a`) and its noun id differs
+    from +0x88, the cursor is c_zoom when +0x8c is 0 and c_zoom_2 when it's 1, and
+    +0x8c flips. The same noun changes nothing.
+- **Custom hovers:**
+  - TE5 `FUN_00446260`: "TE5SQ*" and not busy (+0x11c) → c_zoom, handled. Any other
+    object except te5_hittest_floor → c_point, not handled.
+  - TE3 `FUN_0045850e` switches on the state (+0xdc):
+    - State 0, `FUN_0045989d`: te3_r + 2 chars → c_zoom.
+    - State 1, `FUN_004598f4`: te3_pend* while +0x17c == +0x188 or +0x188 + 1 → c_grab;
+      te3_rNN where NN − 1 == +0x188 ± 1 (mod 24) → c_zoom.
+    - State 2, `FUN_004599d8`: te3_hpaltar with +0x188 == −3, and +0x1ac·57.3 + +0x1b0
+      inside ±(startSafe +0x1f8, endSafe +0x1fc) on the down swing → c_grab.
+    - State 3: nothing.
+- **Driving map** `FUN_0047dedc` (per frame):
+  - The child handler `FUN_004dd1dc` goes first. Nothing more happens while busy (+0x1c0).
+  - Of the 16 buttons at +0x270, only the visible ones (btn[2]) count, hit-tested via
+    vtable +0x94. A button that isn't hovered and isn't flashing (btn+0x10) gets its
+    highlight off (`FUN_00481cd0(0)`).
+  - No button hovered: c_point. A hovered button: c_zoom. If it differs from +0x1cc,
+    it also gets its highlight on and `FUN_005ae090(1, "MapSwoosh", 100.0, 0, 10, 0)`
+    plays. Then +0x1cc = the hovered index (−1 for none).
+- **c_wait.** Static initializers at 0x475fd6 / 0x475fe6 copy table entries 3 and 6
+  into the globals 0x6feee8 (c_point) and 0x6feee4 (c_wait).
+  - Cursor manager constructor `FUN_00474d0c`:
+    - Reads `[Cursor]` "Auto Wait Delay" (750), "Fade Cursor Delay" (30000),
+      "Show Cursor Time" (250), "Hide Cursor Time" (1000) and "Max Cursor Size"
+      (40x40).
+    - The wait cursor goes into slot +0x9c and the default one into +0x7c
+      (`FUN_00475685`).
+  - Wait guard: constructor `FUN_00476d9f` → `FUN_00475738` (++count +0x100; on 1,
+    show +0x9c); destructor `FUN_00476dea` → `FUN_0047579c` (--count; on 0, show +0x7c).
+    Setting the normal cursor during a wait only stores it.
+  - The guard has 15 callers. Among them are the scene change `FUN_00520b49` /
+    `FUN_00520e75` / `FUN_005210b2`, the save restore `FUN_0049a145` and the layer
+    stack unwinds `FUN_004c474c` / `FUN_004c47de`.
+  - Timer callback 0x47592c (owner interface +0x4c):
+    - Timer 0 is the auto wait. It begins a wait once (flag +0xc0) when the per-frame
+      cursor update `FUN_004759d8`, which re-arms it, hasn't run for "Auto Wait Delay"
+      ms.
+    - Timer 1 is the cursor fade: `FUN_0046a5ba(0)` on +0x150, unless a mouse button is
+      down.
+  - `FUN_00499894(?, show)` renders a frame twice with the c_wait bitmap centred on
+    screen:
+    - shown after the restore loads the temp save, and when quitting (`FUN_0042692c`);
+    - not on location changes (`FUN_00520b49` passes 0).
+
 ### Sidney Analyze map (found 2026-12-03)
 
 Ported in `scripts/sidney_map.gd`. `FUN_00635b1e` (earlier misread as a dev
@@ -980,7 +1043,7 @@ TE3, CircleScene (vtable 0x673fcc; notify object at +0xd0, vtable [0x45a5aa, 0x4
   GabeFallDeath (notify 1), state 4. Else ALTAR_STAND, ALTAR_UP, the pendulum stops
   (+0x194 = 0, amplitude 0), state 3, score e_temple_drop_platform once (flag 0x10
   Te3FirstPendDrop), flag Te3GabeAtAltar, CallSheep("te3", "GabeOnPillar$").
-- Not ported: hover cursors (`FUN_0045850e`), `FUN_0044c0f5` (a game+0x28 toggle around
+- Hover cursors (`FUN_0045850e`): ported, see "Hover cursors". Not ported: `FUN_0044c0f5` (a game+0x28 toggle around
   the cut-scenes), the ring sound (`FUN_00549740`).
 
 TE6, HolyScene (vtable 0x67b4d4): the demon fight is Sheep (TE6.SHP Fight_Background,
@@ -1063,6 +1126,21 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
   a glance, its look is replaced and applied at once.
 - Eye textures are set by `FUN_0040d02f` (the eye sprite rects at Eye Offset with the
   cell size).
+- **Face compositing.** The face (ctor `FUN_0040c15f`, base `FUN_004124a0`) is itself
+  a layer (`FUN_004b1918`, vtable 0x665c28) with a compositor at +0xa0 (vtable
+  0x665bf4).
+  - The two eye layers +0x10c / +0x170 are registered in the ctor (`FUN_004b1982`).
+    `FUN_0040dd11` sets each one's source rect (the subpixel cell) through vtable +8
+    and its position (Eye Offset + pixel) through +0xc. `FUN_004b199d` swaps the
+    bitmap and marks it dirty.
+  - The eyelids blend spec comes from `FUN_004618eb(+0x18, "Eyelids ")`. Its keys are
+    "<prefix>Function", "Source Opacity" (1.0), "Destination Opacity" (1.0) and
+    "Alpha Channel"; an alpha channel without a Function sets function = 1.
+  - Data: `<FACE>_EYELIDS` is the socket ring (skin and lid rim) with a black eye
+    hole, on magenta. The alpha channel is white except the eye opening. The
+    100x104 eye bitmaps have a maroon socket border, e.g. Eye_GreenX (90,52,57).
+  - Not traced: how the compositor masks the eye layers. The port shows the eye
+    only through the opening, which matches the original look.
 
 ### Movie captions (found 2026-12-03)
 - Movie layer play `FUN_004d8021(name, ...)` (called from PlayFullScreenMovie paths

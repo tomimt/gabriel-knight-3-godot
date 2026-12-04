@@ -6,7 +6,7 @@ class_name GK3CharacterConfig
 # points, head mesh, walker height, shoe thickness and walk animations.
 # Returns { "GAB": { hip_mesh, hip_group, hip_point, lshoe_*, rshoe_*,
 # head_mesh, head_fov / head_comfortable_fov (Vector4 l,t,r,b degrees or null),
-# model_name, walker_height, shoe_thickness, start_anim, walk_anim, stop_anim,
+# model_name, mouth_name (face id), walker_height, shoe_thickness, start_anim, walk_anim, stop_anim,
 # clothes: [[timeblock, anim], ...] }, ... }.
 
 const KEYS := {
@@ -61,6 +61,10 @@ static func parse(text: String) -> Dictionary:
 			current.head_comfortable_fov = GK3HeadTurn.parse_rect(value)
 		elif lower == "modelname":
 			current.model_name = value
+		elif lower == "mouthname":
+			# FACES.TXT section / <face>_FACE texture (gengine CharacterManager
+			# faceIdentifier; LH2 uses LHO). Default: the section's own code.
+			current.mouth_name = value
 		elif lower.begins_with("clothes"):
 			current.clothes.append([key.substr(7).strip_edges(), value])
 	return configs

@@ -321,7 +321,7 @@ func list_asset_names(game_data: Dictionary, prefix: String, extensions: Array, 
 	return names
 
 func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
-	var result = {"ok": false, "bsp": "", "skybox": {}}
+	var result = {"ok": false, "bsp": "", "skybox": {}, "skybox_azimuth": 0.0}
 	if data.is_empty():
 		return result
 	var section = ""
@@ -339,7 +339,9 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 		var value = line.substr(separator + 1).strip_edges().trim_prefix("\"").trim_suffix("\"")
 		if section == "" and key == "bsp":
 			result["bsp"] = value
-		elif section == "skybox" and key != "azimuth":
+		elif section == "skybox" and key == "azimuth":
+			result["skybox_azimuth"] = float(value)   # degrees (gengine SceneAsset)
+		elif section == "skybox":
 			result["skybox"][key] = value
 	result["ok"] = true
 	return result
@@ -957,11 +959,6 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 	normals.resize(vertices.size())
 	for normal_index in range(normals.size()):
 		normals[normal_index] = Vector3.ZERO
-	var scene_center = Vector3.ZERO
-	if vertices.size() > 0:
-		for vertex in vertices:
-			scene_center += vertex
-		scene_center /= vertices.size()
 	for polygon in polygon_records:
 		var start = polygon.offset
 		var count = polygon.count
@@ -974,20 +971,16 @@ func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
 			var v0 = vertices[i0]
 			var v1 = vertices[i1]
 			var v2 = vertices[i2]
+			# Keep GK3's polygon winding: the BSP is drawn with back faces culled
+			# (gengine Renderer opaque pass, CullMode::Back), so two-sided things
+			# like RC2's signposts are two polygons with their own textures
+			# (RC2CHRCHSIGN / RC2CHRCHSIGNBK). Re-orienting triangles to face away
+			# from the scene centre scrambled that and needed culling off, which
+			# showed the front texture mirrored through the back.
 			var face_normal = (v1 - v0).cross(v2 - v0)
-			var face_center = (v0 + v1 + v2) / 3.0
 			var face_area = face_normal.length()
 			if face_area > 0.000001:
 				face_normal = face_normal / face_area
-				if face_normal.dot(face_center - scene_center) < 0.0:
-					face_normal = -face_normal
-					var temp = i1
-					i1 = i2
-					i2 = temp
-				var temp_v = v1
-				v1 = v2
-				v2 = temp_v
-				face_normal = -face_normal
 			triangle_indices.append(i0)
 			triangle_indices.append(i1)
 			triangle_indices.append(i2)
@@ -1059,7 +1052,7 @@ func get_or_build_scene_mesh(game_data: Dictionary, bsp_asset_name: String, ligh
 	# v3: meshes carry lightmap UV2s, the lightmap atlas, and BSP object ids in
 	# vertex COLOR (r + g*256, see _build_mesh_from_geometry).
 	var cache_key = bsp_asset_name + ("__" + mul_name if mul_name != "" else "")
-	var cache_path = _cache_file_path("meshes_v3", cache_key)
+	var cache_path = _cache_file_path("meshes_v4", cache_key)   # v4: GK3 winding kept
 	var cached = _load_cached_resource(cache_path)
 	if cached != null and cached.mesh != null:
 		return {

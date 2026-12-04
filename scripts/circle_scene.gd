@@ -24,7 +24,7 @@ extends GK3CustomScene
 #                 drop to the altar)
 #   FUN_00458c48  notify: animation chain, kill and grab follow-ups
 #   FUN_0045858e  hit by the blade; FUN_0045871d grab; FUN_0045898f landing
-#   FUN_0045850e  hover cursors (not ported)
+#   FUN_0045850e  hover cursors (hover_cursor)
 #
 # States (+0xdc): 0 floor, 7 jumping on, 8 landing on the ring, 1 on the ring,
 # 9 side jump, 2 on the pendulum, 10 jumping off, 3 at the altar, 4 fell,
@@ -237,6 +237,36 @@ func _click_ring(name: String) -> bool:
 		return false
 	_sheep("StartDialogue(\"1SERM44V51\",1);")
 	return true
+
+# FUN_0045850e: the hover cursor by state.
+# - Floor (0), FUN_0045989d: c_zoom over a ring block (te3_rNN, 7 chars).
+# - On the ring (1), FUN_004598f4: c_grab over the pendulum when the blade is due
+#   at Gabriel's block or the next one (+0x17c == +0x188 or +0x188 + 1); c_zoom over
+#   the blocks either side (block number - 1 == +0x188 +- 1, mod 24).
+# - On the pendulum (2), FUN_004599d8: c_grab over te3_hpaltar inside the safe
+#   window. Unlike the click, the angle here is degrees + the swing delta (+0x1b0).
+# - Altar (3), FUN_00459ab7: nothing.
+func hover_cursor(object_name: String) -> String:
+	var lower := object_name.to_lower()
+	match state:
+		0:
+			if lower.begins_with("te3_r") and lower.length() == 7:
+				return "C_ZOOM"
+		1:
+			if lower.begins_with("te3_pend") and (ahead_block == block or (block + 1) % BLOCKS == ahead_block):
+				return "C_GRAB"
+			if lower.begins_with("te3_r") and lower.length() == 7:
+				var n := lower.substr(5).to_int()
+				if (block + 1) % BLOCKS == n - 1 or (block + BLOCKS - 1) % BLOCKS == n - 1:
+					return "C_ZOOM"
+		2:
+			if lower == "te3_hpaltar" and block == -3:
+				var deg := rad_to_deg(pend_angle) + pend_delta
+				var start_safe := _cfg("startSafe")
+				var end_safe := _cfg("endSafe")
+				if (-start_safe < deg and deg < -end_safe and pend_delta > 0.0) 						or (end_safe < deg and deg < start_safe and pend_delta < 0.0):
+					return "C_GRAB"
+	return ""
 
 # FUN_00459736: drop onto the altar inside the safe window, on the down swing.
 func _click_pendulum(name: String) -> bool:

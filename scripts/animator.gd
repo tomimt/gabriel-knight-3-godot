@@ -180,7 +180,13 @@ func _execute_frame(state: Dictionary, frame: int) -> void:
 				if not catching_up:
 					scene_model_visibility.emit(str(node.model), bool(node.visible))
 			GK3Animation.NODE_MODEL_VISIBILITY:
-				if not catching_up and int(node.mesh) < 0:
+				if int(node.mesh) >= 0 and int(node.submesh) >= 0:
+					# One submesh (gengine MeshRenderer::SetVisibility); applied even
+					# when catching up, like a pose.
+					var target: GK3AnimatedModel = _model(str(node.model))
+					if target != null and target.rig.set_submesh_visible(int(node.mesh), int(node.submesh), bool(node.visible)):
+						target._commit()
+				elif not catching_up:
 					model_visibility.emit(str(node.model), bool(node.visible))
 			GK3Animation.NODE_CAMERA:
 				if not catching_up:

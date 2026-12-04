@@ -191,6 +191,42 @@ static func apply_alpha(eyelids: Image, alpha: Image) -> Image:
 	return out
 
 
+# The eye opening of the base eyelids: the Eyelids Alpha Channel inverted (black =
+# the eye shows -> opaque). Eye cells are only drawn through it: the eye bitmaps
+# carry a dark socket border (100x104 -> 24x25 cells, larger than the eyelid ring
+# and partly outside the eyelids rect) that must not reach the face. All 32 faces
+# with eyes in FACES.TXT have an alpha channel. The exe draws the eyes as face
+# layers (+0x10c / +0x170, FUN_0040dd11) with the eyelids blend spec
+# (FUN_004618eb: Function, Source/Destination Opacity, Alpha Channel); the
+# compositor's masking itself wasn't traced. This reproduces the original look:
+# moving eyes inside the opening, the painted face everywhere else.
+static func eye_opening(alpha: Image) -> Image:
+	if alpha == null or alpha.is_empty():
+		return null
+	var mask := Image.create(alpha.get_width(), alpha.get_height(), false, Image.FORMAT_L8)
+	for y in alpha.get_height():
+		for x in alpha.get_width():
+			var v := 1.0 - alpha.get_pixel(x, y).get_luminance()
+			mask.set_pixel(x, y, Color(v, v, v))
+	return mask
+
+# Copy of `cell` with alpha from the opening mask; `cell_at` / `mask_at` are face
+# texture positions. Pixels outside the mask are transparent.
+static func masked_cell(cell: Image, cell_at: Vector2i, mask: Image, mask_at: Vector2i) -> Image:
+	var out := cell.duplicate() as Image
+	out.convert(Image.FORMAT_RGBA8)
+	for y in out.get_height():
+		for x in out.get_width():
+			var m := Vector2i(x, y) + cell_at - mask_at
+			var a := 0.0
+			if m.x >= 0 and m.y >= 0 and m.x < mask.get_width() and m.y < mask.get_height():
+				a = mask.get_pixel(m.x, m.y).r
+			var c := out.get_pixel(x, y)
+			c.a *= a
+			out.set_pixel(x, y, c)
+	return out
+
+
 # ---- 3D look targets ----
 
 # FUN_0040c274: [left, right] eye centers in the head frame (x right, y up, z forward).

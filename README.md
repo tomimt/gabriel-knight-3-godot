@@ -37,7 +37,7 @@ This project is a starting point to load and render the classic **Gabriel Knight
 - BSP ambient-light probes are converted to up to 64 Godot `OmniLight3D` nodes, colored from the scene's own lightmaps. With lightmaps they only light actors and props; scenes without a `.MUL` (DEFAULT, TE2A, TE2B) fall back to lighting the BSP with them.
 - The scene sun uses `DirectionalLight3D` with four-split cascaded shadows (affects actors and non-lightmapped scenes); BSP ambient probes remain shadowless `OmniLight3D` nodes for performance.
 - The first playable resource state is identified as location `CD1` at timeblock `102P`, using `CD1.SIF`, `CD1102P.SIF`, and `CD1_A.SCN`. Actor placement and Sheep logic are not yet executed.
-- `CD1_A.SCN` skybox definitions are parsed into a camera-centered six-face skybox with GK3's orientation corrections; the current CD1 data decodes 5 of 6 faces.
+- SCN `[SKYBOX]` faces (and `azimuth`) become the environment sky (`shaders/gk3_skybox.gdshader`): a cubemap lookup by view direction with GK3's face corrections, fixed in the world as the camera turns. Missing faces reuse another face, as in gengine.
 - The original skybox images are LDR, not HDRI, but they are still suitable as the visible background. They should not be used as HDR reflection or image-based lighting sources; Godot's separate ambient environment and directional sun provide scene lighting.
 - Scene soundtracks (SIF [AMBIENT] .STK files, Sheep PlaySoundTrack, ANM soundtrack keywords) play through `GK3SoundtrackPlayer`: wait/sound/PRS nodes, repeat limits, random rolls, volume, fades, stop methods and 3D positions.
 - Type-2 LZO assets use the standalone `native/bin/gk3_lzo_extract.exe` bridge built from G-Engine's minilzo source.
