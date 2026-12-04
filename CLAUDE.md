@@ -19,9 +19,11 @@ Sheep scripts); it does not recreate or bundle game assets.
 - `scenes/` — `main.tscn` is the entry scene (launch sequence → menu → interpreter).
 - `config/*.cfg` — data paths (`DataDir`, `LzoHelper`, `BinkBridge`, `FFmpeg`),
   start state (default `R25` / `110A` = day 1, 10 AM), cinematics manifest.
-- `native/` — C++ helper exes (CMake, needs `GENGINE_ROOT=D:/stuff/gengine-master`):
-  `gk3_lzo_extract.exe` (LZO type-2 assets, incl. every .shp) and `gk3_bink_to_ogv.exe`.
+- `native/` — optional C++ helper exes (CMake, needs `GENGINE_ROOT=D:/stuff/gengine-master`):
+  `gk3_lzo_extract.exe` (reference only; LZO is decoded by `lzo.gd`) and `gk3_bink_to_ogv.exe`.
   Built binaries go in `native/bin/`.
+- Paths: `game_paths.gd` (`GK3Paths`). Exported builds find `<exe dir>/Data` and
+  `<exe dir>/ffmpeg.exe`; only editor builds read `config/gabriel_knight_3_paths.cfg`.
 - `tests/` — headless test scripts (`extends SceneTree`).
 
 ## Conventions

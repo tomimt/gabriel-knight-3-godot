@@ -24,6 +24,9 @@ var _move_value: Label
 var _free_camera: CheckBox
 var _modern_lighting: CheckBox
 var _modern_shadows: CheckBox
+var _modern_water: CheckBox
+var _shadow_res: OptionButton
+var _ambient_occlusion: CheckBox
 var _window: OptionButton
 var _ui_scale: OptionButton
 
@@ -89,6 +92,17 @@ func _init() -> void:
 		if settings != null:
 			settings.set_ui_scale(float(GameSettingsScales.values()[i])))
 	grid.add_child(_ui_scale)
+	var shadow_label := Label.new()
+	shadow_label.text = "Shadow resolution"
+	grid.add_child(shadow_label)
+	_shadow_res = OptionButton.new()
+	for t in ["Low (2048)", "Medium (4096)", "High (8192)"]:
+		_shadow_res.add_item(t)
+	_shadow_res.tooltip_text = "Sharpness of real-time shadows. Higher uses more video memory."
+	_shadow_res.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_shadow_resolution(int(GameSettingsShadows.values()[i])))
+	grid.add_child(_shadow_res)
 	_look_speed = _add_speed_row(grid, "Mouse look speed")
 	_look_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
 	_look_speed.value_changed.connect(func(v: float) -> void:
@@ -114,6 +128,20 @@ func _init() -> void:
 		if settings != null:
 			settings.set_modern_shadows(on))
 	box.add_child(_modern_shadows)
+	_modern_water = CheckBox.new()
+	_modern_water.text = "Experimental: modern water"
+	_modern_water.tooltip_text = "Fountains and streams use an animated water shader with ripples and reflections."
+	_modern_water.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_modern_water(on))
+	box.add_child(_modern_water)
+	_ambient_occlusion = CheckBox.new()
+	_ambient_occlusion.text = "Experimental: ambient occlusion"
+	_ambient_occlusion.tooltip_text = "Soft contact shadows in corners and under characters and objects (screen-space)."
+	_ambient_occlusion.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_ambient_occlusion(on))
+	box.add_child(_ambient_occlusion)
 	_free_camera = CheckBox.new()
 	_free_camera.text = "Debug: free camera (ignore camera bounds)"
 	_free_camera.toggled.connect(func(on: bool) -> void:
@@ -169,6 +197,9 @@ func open() -> void:
 		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
 		_modern_lighting.set_pressed_no_signal(bool(settings.modern_lighting))
 		_modern_shadows.set_pressed_no_signal(bool(settings.modern_shadows))
+		_modern_water.set_pressed_no_signal(bool(settings.modern_water))
+		_ambient_occlusion.set_pressed_no_signal(bool(settings.ambient_occlusion))
+		_shadow_res.select(maxi(0, GameSettingsShadows.values().find(int(settings.shadow_resolution))))
 		_window.select(1 if str(settings.window_mode) == "fullscreen" else 0)
 		var ui_index := 0
 		for i in GameSettingsScales.values().size():
@@ -215,3 +246,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 class GameSettingsScales:
 	static func values() -> Array:
 		return [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
+
+# GameSettings.SHADOW_RESOLUTIONS, for the same reason.
+class GameSettingsShadows:
+	static func values() -> Array:
+		return [2048, 4096, 8192]

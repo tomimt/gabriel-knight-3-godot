@@ -10,12 +10,22 @@ const ENABLE_SCENE_LIGHT_SHADOWS = false
 const ENABLE_GENERATED_NORMAL_MAPS = true
 const GENERATED_NORMAL_STRENGTH = 1.0
 const OUTDOOR_SUN_ENERGY = 1.6
+const DIRECTIONAL_SHADOW_ATLAS_SIZE = 8192   # default; GameSettings.shadow_resolution
+const SSAO_SHADER = preload("res://shaders/gk3_ssao.gdshader")
+# Directional shadow biases. Godot scales normal bias by the shadow texel size
+# (default 2.0); without it flat props shadow themselves in diagonal stripes.
+const SHADOW_BIAS = 0.1
+const SHADOW_NORMAL_BIAS = 1.5
 const OUTDOOR_AMBIENT_ENERGY = 0.7
 const INDOOR_AMBIENT_ENERGY = 0.28
 const DEFAULT_START_LOCATION = "R25"
 const DEFAULT_START_TIMEBLOCK = "110A"
-const CAMERA_WALK_SPEED = 2.0
-const CAMERA_SPRINT_SPEED = 6.0
+# Free camera speed in GK3 world units/s (gengine GameCamera.h kSpeed = 500,
+# kFastSpeedMultiplier = 2 with Shift). Scaled to preview units per scene: each
+# BSP is normalized to 6 preview units, so a fixed preview speed ran at a
+# different real speed in every room.
+const CAMERA_WALK_SPEED = 500.0
+const CAMERA_SPRINT_MULTIPLIER = 2.0
 const CAMERA_PITCH_LIMIT = 1.5
 const FLIP_SCENE_GEOMETRY_X = true
 const LIGHTMAPPED_SHADER = preload("res://shaders/gk3_lightmapped.gdshader")
@@ -167,6 +177,9 @@ var debug_overlay_visible = false
 
 func _ready():
 	print("Interpreter ready")
+	# Real-time shadows (sun on actors/props, modern character shadows): the
+	# directional shadow atlas size is the Options shadow resolution.
+	_apply_shadow_resolution()
 	var report = get_node_or_null("ArchiveReport") as Label
 	if report == null:
 		report = Label.new()
@@ -235,54 +248,16 @@ func _ready():
 		return
 	texture_replacer = tr_res.new()
 
-	var config = ConfigFile.new()
-	var path_cfg = "res://config/gabriel_knight_3_paths.cfg"
-	var err = config.load(path_cfg)
-	if err != OK:
-		push_error("Could not read config file (%s): %s" % [path_cfg, err])
-		return
-
-	print("Config sections: %s" % config.get_sections())
-	var data_dir = ""
+	# GK3Paths: <exe dir>/Data for the standalone build, the dev config in the editor.
+	var paths = GK3Paths.resolve()
+	var data_dir = str(paths.data_dir)
 	var result_data: Dictionary = {}
-	if not config.has_section("paths"):
-		push_error("Config section [paths] missing in %s" % path_cfg)
-		# Fallback path when config is not available
-		var fallback = "D:/pelit/gog/Games/Gabriel Knight 3/Data"
-		print("Using fallback DataDir: %s" % fallback)
-		data_dir = fallback
-		# skip section checks and continue with fallback
-		data_dir = data_dir.strip_edges()
-		data_dir = str(data_dir).replace("\\", "/")
-		if data_dir.ends_with("/"):
-			data_dir = data_dir.substr(0, data_dir.length() - 1)
-		print("Loading game data from normalized: %s" % data_dir)
-		current_data_dir = data_dir
-		result_data = await load_game_folder_incremental(data_dir)
-		_print_data_summary(result_data)
-	if result_data.get("ok", false):
-		current_result_data = result_data
-		_reset_scene_runtime_caches()
-		current_report_label = report
-		_show_archive_report(result_data, report)
-		_build_scene_selector(result_data)
-		await _show_first_scene(result_data, report)
-
-	data_dir = config.get_value("paths", "DataDir", "")
-	print("Config read DataDir raw: [%s]" % str(data_dir))
+	print("Game paths: %s" % paths)
 	if data_dir == "":
-		# also support alternate key names
-		data_dir = config.get_value("paths", "data_dir", "")
-		print("Config read data_dir raw: [%s]" % str(data_dir))
-	if data_dir == "":
-		push_error("DataDir is not configured in config/gabriel_knight_3_paths.cfg")
+		push_error("Gabriel Knight 3 data not found. Place the executable in the game folder (next to GK3.exe and Data).")
+		report.text = "Gabriel Knight 3 data not found.\nPlace this program in the Gabriel Knight 3 folder (next to GK3.exe and Data)."
 		return
-	var lzo_helper = config.get_value("paths", "LzoHelper", "res://native/bin/gk3_lzo_extract.exe")
-	asset_loader.set_lzo_helper_path(ProjectSettings.globalize_path(str(lzo_helper)))
-	var ffmpeg_helper = str(config.get_value("paths", "FFmpeg", "ffmpeg"))
-	if ffmpeg_helper.begins_with("res://"):
-		ffmpeg_helper = ProjectSettings.globalize_path(ffmpeg_helper)
-	asset_loader.set_ffmpeg_path(ffmpeg_helper)
+	asset_loader.set_ffmpeg_path(str(paths.ffmpeg))
 	data_dir = data_dir.strip_edges()
 	data_dir = str(data_dir).replace("\\", "/")
 	if data_dir.ends_with("/"):
@@ -719,6 +694,17 @@ const LAYER_DEFAULT = 1
 const LAYER_ACTORS = 2
 const LAYER_BSP = 4
 const LIGHTMAPPED_SHADOWED_SHADER = preload("res://shaders/gk3_lightmapped_shadowed.gdshader")
+const WATER_SHADER = preload("res://shaders/gk3_water.gdshader")
+# Experimental modern water: the shipped water textures (found by scanning every
+# BSP/MOD texture name) and how they move: 0 = surface, 1 = falling.
+#   FOUNTAIN.MOD (RC1/RC4/CSE/MA3/... village fountains): WATER basin, WATERFTN
+#   and WATERRUNOFF the falling water; CDB.BSP creek and the PLO_STREAM* models:
+#   PLOCRKWTR, swapped to PLOWATERMOVE1-5 by PLOWATERMOVE*.ANM (MTEXTURES).
+const WATER_TEXTURES = {
+	"WATER": 0, "PLOCRKWTR": 0,
+	"PLOWATERMOVE1": 0, "PLOWATERMOVE2": 0, "PLOWATERMOVE3": 0, "PLOWATERMOVE4": 0, "PLOWATERMOVE5": 0,
+	"WATERFTN": 1, "WATERRUNOFF": 1,
+}
 
 func _graphics_setting(name: String) -> bool:
 	var settings = _settings()
@@ -763,8 +749,186 @@ func _apply_graphics_settings() -> void:
 		light.light_specular = 0.0
 		light.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
 		light.directional_shadow_max_distance = maxf(scene_preview_size.length() * 1.5, 4.0)
+		light.shadow_bias = SHADOW_BIAS
+		light.shadow_normal_bias = SHADOW_NORMAL_BIAS
 		light.shadow_blur = 1.0
 		_aim_character_light()
+	_fit_sun_shadows()
+	_apply_shadow_resolution()
+	_apply_ambient_occlusion()
+	_apply_modern_water()
+
+func _apply_shadow_resolution() -> void:
+	var settings = _settings()
+	var size := int(settings.get("shadow_resolution")) if settings != null else DIRECTIONAL_SHADOW_ATLAS_SIZE
+	if size <= 0:
+		size = DIRECTIONAL_SHADOW_ATLAS_SIZE
+	RenderingServer.directional_shadow_atlas_set_size(size, true)
+
+# ---- Experimental ambient occlusion (GameSettings.ambient_occlusion) ----
+# A full-screen quad on the camera with gk3_ssao.gdshader (multiply blend),
+# drawn first in the transparent pass so water passes and labels stay unshaded.
+const SSAO_RENDER_PRIORITY = -100
+const ACTOR_STENCIL_REF = 1   # gk3_ssao.gdshader skips pixels with this stencil value
+
+func _apply_ambient_occlusion() -> void:
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if camera == null:
+		return
+	var quad = camera.get_node_or_null("AmbientOcclusion") as MeshInstance3D
+	_mark_actor_stencil(_graphics_setting("ambient_occlusion"))
+	if not _graphics_setting("ambient_occlusion"):
+		if quad != null:
+			quad.queue_free()
+		return
+	if quad == null:
+		quad = MeshInstance3D.new()
+		quad.name = "AmbientOcclusion"
+		var mesh := QuadMesh.new()
+		mesh.size = Vector2(2.0, 2.0)
+		quad.mesh = mesh
+		quad.extra_cull_margin = 16384.0   # never frustum-culled (the vertex shader fills the screen)
+		quad.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var material := ShaderMaterial.new()
+		material.shader = SSAO_SHADER
+		material.render_priority = SSAO_RENDER_PRIORITY
+		quad.material_override = material
+		camera.add_child(quad)
+	var radius := ssao_radius()
+	(quad.material_override as ShaderMaterial).set_shader_parameter("radius", radius)
+	(quad.material_override as ShaderMaterial).set_shader_parameter("bias", radius * 0.05)
+
+# SSAO rebuilds normals from depth, so the low-poly character meshes facet
+# under it (each triangle occludes its neighbours). Characters write stencil
+# ACTOR_STENCIL_REF and the AO pass skips those pixels: actors get no AO of
+# their own but still occlude the room around them (feet on the floor).
+func _mark_actor_stencil(enabled: bool) -> void:
+	for mesh in _character_meshes():
+		var mesh_instance := mesh as MeshInstance3D
+		if mesh_instance.mesh == null:
+			continue
+		for i in mesh_instance.mesh.get_surface_count():
+			_set_actor_stencil(mesh_instance.get_active_material(i), enabled)
+
+static func _set_actor_stencil(material: Material, enabled: bool) -> void:
+	var base := material as BaseMaterial3D
+	if base == null or (base.stencil_mode == BaseMaterial3D.STENCIL_MODE_CUSTOM) == enabled:
+		return
+	if enabled:
+		base.stencil_mode = BaseMaterial3D.STENCIL_MODE_CUSTOM
+		base.stencil_flags = BaseMaterial3D.STENCIL_FLAG_WRITE
+		base.stencil_compare = BaseMaterial3D.STENCIL_COMPARE_ALWAYS
+		base.stencil_reference = ACTOR_STENCIL_REF
+	else:
+		base.stencil_mode = BaseMaterial3D.STENCIL_MODE_DISABLED
+
+# Sample radius in preview units: half the ego's height (the scene scale differs
+# per location; tuned in R25: corners and contact shadows read, low-poly
+# characters don't facet), or a fraction of the scene size without one.
+func ssao_radius() -> float:
+	if player_body != null and is_instance_valid(player_body):
+		for child in player_body.get_children():
+			if child is CollisionShape3D and (child as CollisionShape3D).shape is CapsuleShape3D:
+				return clampf(((child as CollisionShape3D).shape as CapsuleShape3D).height * 0.5, 0.01, 1.0)
+	return clampf(scene_preview_size.length() * 0.03, 0.01, 1.0)
+
+# The sun's shadow splits cover only the scene (a few preview units across), not
+# 120 units: the whole shadow map's resolution goes to what can be seen.
+func _fit_sun_shadows() -> void:
+	var sun = get_node_or_null("SceneSun") as DirectionalLight3D
+	if sun == null:
+		return
+	sun.directional_shadow_max_distance = clampf(scene_preview_size.length() * 1.25, 2.0, 120.0)
+	sun.shadow_bias = SHADOW_BIAS
+	sun.shadow_normal_bias = SHADOW_NORMAL_BIAS
+
+# ---- Experimental modern water (GameSettings.modern_water) ----
+
+static func water_mode(texture_name: String) -> int:
+	var key := texture_name.get_file().get_basename().to_upper() if texture_name.get_extension() != "" else texture_name.get_file().to_upper()
+	return int(WATER_TEXTURES.get(key, -1))
+
+# BSP surfaces cull back faces (gk3_lightmapped), models draw both sides, so the
+# water pass needs the BSP's culling there: same shader, cull_back.
+static var _water_shader_bsp: Shader
+
+static func water_shader_for_bsp() -> Shader:
+	if _water_shader_bsp == null:
+		_water_shader_bsp = Shader.new()
+		_water_shader_bsp.code = WATER_SHADER.code.replace("cull_disabled", "cull_back")
+	return _water_shader_bsp
+
+# The water pass drawn over a water surface's own material (see gk3_water.gdshader).
+func _water_pass_for(material: Material, mode: int) -> ShaderMaterial:
+	var water := ShaderMaterial.new()
+	water.shader = water_shader_for_bsp() if material is ShaderMaterial else WATER_SHADER
+	water.set_meta("modern_water", true)
+	water.set_shader_parameter("mode", mode)
+	var sun = get_node_or_null("SceneSun") as DirectionalLight3D
+	if sun != null:
+		water.set_shader_parameter("sun_direction", sun.global_transform.basis.z.normalized())
+	if material is ShaderMaterial:   # BSP lightmapped surface
+		var bsp_material := material as ShaderMaterial
+		water.set_shader_parameter("baked_lighting", true)
+		water.set_shader_parameter("albedo_texture", bsp_material.get_shader_parameter("albedo_texture"))
+		water.set_shader_parameter("lightmap_texture", bsp_material.get_shader_parameter("lightmap_texture"))
+		water.set_shader_parameter("brightness", bsp_material.get_shader_parameter("brightness"))
+		water.set_shader_parameter("object_hidden_mask", bsp_material.get_shader_parameter("object_hidden_mask"))
+		# Unset parameters read back as null, not their default.
+		water.set_shader_parameter("use_object_mask", bsp_material.get_shader_parameter("use_object_mask") == true)
+	elif material is StandardMaterial3D:
+		var model_material := material as StandardMaterial3D
+		water.set_shader_parameter("albedo_texture", model_material.albedo_texture)
+		var c := model_material.albedo_color
+		water.set_shader_parameter("tint", Vector3(c.r, c.g, c.b))
+	return water
+
+# Adds or removes the water pass on one material (by its texture name meta).
+func _refresh_water_pass(material: Material, enabled: bool) -> void:
+	if material == null:
+		return
+	var mode := water_mode(str(material.get_meta("texture_name", "")))
+	var has_pass := material.next_pass != null and material.next_pass.has_meta("modern_water")
+	if enabled and mode >= 0:
+		material.next_pass = _water_pass_for(material, mode)
+	elif has_pass:
+		material.next_pass = null
+
+# Every scene material that can show water: BSP surfaces, STEXTURES overlays,
+# props/actors (mesh overrides) and animated models.
+func _apply_modern_water() -> void:
+	var enabled := _graphics_setting("modern_water")
+	var seen := {}
+	var materials: Array = []
+	var bsp = get_node_or_null("BSPPreview") as MeshInstance3D
+	var roots: Array = []
+	if bsp != null:
+		roots.append(bsp)
+	var proxies = get_node_or_null("SIFProxyRoot")
+	if proxies != null:
+		roots.append(proxies)
+	while not roots.is_empty():
+		var node: Node = roots.pop_back()
+		if node is MeshInstance3D:
+			var mi := node as MeshInstance3D
+			materials.append(mi.material_override)
+			for i in mi.get_surface_override_material_count():
+				materials.append(mi.get_surface_override_material(i))
+			if mi.mesh != null:
+				for i in mi.mesh.get_surface_count():
+					materials.append(mi.mesh.surface_get_material(i))
+		for child in node.get_children():
+			roots.append(child)
+	if animator != null:
+		for key in animator._models:
+			var model = animator._models[key]
+			if model != null:
+				materials.append_array(model.rig.materials)
+	for material in materials:
+		if material == null or seen.has(material):
+			continue
+		seen[material] = true
+		_refresh_water_pass(material, enabled)
 
 func _character_meshes() -> Array:
 	var meshes = []
@@ -1023,11 +1187,18 @@ func _process(delta: float) -> void:
 	if movement == Vector3.ZERO:
 		return
 
-	var speed = CAMERA_SPRINT_SPEED if Input.is_physical_key_pressed(KEY_SHIFT) else CAMERA_WALK_SPEED
+	# (No BSP loaded: ~R25's scale.)
+	var preview_scale := _get_bsp_preview_scale() if has_node("BSPPreview") else 0.004
+	var speed := camera_move_speed(preview_scale, Input.is_physical_key_pressed(KEY_SHIFT))
 	var settings = _settings()
 	if settings != null:
 		speed *= float(settings.camera_move_speed)   # Options: camera move speed
 	_move_camera(camera, movement.normalized() * speed * delta)
+
+# Free camera speed in preview units/s for a scene's preview scale (preview
+# units per world unit).
+static func camera_move_speed(preview_scale: float, fast: bool) -> float:
+	return CAMERA_WALK_SPEED * (CAMERA_SPRINT_MULTIPLIER if fast else 1.0) * preview_scale
 
 # The game has no gravity; re-sample the floor every frame instead so the
 # player rides the room's height (steps, ramps) without ever falling through.
@@ -1092,10 +1263,10 @@ func _configure_scene_sun() -> void:
 	sun.light_energy = OUTDOOR_SUN_ENERGY
 	sun.shadow_enabled = true
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.directional_shadow_max_distance = 120.0
+	sun.directional_shadow_max_distance = 120.0   # fitted to the scene in _fit_sun_shadows
 	sun.directional_shadow_fade_start = 0.6
-	sun.shadow_normal_bias = 0.05
-	sun.shadow_bias = 0.02
+	sun.shadow_normal_bias = SHADOW_NORMAL_BIAS
+	sun.shadow_bias = SHADOW_BIAS
 	sun.shadow_blur = 1.5
 	sun.light_angular_distance = 0.25
 	var world_environment = _get_scene_environment()
@@ -1493,6 +1664,7 @@ func _build_bsp_materials(result_data: Dictionary, mesh_bundle: Dictionary, obje
 				lightmapped.shader = LIGHTMAPPED_SHADOWED_SHADER
 			lightmapped.set_shader_parameter("object_hidden_mask", objects.mask_texture)
 			lightmapped.set_shader_parameter("use_object_mask", true)
+			lightmapped.set_meta("texture_name", texture_name)
 			surface_materials.append(lightmapped)
 		else:
 			surface_materials.append(material)
@@ -2005,7 +2177,12 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 		push_warning("Sheep position '%s' not found in this scene" % position_name)
 		return
 	var noun = actor_noun.to_upper()
-	if init_ego or noun == ego_noun or (scene_logic != null and scene_logic.progress.is_ego(actor_noun)):
+	# gengine Scene::GetActorByNoun: an actor with its own node is moved itself,
+	# even when SetEgo made it the ego (MOP102P RentBike$: SetEgo
+	# GABRIEL_DISGUISED, then SetActorPosition on it; moving the hidden player
+	# body instead left the actor at the origin and its WalkToAnimation ~90 s away).
+	var own_node = scene_actor_nodes.get(noun) if not init_ego and noun != ego_noun else null
+	if own_node == null and (init_ego or noun == ego_noun or (scene_logic != null and scene_logic.progress.is_ego(actor_noun))):
 		if player_body == null or not is_instance_valid(player_body):
 			return
 		var ground = float(player_body.get("ground_offset")) if player_body.get("ground_offset") != null else 0.0
@@ -3442,6 +3619,7 @@ func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name
 	var material = model.rig.materials[surface].duplicate()
 	material.albedo_texture = texture
 	material.set_meta("texture_name", texture_name)
+	_refresh_water_pass(material, _graphics_setting("modern_water"))
 	model.rig.materials[surface] = material
 	model.rig.dirty = true
 	model._commit()
@@ -3498,6 +3676,8 @@ func _on_scene_texture(_scene: String, model_name: String, texture_name: String)
 		material.set_shader_parameter("albedo_texture", texture)
 		material.set_shader_parameter("has_albedo_texture", true)
 		material.set_shader_parameter("use_object_mask", false)
+		material.set_meta("texture_name", texture_name)
+		_refresh_water_pass(material, _graphics_setting("modern_water"))
 	else:
 		var plain = StandardMaterial3D.new()
 		plain.albedo_texture = texture
@@ -3928,6 +4108,8 @@ func _play_movie(movie_name: String) -> void:
 	print("Movie: %s" % source)
 	var video_path = helper._resolve_clip_video_path(paths, source, movie_name.to_lower() + ".ogv")
 	var stream = helper._load_video_stream_for_path(video_path) if video_path != "" else null
+	if helper.ffmpeg_missing:
+		_show_timed_notice(helper.FFMPEG_NOTICE, helper.FFMPEG_NOTICE_SECONDS)
 	helper.free()
 	if stream == null:
 		push_warning("Movie %s could not be converted/loaded" % source)
@@ -5174,8 +5356,31 @@ func _sidney_video(avi: String) -> VideoStream:
 	var paths: Dictionary = helper._read_path_config()
 	var video_path = helper._resolve_clip_video_path(paths, avi, avi.get_basename().to_lower() + ".ogv")
 	var stream = helper._load_video_stream_for_path(video_path) if video_path != "" else null
+	if helper.ffmpeg_missing:
+		_show_timed_notice(helper.FFMPEG_NOTICE, helper.FFMPEG_NOTICE_SECONDS)
 	helper.free()
 	return stream
+
+# A centred message over everything that fades out after `seconds` (the game
+# carries on underneath; used for the missing-FFmpeg notice).
+func _show_timed_notice(text: String, seconds: float) -> void:
+	var layer := CanvasLayer.new()
+	layer.layer = 60
+	add_child(layer)
+	var label := Label.new()
+	label.text = text
+	label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	label.add_theme_font_size_override("font_size", 24)
+	label.add_theme_color_override("font_outline_color", Color.BLACK)
+	label.add_theme_constant_override("outline_size", 6)
+	layer.add_child(label)
+	var tween := label.create_tween()
+	tween.tween_interval(maxf(0.0, seconds - 0.5))
+	tween.tween_property(label, "modulate:a", 0.0, 0.5)
+	tween.tween_callback(layer.queue_free)
 
 func _sidney_analyzer() -> GK3SidneyAnalyze:
 	if _sidney_analyze == null:
@@ -5830,6 +6035,8 @@ func can_save_now() -> bool:
 		return false
 	return player_body != null
 
+var _save_screenshot: Image = null   # taken when the save screen opened
+
 func save_game(path: String, description: String, quick := false) -> bool:
 	if not can_save_now():
 		_hud_prompt("Can't save right now")
@@ -5847,7 +6054,8 @@ func save_game(path: String, description: String, quick := false) -> bool:
 		"sheep": scene_logic.api.get_state(),
 		"scene": _capture_scene_state() if not changing_timeblock else {},
 	}
-	var screenshot = get_viewport().get_texture().get_image()
+	var screenshot: Image = _save_screenshot if _save_screenshot != null else get_viewport().get_texture().get_image()
+	_save_screenshot = null
 	var header = GK3SaveManager.make_header(description, state.progress, screenshot, quick, scene_logic.progress.get_max_score())
 	if not GK3SaveManager.write(path, header, state):
 		_hud_prompt("Saving failed")
@@ -6117,8 +6325,23 @@ func open_save_screen() -> void:
 	if not can_save_now():
 		_hud_prompt("Can't save right now")
 		return
+	# The thumbnail is the game view, so grab it before the menu/save UI cover it.
+	_save_screenshot = await _capture_game_view()
 	_close_ingame_menu()
 	_get_save_load_screen().open(GK3SaveLoadScreen.MODE_SAVE)
+
+# The current frame without the in-game menu or the HUD strip: the menu closes,
+# the HUD hides for one drawn frame.
+func _capture_game_view() -> Image:
+	_close_ingame_menu()
+	var hud_visible = game_hud != null and game_hud.visible
+	if hud_visible:
+		game_hud.visible = false
+	await RenderingServer.frame_post_draw
+	var image = get_viewport().get_texture().get_image()
+	if hud_visible and is_instance_valid(game_hud):
+		game_hud.visible = true
+	return image
 
 func open_load_screen() -> void:
 	_close_ingame_menu()
@@ -6128,6 +6351,7 @@ func open_load_screen() -> void:
 func quick_save() -> void:
 	if changing_timeblock:
 		return
+	_save_screenshot = await _capture_game_view()   # thumbnail without the HUD
 	save_game(GK3SaveManager.quick_save_path(), "(Quick Save)", true)
 
 func quick_load() -> void:
@@ -6752,6 +6976,9 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 		_enable_actor_lighting(model)
 		if _graphics_setting("modern_lighting"):
 			_set_actor_lighting_mode(model, true)
+		var ao := _graphics_setting("ambient_occlusion")
+		for material in model.rig.materials:
+			_set_actor_stencil(material, ao)
 	if is_actor and animator != null:
 		# gengine Scene: DOR_<model> is loaded for each actor that has one.
 		model.facing_helper = animator._model("DOR_" + model_name)

@@ -5,12 +5,26 @@ signal launch_sequence_finished
 const OPENING_VIDEO_RESOURCE_DIR = "res://assets/videos/opening"
 const OPENING_CAPTIONS_RESOURCE_DIR = "res://assets/videos/opening/captions"
 const PLAYABLE_VIDEO_EXTENSIONS = [".ogv", ".webm"]
-const PATH_CONFIG_FILE = "res://config/gabriel_knight_3_paths.cfg"
 const MANIFEST_CONFIG_FILE = "res://config/opening_cinematics.cfg"
 const LAUNCH_STATE_FILE = "user://launch_state.cfg"
+# Used when opening_cinematics.cfg isn't in the build (plain .cfg files are only
+# exported if the preset's include filter lists them): the manifest's enabled
+# clips, Sierra.avi every launch and intro.bik on the first run (G-Engine order).
+const DEFAULT_MANIFEST := """
+[clip_sierra_logo]
+order=5
+id="sierra_logo"
+source="Sierra.avi"
+preferred_output="sierra.ogv"
+[clip_intro]
+order=10
+id="intro"
+source="intro.bik"
+preferred_output="intro.ogv"
+first_run_only=true
+"""
 const ASSET_LOADER_SCRIPT = "res://scripts/asset_loader.gd"
-const FFMPEG_PROBE_PATHS = [
-	"D:/stuff/LLPlayer-v0.3.0-x64/Whisper/Faster-Whisper-XXL/ffmpeg.exe",
+const FFMPEG_PROBE_PATHS = [   # editor builds only
 	"C:/ffmpeg/bin/ffmpeg.exe",
 	"C:/Program Files/ffmpeg/bin/ffmpeg.exe",
 	"C:/Program Files (x86)/ffmpeg/bin/ffmpeg.exe",
@@ -30,6 +44,12 @@ var update_launch_run_state := true
 var _video_player: VideoStreamPlayer
 var _backdrop: ColorRect
 var _status_label: Label
+# Shown for a few seconds when a movie was skipped because it needs converting
+# and there is no ffmpeg.exe next to the executable.
+const FFMPEG_NOTICE := "FFmpeg needed for video conversion"
+const FFMPEG_NOTICE_SECONDS := 3.0
+# Set when a conversion was skipped for lack of FFmpeg (read by the callers).
+var ffmpeg_missing := false
 var _skip_hint_label: Label
 var _caption_label: Label
 var _skip_requested = false
@@ -134,6 +154,17 @@ func _apply_fullscreen_layout() -> void:
 func _run_sequence() -> void:
 	_launch_run_count = _load_launch_run_count()
 	var clip_specs = _build_launch_clips()
+	if ffmpeg_missing:
+		_status_label.text = FFMPEG_NOTICE
+		_status_label.visible = true
+		print(FFMPEG_NOTICE)
+		await get_tree().create_timer(FFMPEG_NOTICE_SECONDS).timeout
+		_status_label.visible = false
+		if clip_specs.is_empty():
+			if update_launch_run_state:
+				_store_launch_run_count(_launch_run_count + 1)
+			_finish_sequence()
+			return
 	if clip_specs.is_empty():
 		_status_label.text = _diagnose_missing_opening_cinematics()
 		print(_status_label.text)
@@ -231,7 +262,10 @@ func _discover_opening_clips() -> PackedStringArray:
 func _load_manifest_clips(config_paths: Dictionary) -> Array:
 	var manifest = ConfigFile.new()
 	if manifest.load(MANIFEST_CONFIG_FILE) != OK:
-		return []
+		print("%s not in this build; using the default opening clips" % MANIFEST_CONFIG_FILE)
+		manifest = ConfigFile.new()
+		if manifest.parse(DEFAULT_MANIFEST) != OK:
+			return []
 
 	var clips = []
 	var sections = manifest.get_sections()
@@ -402,7 +436,8 @@ func _ensure_video_converted(source_path: String, output_path: String, bridge_ex
 
 	# Fallback: direct ffmpeg invocation for .bik/.avi source movies.
 	if resolved_ffmpeg == "":
-		push_warning("No ffmpeg executable found for movie conversion. Configure paths.FFmpeg in config/gabriel_knight_3_paths.cfg")
+		ffmpeg_missing = true
+		push_warning("%s: place ffmpeg.exe next to the executable to play %s" % [FFMPEG_NOTICE, source_path.get_file()])
 		return false
 
 	var ffmpeg_args = PackedStringArray([
@@ -465,26 +500,16 @@ func _reencode_to_yuv420(video_path: String, ffmpeg_path: String) -> bool:
 		return false
 	return true
 
-func _resolve_ffmpeg_executable(configured_ffmpeg: String, data_dir: String) -> String:
+# FFmpeg is optional: GK3Paths finds <exe dir>/ffmpeg.exe (or a configured one).
+# Editor builds also try the usual install folders.
+func _resolve_ffmpeg_executable(configured_ffmpeg: String, _data_dir: String) -> String:
 	var value = configured_ffmpeg.strip_edges()
-	if value != "":
-		if value.contains(":/") or value.contains("\\") or value.begins_with("/"):
-			if FileAccess.file_exists(value):
-				return value
-		else:
-			var probe_output = []
-			var probe_exit = OS.execute(value, PackedStringArray(["-version"]), probe_output, true)
-			if probe_exit == 0:
-				return value
-
-	if data_dir != "":
-		var local_ffmpeg = data_dir.path_join("ffmpeg.exe")
-		if FileAccess.file_exists(local_ffmpeg):
-			return local_ffmpeg
-
-	for candidate in FFMPEG_PROBE_PATHS:
-		if FileAccess.file_exists(candidate):
-			return candidate
+	if value != "" and FileAccess.file_exists(value):
+		return value
+	if GK3Paths.is_dev_build():
+		for candidate in FFMPEG_PROBE_PATHS:
+			if FileAccess.file_exists(candidate):
+				return candidate
 	return ""
 
 func _diagnose_missing_opening_cinematics() -> String:
@@ -502,30 +527,12 @@ func _diagnose_missing_opening_cinematics() -> String:
 		return "No opening cinematic found. Found only .bik/.avi in Data; install/configure FFmpeg. Continuing..."
 	return "No opening cinematic found. Check opening_cinematics.cfg entries. Continuing..."
 
+# GK3Paths: <exe dir>/Data and <exe dir>/ffmpeg.exe standalone, the dev config in
+# the editor. (The LZO helper is gone: GK3Lzo decodes in GDScript.)
 func _read_path_config() -> Dictionary:
-	var config = ConfigFile.new()
-	if config.load(PATH_CONFIG_FILE) != OK:
-		return {"data_dir": "", "bink_bridge": "", "lzo_helper": "", "ffmpeg": ""}
-	var data_dir = str(config.get_value("paths", "DataDir", "")).strip_edges()
-	if data_dir == "":
-		data_dir = str(config.get_value("paths", "data_dir", "")).strip_edges()
-	var bink_bridge = str(config.get_value("paths", "BinkBridge", "res://native/bin/gk3_bink_to_ogv.exe")).strip_edges()
-	var lzo_helper = str(config.get_value("paths", "LzoHelper", "res://native/bin/gk3_lzo_extract.exe")).strip_edges()
-	var ffmpeg = str(config.get_value("paths", "FFmpeg", "ffmpeg")).strip_edges()
-	if data_dir != "":
-		data_dir = data_dir.replace("\\", "/").trim_suffix("/")
-	if bink_bridge.begins_with("res://"):
-		bink_bridge = ProjectSettings.globalize_path(bink_bridge)
-	if lzo_helper.begins_with("res://"):
-		lzo_helper = ProjectSettings.globalize_path(lzo_helper)
-	if ffmpeg.begins_with("res://"):
-		ffmpeg = ProjectSettings.globalize_path(ffmpeg)
-	return {
-		"data_dir": data_dir,
-		"bink_bridge": bink_bridge,
-		"lzo_helper": lzo_helper,
-		"ffmpeg": ffmpeg,
-	}
+	var paths := GK3Paths.resolve()
+	paths["lzo_helper"] = ""
+	return paths
 
 func _opening_sort_key(path: String) -> String:
 	var file_name = path.get_file().to_lower()
@@ -541,7 +548,10 @@ func _play_clip(clip_spec: Dictionary) -> bool:
 	var clip_path = str(clip_spec.get("video_path", ""))
 	var source_name = str(clip_spec.get("source_name", clip_path.get_file()))
 	var skippable = bool(clip_spec.get("skippable", true))
-	_status_label.text = "Playing %s" % source_name
+	# The file name is only logged; the status label would sit on top of the video.
+	print("Playing %s" % source_name)
+	_status_label.text = ""
+	_status_label.visible = false
 	_skip_hint_label.visible = skippable
 	_skip_requested = false
 	_load_captions_for_clip(clip_spec)

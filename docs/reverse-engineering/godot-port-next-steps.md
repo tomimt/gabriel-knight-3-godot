@@ -592,6 +592,12 @@ runtime, so a Sheep compiler was the prerequisite.
     `controls_changed` signal): mouse look speed and camera move speed (WASD/Space/
     Ctrl; Shift still sprints). Verified: 2x look turns twice as far, 3x move ≈ 3.1x
     distance/s. `tests/test_fonts.gd` now 41 checks.
+  - Camera move speed is now in world units: 500 units/s, x2 with Shift (gengine
+    GameCamera.h `kSpeed`, `kFastSpeedMultiplier`), times the scene's preview scale
+    (`interpreter.camera_move_speed`). It used to be a fixed 2 preview units/s, and
+    each BSP is normalized to 6 preview units, so the real speed varied with the
+    room's bounding box: B25 (bathroom) 66 units/s, LBY 299, R25 467, MOP 1204,
+    PLO 1943. `tests/test_camera_speed.gd`: 7 checks.
 
 - [x] Camera bounds (gengine GameCamera::ResolveCollisions; SIF `cameraBounds=<model>`).
   - The player-moved camera (WASD/Space/Ctrl) is a 16-unit sphere (a CharacterBody3D
@@ -673,6 +679,105 @@ runtime, so a Sheep compiler was the prerequisite.
     correctly from all four sides.
   - Still two-sided: model materials (`_create_surface_material`). gengine culls
     those too.
+
+- [x] Options: shadow resolution and experimental ambient occlusion (2026-12-04):
+  - "Shadow resolution" (`GameSettings.shadow_resolution`, default High) sets the
+    directional shadow atlas: Low 2048, Medium 4096, High 8192.
+  - "Experimental: ambient occlusion" (`GameSettings.ambient_occlusion`, off by
+    default) is not in the original.
+    - Godot's SSAO is Forward+ only, so `shaders/gk3_ssao.gdshader` is a
+      full-screen quad on the camera. It rebuilds view positions and normals
+      from `hint_depth_texture` and tests 16 hemisphere samples, rotated by a
+      4x4 pattern. It multiplies the frame (blend_mul) at render priority -100,
+      so water passes and 3D labels are drawn after it.
+    - The radius is half the ego's capsule height, and the bias is 5% of the
+      radius (`interpreter.ssao_radius`).
+    - Compatibility-renderer catch: the depth buffer is declared after user
+      helper functions, so depth reads must stay in `fragment()`.
+    - Verified in R25 (corners, under furniture) and MOP (wall/ground contact).
+    - Characters get no AO of their own. Normals rebuilt from depth made each
+      low-poly actor triangle occlude its neighbours (facets on faces and shirts).
+      With AO on, actor materials write stencil 1 (`ACTOR_STENCIL_REF`,
+      `interpreter._mark_actor_stencil` / `_set_actor_stencil`), and the AO pass
+      uses `stencil_mode read, compare_not_equal, 1`. Actors still occlude the
+      room around them. Mesh smoothing wouldn't help, since the depth buffer still
+      holds the flat triangles. R25: Gabriel's AO darkening 0.9/255 (animation
+      only), the room 6.9/255.
+  - Tested: `tests/test_fonts.gd` now 62 checks.
+
+- [x] Shadow acne on props, higher shadow resolution (2026-12-04):
+  - Flat props (doors) showed diagonal stripes under real-time shadows. Every
+    scene with a skybox (R25 and HAL included) lights actors and props with
+    `SceneSun`. Its shadow distance was 120 units over a scene a few preview
+    units across, and its normal bias was 0.05; Godot measures that in shadow
+    texels and defaults to 2.0. So the texels were huge and surfaces shadowed
+    themselves.
+  - Now `interpreter._fit_sun_shadows` fits the sun's shadow distance to the
+    scene: 1.25 x the scene's preview size, clamped to 2-120.
+  - The sun and `CharacterShadowLight` use `SHADOW_BIAS` 0.1 and
+    `SHADOW_NORMAL_BIAS` 1.5.
+  - The directional shadow atlas is 8192 (Godot's default is 4096).
+  - Verified: the MOP fountain is clean; R25 character shadows still render.
+
+- [x] Experimental modern water (Options; `GameSettings.modern_water`, off by default) (2026-12-04):
+  - Not in the original, which draws water as plain textures. The water
+    textures come from a scan of every BSP/MOD texture name:
+    - FOUNTAIN.MOD, the village fountain (GASPROP in MOP, CSE, CS2, CS3, MA3):
+      WATER is the basin; WATERFTN and WATERRUNOFF are the falling water.
+    - CDB.BSP: PLOCRKWTR.
+    - PLO_STREAM* models in PLO: PLOCRKWTR, swapped to PLOWATERMOVE1-5 by
+      PLOWATERMOVE*.ANM.
+  - `shaders/gk3_water.gdshader` is the `next_pass` of the surface's own
+    material. It re-samples the original texture with two drifting, rippled UV
+    layers (falling water scrolls down instead) and keeps the original lighting:
+    the lightmap on BSP surfaces, scene lights on models. It adds a fresnel sky
+    reflection and sun glints from a procedural ripple normal.
+  - BSP surfaces use a `cull_back` copy of the shader, as `gk3_lightmapped` does.
+  - MTEXTURES swaps and STEXTURES overlays rebuild the pass
+    (`interpreter._refresh_water_pass`).
+  - Toggling the setting rebuilds every pass in the scene
+    (`_apply_modern_water`, from `_apply_graphics_settings`).
+  - Verified in MOP (fountain) and PLO (stream).
+  - Tested: `tests/test_modern_water.gd` 13 checks; `tests/test_fonts.gd` now
+    56 checks.
+
+- [x] No magenta fringes on alpha-tested textures (2026-12-04):
+  - The key-colour fix filled only the one-pixel ring of transparent pixels next
+    to opaque ones. Pixels further in kept magenta (alpha 0), which reached the
+    visible edges through smaller mip levels and repeat wrapping across the
+    texture border, giving thin purple lines on foliage.
+  - Now `asset_loader._fix_transparent_edge_rgb` fills every transparent pixel,
+    ring by ring outward from the opaque ones, with the average of its filled
+    neighbours. It wraps at the borders and gives black if nothing is opaque.
+  - The RGB565 decode writes bytes directly; 400 real textures now decode in 4.9 s
+    against 9.0 s. The texture cache moved to `textures_v2`.
+  - Tested: `tests/test_texture_decode.gd` 9 checks.
+
+- [x] Standalone Windows build (2026-12-04):
+  - The exported exe goes in the GK3 folder, next to `GK3.exe` and `Data`.
+    `GK3Paths` (`scripts/game_paths.gd`) finds the data in this order:
+    `<exe>/gk3-godot.cfg`, then `user://paths.cfg`, then the dev config (editor
+    builds only), then `<exe>/Data`.
+  - FFmpeg is optional: the configured path, else `<exe>/ffmpeg.exe`, else the
+    first `ffmpeg.exe` on PATH. If a movie
+    needs converting and there's no FFmpeg, it's skipped and "FFmpeg needed for
+    video conversion" shows for 3 s (launch clips, `_play_movie`, Sidney AVIs).
+    Machine-specific FFmpeg probe paths are editor-only.
+  - LZO is now in GDScript (`GK3Lzo`, `scripts/lzo.gd`, a port of minilzo
+    `lzo1x_decompress`), so `gk3_lzo_extract.exe` isn't needed. Byte-identical on
+    2340 real assets; 25 s against 96 s for 115 MB.
+  - MP3 WAVs (format 0x55, 976 of 1170) use `AudioStreamMP3`; all WAVs now decode
+    without FFmpeg.
+  - Export preset "Windows Desktop" (`export_presets.cfg`, embedded pck, excludes
+    tests/docs/native/tools and the dev path config). LICENSE is GPL-3.0. Needs the
+    4.5.1 export templates; no export has been run yet.
+  - Tested: `tests/test_game_paths.gd` 24 checks, `tests/test_lzo.gd` 9 checks.
+  - Open: a first-run folder picker (`GK3Paths.data_dir_for_pick` /
+    `save_user_data_dir` exist, no UI yet).
+
+- [x] Video name no longer drawn over launch clips; save-screen thumbnails are
+  captured before the save UI opens, F5 quick saves without the HUD
+  (`interpreter._capture_game_view`) (2026-12-04).
 
 - [x] Faces use CHARACTERS.TXT MouthName (2026-12-03):
   - Lady Howard (model LH2) had no lip sync or eyes. The face id was the model code,
@@ -811,6 +916,15 @@ runtime, so a Sheep compiler was the prerequisite.
     - The BSP swaps to `shaders/gk3_lightmapped_shadowed.gdshader`: lit, but the
       light's own contribution is ignored, and only its shadow attenuation darkens the
       lightmapped texel (strength 0.6). Unshadowed surfaces look unchanged.
+    - Brightness fix: the colour used to go through `ALBEDO * DIFFUSE_LIGHT`, which
+      in the Compatibility renderer comes out about doubled (the R25 average went
+      from 0.27 to 0.47 with shadows on). The shadowed light is also an extra
+      additive pass, so it can't subtract. The shader now emits `colour * (1 - 0.6)`,
+      and `light()` adds the remaining 0.6 back where the light reaches, through
+      `lit_pass_input`: a measured inverse of the lit pass, about 0.5x with a
+      dark-end toe. R25/LBY with shadows on: 0.264/0.175, against 0.270/0.181
+      without. Actors under modern lighting already render darker than the
+      original (Gabriel 0.41 vs 0.54), so their lights stay as they are.
   - Layers: BSP = 4, characters = 2, the rest = 1. Scene Omni lights and the sun are
     culled off the BSP layer.
   - Switching is live: the shaders, materials and light are swapped in place.
@@ -1313,6 +1427,19 @@ Fidelity / polish:
     unlocks the dumb waiter and leaves for HAL.
   - Unit test: `test_regression_harness.gd`, 7 checks (synthetic state).
   - `GK3SceneLogic.sif_ego` now holds the SIF ego rule, shared with the interpreter.
+  - `mop_102p_rent_bike.txt` (2026-12-04), 8 checks: the moped rental in the Mosely
+    disguise (MOP102P `RentBike$`). It covers the ego swap to GABRIEL_DISGUISED and
+    back, the keys, binoculars and shovel, `e_102p_mop_disguise_gabe`, and the move to
+    RC1. Interpreter fix that came with it: `SetActorPosition` on an actor with its
+    own scene node now moves that node, as gengine `Scene::GetActorByNoun` does.
+    Before, because SetEgo had made GABRIEL_DISGUISED the progress ego, it moved the
+    hidden player body. The actor stayed at the origin and its WalkToAnimation took
+    ~90 s, so the game looked frozen. (The harness can't see that bug, since walks
+    complete at once.)
+    - Still open: Sheep SetEgo only changes the progress ego. The interpreter's
+      scene ego (player body, `ego_noun`) doesn't switch to another actor as in
+      gengine `Scene::SetEgo`. Shipped scripts only swap inside cutscenes that end
+      in a location change, as RentBike$ does.
 
 ## Open evidence gaps (may need another REA batch)
 

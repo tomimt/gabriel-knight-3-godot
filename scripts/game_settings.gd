@@ -13,6 +13,12 @@ extends Node
 #   modern_lighting  experimental: characters lit by Godot's real-time lights
 #                    (per pixel) instead of the original baked ambient + key light
 #   modern_shadows   experimental: characters cast real-time shadows on the room
+#   shadow_resolution  real-time shadow map size (directional shadow atlas):
+#                      2048 / 4096 / 8192
+#   ambient_occlusion  experimental: screen-space ambient occlusion (contact
+#                      darkening in corners and under characters/props)
+#   modern_water     experimental: water textures (fountains, streams) drawn with
+#                    an animated water shader (ripples, reflections, highlights)
 #   window_mode  "windowed" (maximized, native pixels) or "fullscreen" (borderless at
 #                the desktop resolution); F11 / Alt+Enter toggles
 #   ui_scale     0 = auto, or a fixed factor for all 2D UI (verb icons, HUD,
@@ -23,7 +29,7 @@ extends Node
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
 signal display_changed    # window mode / UI scale
-signal graphics_changed   # modern lighting / shadows
+signal graphics_changed   # modern lighting / shadows / water / AO / shadow resolution
 
 const PATH := "user://settings.cfg"
 const FONT_ORIGINAL := "original"
@@ -34,6 +40,7 @@ const SPEED_MAX := 5.0
 const WINDOWED := "windowed"
 const FULLSCREEN := "fullscreen"
 const UI_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
+const SHADOW_RESOLUTIONS := [2048, 4096, 8192]
 
 var font_style := FONT_ORIGINAL
 var text_scale := 0.0
@@ -43,6 +50,9 @@ var debug_free_camera := false
 var window_mode := WINDOWED
 var modern_lighting := false
 var modern_shadows := false
+var modern_water := false
+var shadow_resolution := 8192
+var ambient_occlusion := false
 var ui_scale := 0.0
 var path := PATH   # tests point this elsewhere
 
@@ -94,6 +104,10 @@ func load_settings() -> void:
 	ui_scale = maxf(0.0, float(cfg.get_value("display", "ui_scale", 0.0)))
 	modern_lighting = bool(cfg.get_value("graphics", "modern_lighting", false))
 	modern_shadows = bool(cfg.get_value("graphics", "modern_shadows", false))
+	modern_water = bool(cfg.get_value("graphics", "modern_water", false))
+	var res := int(cfg.get_value("graphics", "shadow_resolution", 8192))
+	shadow_resolution = res if res in SHADOW_RESOLUTIONS else 8192
+	ambient_occlusion = bool(cfg.get_value("graphics", "ambient_occlusion", false))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -107,6 +121,9 @@ func save_settings() -> void:
 	cfg.set_value("display", "ui_scale", ui_scale)
 	cfg.set_value("graphics", "modern_lighting", modern_lighting)
 	cfg.set_value("graphics", "modern_shadows", modern_shadows)
+	cfg.set_value("graphics", "modern_water", modern_water)
+	cfg.set_value("graphics", "shadow_resolution", shadow_resolution)
+	cfg.set_value("graphics", "ambient_occlusion", ambient_occlusion)
 	cfg.save(path)
 
 func set_font_style(style: String) -> void:
@@ -158,6 +175,27 @@ func set_modern_shadows(enabled: bool) -> void:
 	if enabled == modern_shadows:
 		return
 	modern_shadows = enabled
+	save_settings()
+	graphics_changed.emit()
+
+func set_modern_water(enabled: bool) -> void:
+	if enabled == modern_water:
+		return
+	modern_water = enabled
+	save_settings()
+	graphics_changed.emit()
+
+func set_shadow_resolution(size: int) -> void:
+	if size == shadow_resolution or not size in SHADOW_RESOLUTIONS:
+		return
+	shadow_resolution = size
+	save_settings()
+	graphics_changed.emit()
+
+func set_ambient_occlusion(enabled: bool) -> void:
+	if enabled == ambient_occlusion:
+		return
+	ambient_occlusion = enabled
 	save_settings()
 	graphics_changed.emit()
 

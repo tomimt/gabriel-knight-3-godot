@@ -3,8 +3,7 @@ extends Node
 # Simple GK3 data loader + basic BRN index and file list support.
 var lzo_helper_path = ""
 var ffmpeg_path = ""
-const FFMPEG_FALLBACK_PATHS = [
-	"D:/stuff/LLPlayer-v0.3.0-x64/Whisper/Faster-Whisper-XXL/ffmpeg.exe",
+const FFMPEG_FALLBACK_PATHS = [   # editor builds only
 	"C:/ffmpeg/bin/ffmpeg.exe",
 	"C:/Program Files/ffmpeg/bin/ffmpeg.exe",
 	"C:/Program Files (x86)/ffmpeg/bin/ffmpeg.exe",
@@ -15,6 +14,7 @@ const SCENE_MESH_CACHE_SCRIPT = "res://scripts/gk3_scene_mesh_cache.gd"
 func _ready():
 	print("AssetLoader ready")
 
+# Unused since LZO is decoded in GDScript (GK3Lzo); kept so callers still work.
 func set_lzo_helper_path(path: String) -> void:
 	lzo_helper_path = path
 
@@ -695,8 +695,38 @@ func decode_wav_stream(data: PackedByteArray) -> AudioStreamWAV:
 	stream.stereo = channels > 1
 	return stream
 
-func decode_audio_stream(data: PackedByteArray, asset_name: String = "") -> AudioStreamWAV:
-	var stream = decode_wav_stream(data)
+# Most shipped WAVs (976 of 1170) are MP3 in a RIFF wrapper (format tag 0x55);
+# their data chunk is plain MPEG audio frames that Godot plays natively.
+func decode_mp3_wav_stream(data: PackedByteArray) -> AudioStreamMP3:
+	if data.size() < 20 or data.slice(0, 4).get_string_from_ascii() != "RIFF" or data.slice(8, 12).get_string_from_ascii() != "WAVE":
+		return null
+	var cursor = 12
+	var audio_format = 0
+	var frames = PackedByteArray()
+	while cursor + 8 <= data.size():
+		var chunk_id = data.slice(cursor, cursor + 4).get_string_from_ascii()
+		var chunk_size = _read_u32_le(data, cursor + 4)
+		cursor += 8
+		if chunk_size < 0:
+			break
+		if chunk_id == "fmt " and chunk_size >= 2:
+			audio_format = _read_u16_le(data, cursor)
+		elif chunk_id == "data":
+			# The last chunk can claim more bytes than the file holds.
+			frames = data.slice(cursor, min(cursor + chunk_size, data.size()))
+		cursor += chunk_size + (chunk_size & 1)
+	if audio_format != 0x55 or frames.is_empty():
+		return null
+	var stream = AudioStreamMP3.new()
+	stream.data = frames
+	return stream if stream.get_length() > 0.0 else null
+
+# PCM / IMA ADPCM, MP3-in-WAV, then (other formats) FFmpeg if it's available.
+func decode_audio_stream(data: PackedByteArray, asset_name: String = "") -> AudioStream:
+	var stream: AudioStream = decode_wav_stream(data)
+	if stream != null:
+		return stream
+	stream = decode_mp3_wav_stream(data)
 	if stream != null:
 		return stream
 	var resolved_ffmpeg = _resolve_ffmpeg_path()
@@ -717,9 +747,10 @@ func _resolve_ffmpeg_path() -> String:
 			var probe_output = []
 			if OS.execute(configured, PackedStringArray(["-version"]), probe_output, true) == 0:
 				return configured
-	for candidate in FFMPEG_FALLBACK_PATHS:
-		if FileAccess.file_exists(candidate):
-			return candidate
+	if OS.has_feature("editor"):
+		for candidate in FFMPEG_FALLBACK_PATHS:
+			if FileAccess.file_exists(candidate):
+				return candidate
 	return ""
 
 func _transcode_audio_with_ffmpeg(data: PackedByteArray, ffmpeg_exe: String, asset_name: String) -> PackedByteArray:
@@ -811,32 +842,24 @@ func _read_zlib_asset(entry: Dictionary, asset_name: String) -> PackedByteArray:
 		return PackedByteArray()
 	return data
 
+# Barn compression type 2: u32 uncompressed size, 4 unused bytes, then an LZO1X
+# stream of `data_size` bytes (gengine BarnFile::CreateAssetBuffer), decoded in
+# GDScript (GK3Lzo) so no helper executable is needed.
 func _read_lzo_asset(entry: Dictionary, asset_name: String) -> PackedByteArray:
-	if lzo_helper_path == "" or not FileAccess.file_exists(lzo_helper_path):
-		push_error("LZO helper is not configured or missing: %s" % lzo_helper_path)
+	var f = FileAccess.open(entry.get("archive_path", ""), FileAccess.READ)
+	if not f:
+		push_error("Cannot open BRN file for %s" % asset_name)
 		return PackedByteArray()
-	var output_path = ProjectSettings.globalize_path("user://gk3_extract").path_join(_safe_file_name(asset_name) + ".decoded")
-	var output_dir = output_path.get_base_dir()
-	if not DirAccess.dir_exists_absolute(output_dir):
-		if DirAccess.make_dir_recursive_absolute(output_dir) != OK:
-			return PackedByteArray()
-	var arguments = PackedStringArray([
-		entry.get("archive_path", ""),
-		str(entry.get("data_offset", 0)),
-		str(entry.get("data_size", 0)),
-		output_path,
-	])
-	var output = []
-	var exit_code = OS.execute(lzo_helper_path, arguments, output, true)
-	if exit_code != 0 or not FileAccess.file_exists(output_path):
-		push_error("LZO helper failed for %s with exit code %d" % [asset_name, exit_code])
+	f.seek(entry.get("data_offset", 0))
+	var uncompressed_size = f.get_32()
+	f.get_32()
+	var compressed = f.get_buffer(entry.get("data_size", 0))
+	f.close()
+	if uncompressed_size <= 0 or compressed.is_empty():
 		return PackedByteArray()
-	var file = FileAccess.open(output_path, FileAccess.READ)
-	if not file:
-		return PackedByteArray()
-	var data = file.get_buffer(file.get_length())
-	file.close()
-	DirAccess.remove_absolute(output_path)
+	var data = GK3Lzo.decompress(compressed, uncompressed_size)
+	if data.is_empty():
+		push_error("LZO decompression failed for %s" % asset_name)
 	return data
 
 func decode_gk3_bsp(data: PackedByteArray) -> Dictionary:
@@ -1492,11 +1515,11 @@ func get_or_build_actor_mesh(game_data: Dictionary, model_asset_name: String) ->
 	return result
 
 
-# user://gk3_cache/textures so repeat launches skip the per-pixel decode.
+# user://gk3_cache/textures_v2 (v2: whole-image key colour fill) so repeat launches skip the per-pixel decode.
 func get_cached_texture_image(game_data: Dictionary, asset_name: String) -> Image:
 	if asset_name == "":
 		return null
-	var cache_path = _cache_file_path("textures", asset_name)
+	var cache_path = _cache_file_path("textures_v2", asset_name)
 	var cached = _load_cached_resource(cache_path)
 	if cached is Image:
 		return cached
@@ -1512,7 +1535,7 @@ func get_cached_texture_image(game_data: Dictionary, asset_name: String) -> Imag
 func get_cached_normal_map_image(asset_name: String, source_image: Image, strength: float = 1.0) -> Image:
 	if source_image == null:
 		return null
-	var cache_path = _cache_file_path("textures", asset_name + "__normal")
+	var cache_path = _cache_file_path("textures_v2", asset_name + "__normal")
 	var cached = _load_cached_resource(cache_path)
 	if cached is Image:
 		return cached
@@ -1689,20 +1712,27 @@ func decode_gk3_texture(data: PackedByteArray) -> Image:
 	if expected_size > data.size():
 		return null
 
-	var image = Image.create(width, height, false, Image.FORMAT_RGBA8)
-	var cursor = 8
+	# RGB565 -> RGBA8 bytes (each channel rounded like Color.to_rgba32 of c/31,
+	# c/63). GK3 uses magenta as the transparent color on alpha-test textures:
+	# red and blue > 0.78 (> 24/31), green < 0.4 (< 26/63).
+	var pixels := PackedByteArray()
+	pixels.resize(width * height * 4)
+	var cursor := 8
+	var o := 0
 	for y in range(height):
 		for x in range(width):
-			var pixel = _read_u16_le(data, cursor)
+			var pixel := data[cursor] | (data[cursor + 1] << 8)
 			cursor += 2
-			var red = ((pixel >> 11) & 0x1f) / 31.0
-			var green = ((pixel >> 5) & 0x3f) / 63.0
-			var blue = (pixel & 0x1f) / 31.0
-			# GK3 uses magenta as the transparent color on alpha-test textures.
-			var alpha = 0.0 if red > 0.78 and green < 0.4 and blue > 0.78 else 1.0
-			image.set_pixel(x, y, Color(red, green, blue, alpha))
+			var r5 := (pixel >> 11) & 0x1f
+			var g6 := (pixel >> 5) & 0x3f
+			var b5 := pixel & 0x1f
+			pixels[o] = (r5 * 255 + 15) / 31
+			pixels[o + 1] = (g6 * 255 + 31) / 63
+			pixels[o + 2] = (b5 * 255 + 15) / 31
+			pixels[o + 3] = 0 if r5 > 24 and g6 < 26 and b5 > 24 else 255
+			o += 4
 		cursor += row_padding
-	return _fix_transparent_edge_rgb(image)
+	return _fix_transparent_edge_rgb(Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, pixels))
 
 # The texture's pixels as stored: no chroma key, no edge fixing, alpha 1
 # (bitmap fonts need the exact background/marker colors; GK3BitmapFont).
@@ -1752,52 +1782,95 @@ func _apply_gk3_chroma_key(image: Image) -> Image:
 				image.set_pixel(x, y, Color(0.0, 0.0, 0.0, 0.0))
 	return image
 
+# Gives every transparent (keyed) pixel the colour of the nearest opaque pixels,
+# alpha kept 0. Otherwise the key colour (magenta) bleeds into visible edges:
+# bilinear filtering, smaller mip levels averaging the interior, and repeat
+# wrapping (neighbours across the opposite border, so the fill wraps too).
+# Grows outward from the opaque pixels one ring at a time; each new pixel takes
+# the average of its already-filled 8 neighbours. No opaque pixel: black.
 func _fix_transparent_edge_rgb(image: Image) -> Image:
 	if image == null:
 		return null
-
 	if image.get_format() != Image.FORMAT_RGBA8:
 		image.convert(Image.FORMAT_RGBA8)
-
-	var width = image.get_width()
-	var height = image.get_height()
-	if width <= 0 or height <= 0:
+	var width := image.get_width()
+	var height := image.get_height()
+	if width <= 0 or height <= 0 or image.detect_alpha() == Image.ALPHA_NONE:
 		return image
+	var data := image.get_data()
+	var count := width * height
+	var filled := PackedByteArray()
+	filled.resize(count)
+	for i in count:
+		if data[i * 4 + 3] > 0:
+			filled[i] = 1
+	var queued := filled.duplicate()   # filled or already in a frontier
+	# First ring: transparent pixels next to an opaque one.
+	var frontier := PackedInt32Array()
+	var neighbours := PackedInt32Array()
+	neighbours.resize(8)
+	for i in count:
+		if filled[i] == 0:
+			_wrapped_neighbours(i, width, height, neighbours)
+			for j in neighbours:
+				if filled[j] == 1:
+					frontier.append(i)
+					queued[i] = 1
+					break
+	if frontier.is_empty():   # nothing opaque
+		for i in count:
+			data[i * 4] = 0
+			data[i * 4 + 1] = 0
+			data[i * 4 + 2] = 0
+		return Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, data)
+	var colours := PackedInt32Array()
+	while not frontier.is_empty():
+		colours.resize(frontier.size() * 3)
+		var next := PackedInt32Array()
+		for k in frontier.size():
+			var i := frontier[k]
+			_wrapped_neighbours(i, width, height, neighbours)
+			var r := 0
+			var g := 0
+			var b := 0
+			var n := 0
+			for j in neighbours:
+				if filled[j] == 1:
+					r += data[j * 4]
+					g += data[j * 4 + 1]
+					b += data[j * 4 + 2]
+					n += 1
+				elif queued[j] == 0:
+					queued[j] = 1
+					next.append(j)
+			colours[k * 3] = r / n
+			colours[k * 3 + 1] = g / n
+			colours[k * 3 + 2] = b / n
+		for k in frontier.size():
+			var i := frontier[k]
+			data[i * 4] = colours[k * 3]
+			data[i * 4 + 1] = colours[k * 3 + 1]
+			data[i * 4 + 2] = colours[k * 3 + 2]
+			filled[i] = 1
+		frontier = next
+	return Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, data)
 
-	# Use a source copy so neighbor sampling is stable within the pass.
-	var source = image.duplicate()
-	var offsets = [
-		Vector2i(-1, -1), Vector2i(0, -1), Vector2i(1, -1),
-		Vector2i(-1, 0),                    Vector2i(1, 0),
-		Vector2i(-1, 1),  Vector2i(0, 1),  Vector2i(1, 1),
-	]
-
-	for y in range(height):
-		for x in range(width):
-			var c = source.get_pixel(x, y)
-			if c.a > 0.0:
-				continue
-
-			var accum_r = 0.0
-			var accum_g = 0.0
-			var accum_b = 0.0
-			var count = 0
-			for offset in offsets:
-				var nx = x + offset.x
-				var ny = y + offset.y
-				if nx < 0 or ny < 0 or nx >= width or ny >= height:
-					continue
-				var n = source.get_pixel(nx, ny)
-				if n.a > 0.0:
-					accum_r += n.r
-					accum_g += n.g
-					accum_b += n.b
-					count += 1
-
-			if count > 0:
-				image.set_pixel(x, y, Color(accum_r / count, accum_g / count, accum_b / count, 0.0))
-
-	return image
+# The 8 neighbours of pixel i, wrapping at the borders (texture repeat).
+func _wrapped_neighbours(i: int, width: int, height: int, out: PackedInt32Array) -> void:
+	var x := i % width
+	var row := i - x
+	var xm := (x - 1 + width) % width
+	var xp := (x + 1) % width
+	var up := (row - width + width * height) % (width * height)
+	var down := (row + width) % (width * height)
+	out[0] = up + xm
+	out[1] = up + x
+	out[2] = up + xp
+	out[3] = row + xm
+	out[4] = row + xp
+	out[5] = down + xm
+	out[6] = down + x
+	out[7] = down + xp
 
 func _read_fixed_ascii(f: FileAccess, length: int) -> String:
 	var bytes = f.get_buffer(length)
