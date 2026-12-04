@@ -352,7 +352,7 @@ func _register_all() -> void:
 	r.call("ClearCaptionText", func() -> void: _dialogue("caption", "", 0, false))
 	# Camera angles (SheepAPI_Camera.cpp)
 	r.call("CutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
-	r.call("ForceCutToCameraAngle", func(camera: String) -> void: _camera_angle("cut", camera, false))
+	r.call("ForceCutToCameraAngle", func(camera: String) -> void: _camera_angle("force_cut", camera, false))
 	r.call("GlideToCameraAngle", func(camera: String) -> void: _camera_angle("glide", camera, true), true)
 	# Not in gengine: X variants with a glide duration / an explicit angle+position.
 	r.call("GlideToCameraAngleX", func(camera: String, _seconds: float) -> void: _camera_angle("glide", camera, true), true)
@@ -401,7 +401,11 @@ func _register_all() -> void:
 	r.call("AddActor", func(_name: String) -> void: pass)
 	r.call("AddModel", func(_name: String) -> void: pass)
 	r.call("AddPosition", func(_name: String) -> void: pass)
-	r.call("IsCameraGlideEnabled", func() -> int: return 1)
+	# The option bar's camera glide setting (GameSettings.camera_glide; on without the autoload).
+	r.call("IsCameraGlideEnabled", func() -> int:
+		var tree := Engine.get_main_loop() as SceneTree
+		var settings: Node = tree.root.get_node_or_null("GameSettings") if tree != null else null
+		return 0 if settings != null and not bool(settings.get("camera_glide")) else 1)
 	# Enum-based counters (SheepAPI_GameLogic.cpp)
 	r.call("GetNounVerbCountInt", func(noun: int, verb: int) -> int:
 		return progress.get_noun_verb_count(_enum_name("noun", noun), _enum_name("verb", verb)))

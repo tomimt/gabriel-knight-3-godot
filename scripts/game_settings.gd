@@ -33,11 +33,23 @@ extends Node
 #                original 640x480 game, 16:10, 16:9, 21:9). A fixed ratio shows
 #                the game in the largest rect of that shape, with black bars (no
 #                stretching).
+#   volumes / mutes  per kind ("master", "sfx", "dialogue", "music"), 0..1, set
+#                by the option bar's sound section (gengine AudioManager; the
+#                SFX setting covers ambient sounds too). Applied to the audio
+#                buses SFX / Dialogue / Music (created here) and Master.
+#   cinematics   cinematic cameras (option bar cine/cineoff; gengine
+#                GameCamera::AreCinematicsEnabled, default on)
+#   camera_glide camera glides (inspect / GlideToCameraAngle) animate, or cut
+#                when off (gengine GameCamera::IsCameraGlideEnabled, default on)
+#   captions     dialogue captions (gengine CaptionsOverlay::CaptionsEnabled;
+#                on by default here, as this port always showed them)
 
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
 signal display_changed    # window mode / UI scale
 signal graphics_changed   # modern lighting / shadows / water / AO / normal maps / shadow resolution
+signal audio_changed      # volumes / mutes
+signal gameplay_changed   # cinematics / camera glide / captions
 
 const PATH := "user://settings.cfg"
 const FONT_ORIGINAL := "original"
@@ -50,6 +62,9 @@ const FULLSCREEN := "fullscreen"
 const UI_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
 const SHADOW_RESOLUTIONS := [2048, 4096, 8192]
 const ASPECT_RATIOS := [0.0, 4.0 / 3.0, 16.0 / 10.0, 16.0 / 9.0, 21.0 / 9.0]
+const AUDIO_KINDS := ["master", "sfx", "dialogue", "music"]
+# Audio bus per kind (Master is Godot's own bus 0).
+const AUDIO_BUSES := { "master": "Master", "sfx": "SFX", "dialogue": "Dialogue", "music": "Music" }
 
 var font_style := FONT_ORIGINAL
 var text_scale := 0.0
@@ -66,11 +81,17 @@ var ambient_occlusion := false
 var generated_normal_maps := false
 var ui_scale := 0.0
 var aspect_ratio := 0.0
+var volumes := { "master": 1.0, "sfx": 1.0, "dialogue": 1.0, "music": 1.0 }
+var mutes := { "master": false, "sfx": false, "dialogue": false, "music": false }
+var cinematics := true
+var camera_glide := true
+var captions := true
 var path := PATH   # tests point this elsewhere
 
 
 func _ready() -> void:
 	load_settings()
+	apply_audio()
 	var root_window := get_tree().root
 	# The 3D view renders at the window's native resolution; all 2D (CanvasItems:
 	# verb bar, HUD, screens, menus) is scaled by the UI scale (canvas_items
@@ -137,6 +158,12 @@ func load_settings() -> void:
 	shadow_resolution = res if res in SHADOW_RESOLUTIONS else 8192
 	ambient_occlusion = bool(cfg.get_value("graphics", "ambient_occlusion", false))
 	generated_normal_maps = bool(cfg.get_value("graphics", "generated_normal_maps", false))
+	for kind: String in AUDIO_KINDS:
+		volumes[kind] = clampf(float(cfg.get_value("audio", kind + "_volume", 1.0)), 0.0, 1.0)
+		mutes[kind] = bool(cfg.get_value("audio", kind + "_muted", false))
+	cinematics = bool(cfg.get_value("game", "cinematics", true))
+	camera_glide = bool(cfg.get_value("game", "camera_glide", true))
+	captions = bool(cfg.get_value("game", "captions", true))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -156,7 +183,85 @@ func save_settings() -> void:
 	cfg.set_value("graphics", "shadow_resolution", shadow_resolution)
 	cfg.set_value("graphics", "ambient_occlusion", ambient_occlusion)
 	cfg.set_value("graphics", "generated_normal_maps", generated_normal_maps)
+	for kind: String in AUDIO_KINDS:
+		cfg.set_value("audio", kind + "_volume", volumes[kind])
+		cfg.set_value("audio", kind + "_muted", mutes[kind])
+	cfg.set_value("game", "cinematics", cinematics)
+	cfg.set_value("game", "camera_glide", camera_glide)
+	cfg.set_value("game", "captions", captions)
 	cfg.save(path)
+
+# ---- Audio (option bar sound section) ----
+
+func get_volume(kind: String) -> float:
+	return float(volumes.get(kind.to_lower(), 1.0))
+
+func is_muted(kind: String) -> bool:
+	return bool(mutes.get(kind.to_lower(), false))
+
+func set_volume(kind: String, value: float) -> void:
+	var key := kind.to_lower()
+	if not key in AUDIO_KINDS:
+		return
+	volumes[key] = clampf(value, 0.0, 1.0)
+	save_settings()
+	apply_audio()
+	audio_changed.emit()
+
+func set_muted(kind: String, muted: bool) -> void:
+	var key := kind.to_lower()
+	if not key in AUDIO_KINDS:
+		return
+	mutes[key] = muted
+	save_settings()
+	apply_audio()
+	audio_changed.emit()
+
+# The bus a sound of `kind` plays on ("sfx", "dialogue", "music").
+static func bus_for(kind: String) -> StringName:
+	return StringName(AUDIO_BUSES.get(kind.to_lower(), "SFX"))
+
+# Creates the SFX / Dialogue / Music buses (sending to Master) if missing and
+# applies the volumes and mutes.
+static func ensure_buses() -> void:
+	for kind: String in AUDIO_KINDS:
+		var bus_name: String = AUDIO_BUSES[kind]
+		if AudioServer.get_bus_index(bus_name) < 0:
+			AudioServer.add_bus()
+			var index := AudioServer.bus_count - 1
+			AudioServer.set_bus_name(index, bus_name)
+			AudioServer.set_bus_send(index, &"Master")
+
+func apply_audio() -> void:
+	ensure_buses()
+	for kind: String in AUDIO_KINDS:
+		var index := AudioServer.get_bus_index(AUDIO_BUSES[kind])
+		var volume := get_volume(kind)
+		AudioServer.set_bus_volume_db(index, linear_to_db(volume) if volume > 0.0 else -80.0)
+		AudioServer.set_bus_mute(index, is_muted(kind) or volume <= 0.0)
+
+# ---- Gameplay (option bar cinematics / game section) ----
+
+func set_cinematics(enabled: bool) -> void:
+	if enabled == cinematics:
+		return
+	cinematics = enabled
+	save_settings()
+	gameplay_changed.emit()
+
+func set_camera_glide(enabled: bool) -> void:
+	if enabled == camera_glide:
+		return
+	camera_glide = enabled
+	save_settings()
+	gameplay_changed.emit()
+
+func set_captions(enabled: bool) -> void:
+	if enabled == captions:
+		return
+	captions = enabled
+	save_settings()
+	gameplay_changed.emit()
 
 func set_font_style(style: String) -> void:
 	if style == font_style or not style in [FONT_ORIGINAL, FONT_MODERN]:

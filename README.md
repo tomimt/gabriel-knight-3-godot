@@ -83,16 +83,24 @@ owners and are not part of this project.
 
 ### Camera controls
 
-- The mouse is for interaction by default: left click walks or opens an object's verbs, right click opens the in-game menu.
+- The mouse is for interaction by default: left click walks or opens an object's verbs, right click opens the option bar (see below).
 - `M` or the middle mouse button switches to mouse look: the mouse (captured) turns the camera and clicks don't interact. Press it again, or `Escape`, to go back. Opening a menu, screen or action bar also switches back.
 - The arrow keys turn the camera too.
 - `WASD` moves the camera; hold `Shift` to move faster.
 - `Space` and `Ctrl` move vertically.
 - Camera movement stays inside the scene's camera bounds (from the scene's SIF, or the room walls), keeping its height above the floor. Options → "Debug: free camera" turns this off. During cutscenes (any scripted action) the camera follows the script and can't be moved, as in the original.
-- Other keys: `I` inventory, `F5`/`F6` quick save/load, `P` debug overlays,
+- Other keys: `I` inventory, `F1` help, `F5`/`F6` quick save/load, `P` debug overlays,
   Ctrl+Shift+backquote (`` ` ``) the MiniConsole (a Sheep line such as `SetFlag("X")`, or a jump such as `R25 110A`).
-- On the driving map, click a location to go there. `Escape` or right click drives back to where you came from. That isn't in the original, which only lets you pick a location.
-- Right click → Options sets the display (windowed/fullscreen), aspect ratio (the display's own by default; 4:3 for the original look, with black bars instead of stretching), UI size, font, text size, mouse look speed and camera move speed.
+- On the driving map, click a location to go there. `Escape` (or the option bar's "close this interface" button) drives back to where you came from. Escape isn't in the original, which only lets you pick a location.
+- Right click opens the original option bar, built from the game's own layout and art:
+  - It shows the score, day and time, and the active item. Click the item to see its close-up.
+  - Buttons: inventory, hints, room cameras, cinematic cameras on/off, help, options and close.
+  - Hints only work on the driving map, as in the original. They flash the places where something is left to do.
+  - Room cameras shows small live views of the scene's preset cameras. Click one to cut to it.
+  - With cinematic cameras off, scripts don't cut the camera unless a scene forces it, conversations keep your view, and you can move the camera during cutscenes.
+  - Options has the overall volume, save, restore and quit. Its advanced section has sound options (overall, effects, speech and music volume with mutes), game options (camera glide, captions, keyboard controls help), and graphic options, which open the Options panel.
+  - Any key or a click outside closes it.
+- The Options panel sets the display (windowed/fullscreen), aspect ratio (the display's own by default; 4:3 for the original look, with black bars instead of stretching), UI size, font, text size, mouse look speed and camera move speed.
 - The Options panel has two tabs. **General** covers text (font, size), display mode, aspect ratio, UI size and camera speeds. **Advanced graphics** sets the real-time shadow resolution (2048 / 4096 / 8192) and has six experimental graphics settings: modern (real-time) character lighting, real-time character shadows, real-time prop shadows (scene objects such as furniture and trees cast them too; needs character shadows), modern water (an animated water shader with ripples, reflections and glints on the fountains and streams), screen-space ambient occlusion and generated normal maps (surface relief on objects, derived from their textures). All six are off by default, which keeps the original look.
 - `F11` or `Alt+Enter` toggles fullscreen. The game renders at the screen's native resolution; the UI (verb icons, HUD, screens) scales up automatically on larger screens (2x at 1080p), or by the chosen UI size.
 

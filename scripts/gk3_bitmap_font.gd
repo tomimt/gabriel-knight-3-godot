@@ -219,5 +219,16 @@ static func build(fon: Dictionary, image_loader: Callable) -> FontFile:
 		font.set_glyph_texture_idx(0, size, cp, 0)
 	return font
 
+# A copy without fallback fonts. A fallback's taller ascent sets the line
+# height and pushes the baseline down (Godot sizes lines over the whole
+# fallback chain), so text placed in fixed boxes (option bar, help screen)
+# uses this when the font has every character it shows.
+static func without_fallbacks(font: Font) -> Font:
+	if font == null or font.fallbacks.is_empty():
+		return font
+	var copy := font.duplicate() as Font
+	copy.fallbacks = []
+	return copy
+
 static func glyph_height(font: FontFile) -> int:
 	return font.fixed_size if font != null else 0

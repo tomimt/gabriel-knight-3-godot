@@ -2,9 +2,17 @@ extends Control
 
 # Minimal in-game HUD: location/timeblock, interaction prompt, inventory button
 # + active item icon (stand-ins for the option bar's inventory buttons), score.
+# Superseded by the right-click option bar (option_bar.gd), so the bar is off by
+# default. The node stays: the interpreter still feeds it prompts and visibility,
+# and bar_enabled = true brings the footer back.
 
 signal inventory_pressed
 signal active_item_pressed
+
+@export var bar_enabled := false:
+	set(value):
+		bar_enabled = value
+		_apply_bar_enabled()
 
 var item_icon_loader := Callable()   # Callable(item) -> Texture2D (<prefix>3 icon)
 var _inventory_button: Button
@@ -17,6 +25,12 @@ var _score_label: Label
 func _ready() -> void:
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_create_ui()
+	_apply_bar_enabled()
+
+func _apply_bar_enabled() -> void:
+	var bar := get_node_or_null("HudBar") as Control
+	if bar != null:
+		bar.visible = bar_enabled
 
 func _create_ui() -> void:
 	var bar = get_node_or_null("HudBar") as PanelContainer

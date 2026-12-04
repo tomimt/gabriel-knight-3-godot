@@ -487,8 +487,9 @@ runtime, so a Sheep compiler was the prerequisite.
     TurnLSRPageLeft/Right flip the pages, and the book opens at the current part.
   - Opening and closing:
     - The I key toggles the inventory when no action plays (GameCamera).
-    - HUD buttons stand in for the option bar: Inventory (I), and the active item
-      icon (close-up, or close it). The HUD is hidden while these screens are up.
+    - The right-click option bar (below) opens/closes the inventory and the active
+      item close-up. The old footer HUD buttons (Inventory (I), active item icon)
+      did too. That footer is now disabled (see the option bar entry).
   - Sheep: ShowInventory, HideInventory (closes a close-up above it first),
     InventoryInspect, InventoryUninspect, IsTopLayerInventory.
   - Verified in R25: the 8 starting items with art; the WALLET bar is INSPECT, LOOK,
@@ -1040,8 +1041,15 @@ runtime, so a Sheep compiler was the prerequisite.
       `_update_billboards` (on `RenderingServer.frame_pre_draw`, after the
       camera moved). Picking geometry is refreshed lazily.
     - Not yet checked against GK3.exe.
-    - Seen: RC1 (31 billboards), CHU (5 saints), CSE (6 trees).
-      `tests/test_billboard.gd`: 16 checks.
+    - Seen: RC1 (31 billboards), CHU (5 saints), CSE (6 trees), PL4 (3 trees).
+    - Lighting (2026-12-05): billboards are lit like gengine props (`GKProp`
+      LitTexture, ambient 126 grey + 0.6 x max(0, N.L) toward the SIF
+      globalLight; Uber.glsl), unshaded and recomputed as they turn. Under the
+      Godot sun the camera-facing quad got sun 1.6 + ambient when the sun was
+      behind the viewer and washed out white (PL4 104P). SetModelLighting
+      overrides it. Code: `interpreter.billboard_normal`,
+      `billboard_light_factor`, `_light_billboard`.
+      `tests/test_billboard.gd`: 22 checks.
   - Options tabs (2026-12-04): `options_panel.gd` is now a `TabContainer` with two
     tabs. "General" has font, text size and preview, display, aspect ratio, UI
     size, the camera speeds and the debug free camera. "Advanced graphics" has
@@ -1056,6 +1064,79 @@ runtime, so a Sheep compiler was the prerequisite.
   - FPS in the automated run: 52 with shadows, 38 with modern lighting as well.
   - `tests/test_fonts.gd` now 53 checks (settings + panel).
 
+- [x] Right-click option bar (2026-12-04): `scripts/option_bar.gd` (`GK3OptionBar`)
+  replaces the placeholder in-game menu. It's built from the shipped RC_LAYOUT.TXT
+  and RC_* sprites (gengine `OptionBar`; GK3.exe's constructor `FUN_004ea018` reads
+  "rc_layout").
+  - Main panel:
+    - Score `%03i/%03i`.
+    - Day and time: the localized `Day<timeblock>` string split at ','.
+    - The active item icon. Clicking it opens the close-up, or closes it if open.
+    - Inventory open / close / "close this interface". The last exits the
+      close-up, fingerprint kit or driving map (gengine `IsOnExitableScreen`).
+    - Hint, or the radio in 309P. Radio runs `CallSheep(location,
+      "RadioButton$")` (`FUN_004ed2c6`).
+    - Room cameras, cinematics off/on, help, options, close.
+  - Room cameras: a dropdown of up to six 80x60 live views of the scene's
+    [ROOM_CAMERAS] (camFirstPos / camOffset / camSize; gengine leaves it empty).
+    Picking one cuts to it (`interpreter.select_room_camera`).
+  - The placeholder footer HUD (`game_hud.gd`: location, prompt, Inventory (I)
+    button, active item, score) is disabled (2026-12-05): its bar is hidden by
+    `bar_enabled = false`. The node and its API stay, so `bar_enabled = true`
+    brings it back.
+  - Options dropdown: volume, save, restore, advanced and quit. Advanced opens:
+    - Sound: overall / SFX / speech / music sliders with mutes.
+    - Game: camera glide, captions, and "Keyboard Controls", which opens help.
+    - Graphics: opens the Options panel. The original's 3D driver, resolution
+      and incremental rendering have no counterpart here.
+  - Behavior (gengine `Show` / `OnUpdate` / `CanShow`):
+    - Opens centred on the mouse, kept on screen, draggable.
+    - Any key, a click outside, or a right click closes it.
+    - Inventory, cameras, help and options are disabled during actions and on the
+      driving map. Hint needs an available hint. Cinematics is only disabled on
+      the map.
+    - Not shown over help, save/load, binoculars, death, Sidney, the options
+      panel, movies or the timeblock change.
+    - Right click is caught in `interpreter._input`, so it also opens over the
+      inventory and the driving map. The map's own right-click drive-back is now
+      unreachable; Esc and "close this interface" still drive back.
+  - Cinematics (`GameSettings.cinematics`, gengine `GameCamera::AreCinematicsEnabled`).
+    When off:
+    - `CutToCameraAngle` only cuts in forced cinematic mode;
+      `ForceCutToCameraAngle` always cuts (now its own "force_cut" kind).
+    - Conversations skip their initial/final dialogue cameras.
+    - The player may move the camera during actions.
+    - Toggling shows the ESTRINGS CinematicEnable / CinematicDisable text.
+  - Camera glide off: glides end at once (gengine `GameCamera::SceneUpdate`), and
+    Sheep `IsCameraGlideEnabled` returns the setting.
+  - Captions off: no captions (`_show_caption`, `_show_timed_caption`). On by
+    default here; gengine defaults it off.
+  - Audio: `GameSettings` creates SFX / Dialogue / Music buses (sending to Master)
+    and applies volumes and mutes. Sounds use them:
+    - YAK sounds play on Dialogue.
+    - STK SoundType Music plays on Music; other soundtracks on SFX.
+    - Everything else plays on SFX.
+  - Hints: `scripts/hint_rules.gd` (`GK3HintRules`), flashed on the driving map.
+    - GK3.exe hard-codes the rules (its strings include TwoMenState,
+      FiveMinTimer202p, UseCoordLER; the map saves a hintUnBlink timer,
+      `FUN_0047d573`).
+    - The rules are gengine's `HintManager::ShowHint` reconstruction. The exe
+      function itself isn't located yet.
+  - Help: `scripts/help_screen.gd` (`GK3HelpScreen`) from HELPSCREEN.TXT (three pages,
+    nine-slice box, f_arial fonts).
+    - Opened by the help button, F1 or Keyboard Controls.
+    - Key labels show this port's bindings. Actions without a key here (pause,
+      level/pitch modifiers) show none.
+    - The page 2/3 camera texts are the original's, so they describe the
+      original controls.
+  - Tests:
+    - `tests/test_option_bar.gd`: 60 checks.
+    - `tests/test_help_screen.gd`: 25 checks.
+    - `tests/test_hint_rules.gd`: 31 checks.
+  - Seen in R25:
+    - The panel, the six camera views, the sound and game sections and the
+      cinematics notice.
+    - All three help pages.
 - [x] SIF/INI section headers without a closing `]` (gengine IniReader: "GK3
   sometimes forgets to put a ']'").
   - 61 headers in 18 SIFs (mostly outdoor locations: CD1, CDB, CSD, LER, LHE, LHI,

@@ -10,6 +10,7 @@ const ENABLE_SCENE_LIGHT_SHADOWS = false
 const GENERATED_NORMAL_STRENGTH = 1.0
 const OUTDOOR_SUN_ENERGY = 1.6
 const DIRECTIONAL_SHADOW_ATLAS_SIZE = 8192   # default; GameSettings.shadow_resolution
+const GameSettingsScript = preload("res://scripts/game_settings.gd")   # static audio bus helpers
 const SSAO_SHADER = preload("res://shaders/gk3_ssao.gdshader")
 # Directional shadow biases. Godot scales normal bias by the shadow texel size
 # (default 2.0); without it flat props shadow themselves in diagonal stripes.
@@ -103,6 +104,7 @@ var _timeblock_rules: GK3TimeblockRules = null   # when a timeblock is complete 
 var _timeblock_change_pending = false        # Sheep SetTime seen, flow not started yet
 var _driving_follow = 0                      # follow mode for the next driving map open
 var _strings = {}                            # STRINGS.TXT key (lower) -> text, loaded on first use
+var _movies_playing := 0                     # full-screen movies running (_play_movie)
 var mouse_look = false
 var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
@@ -169,7 +171,7 @@ var _chess_board: Variant = null   # GK3.exe TE1 board table, read once
 var _bridge_squares: Variant = null   # GK3.exe TE5 square positions, read once
 var _pendulum_config: Variant = null  # TE3 PENDULUM.TXT, read once
 var _entity_nodes := {}               # lower model name -> SceneEntities node (custom scenes)
-var _billboards: Array = []   # [node, pivot (model space), anchor (parent space)]; see _update_billboards
+var _billboards: Array = []   # [node, pivot (model space), anchor (parent space), normal (model space), materials]; see _update_billboards
 var _dirty_model_geometry := {}       # models moved without updating their picking geometry
 var _actors_without_floor_snap := {}  # UPPER noun -> true: walks keep the actor's height (TE6 Asmodeus)
 # SIF positions of the current scene: UPPER label -> { pos (world), heading, camera }.
@@ -343,6 +345,13 @@ func _input(event: InputEvent) -> void:
 	var console = get_node_or_null("DebugConsoleLayer/DebugConsole") as GK3DebugConsole
 	if console != null and console.is_open() and event is InputEventKey:
 		return   # typing goes to the console's edit box
+	# Right click opens the option bar over the scene and most screens
+	# (gengine GameCamera / OptionBar::CanShow). While it shows, it handles its
+	# own input (any key or click outside closes it).
+	if event is InputEventMouseButton and event.pressed and (event as InputEventMouseButton).button_index == MOUSE_BUTTON_RIGHT 			and not _option_bar_visible() and _can_show_option_bar():
+		open_option_bar()
+		get_viewport().set_input_as_handled()
+		return
 	if mouse_look and event is InputEventMouseMotion:
 		_mouse_look_rotate((event as InputEventMouseMotion).relative)
 		get_viewport().set_input_as_handled()
@@ -362,7 +371,7 @@ func _input(event: InputEvent) -> void:
 				set_mouse_look(false)
 				get_viewport().set_input_as_handled()
 				return
-			_close_ingame_menu()
+			_close_option_bar()
 			return
 		if physical_keycode == KEY_M:
 			set_mouse_look(not mouse_look)
@@ -376,6 +385,8 @@ func _input(event: InputEvent) -> void:
 					hide_inventory()
 			elif _can_open_inventory():
 				show_inventory()
+		if physical_keycode == KEY_F1 and not is_help_showing() and _can_show_option_bar():
+			show_help_screen()
 		if physical_keycode == KEY_F5:
 			quick_save()
 		if physical_keycode == KEY_F6:
@@ -388,7 +399,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_movie_skip = true
 		return
 	if event is InputEventMouseButton and event.pressed:
-		if _ingame_menu_visible():
+		if _option_bar_visible():
 			return
 		var ui_control = get_node_or_null("SceneSelectorUI/SceneSelector") as Control
 		if ui_control != null and ui_control.is_visible_in_tree() and ui_control.get_global_rect().has_point(get_viewport().get_mouse_position()):
@@ -399,8 +410,6 @@ func _unhandled_input(event: InputEvent) -> void:
 			# In mouse-look mode the mouse only turns the camera.
 			if not mouse_look:
 				_handle_scene_left_click()
-		elif event.button_index == MOUSE_BUTTON_RIGHT:
-			_toggle_ingame_menu()
 
 # Raycasts the click into the room (floor/walls only, layer 1) and walks
 # Gabriel there; this is GK3's actual control scheme, not WASD.
@@ -638,11 +647,13 @@ func _set_camera_block_model(model_name: String, blocked: bool) -> void:
 # gengine GameCamera::SceneUpdateMovement: no player camera movement (WASD,
 # arrows, mouse look) while an action/cutscene plays or in forced cinematic
 # mode (Sheep SetForcedCameraCuts), so the shots the scripts cut/glide to stay
-# as authored. The debug free-camera option doesn't override this.
+# as authored; with cinematics off (option bar) actions don't lock it. The
+# debug free-camera option doesn't override this.
 func is_camera_locked() -> bool:
 	if forced_camera_cuts or changing_timeblock:
 		return true
-	return scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing()
+	# With cinematics off, the player may move the camera during actions.
+	return cinematics_enabled() and scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing()
 
 # ---- Actor lighting (gengine Scene::ApplyAmbientLightColorToActors, Uber.glsl) ----
 # Actors aren't lit by Godot lights: the GL Compatibility renderer picks at
@@ -727,6 +738,13 @@ const WATER_TEXTURES = {
 func _graphics_setting(name: String) -> bool:
 	var settings = _settings()
 	return settings != null and bool(settings.get(name))
+
+# A GameSettings bool, or `fallback` without the autoload (headless tests).
+func _setting_bool(name: String, fallback: bool) -> bool:
+	var settings = _settings()
+	if settings == null or settings.get(name) == null:
+		return fallback
+	return bool(settings.get(name))
 
 func _apply_graphics_settings() -> void:
 	var modern_lighting = _graphics_setting("modern_lighting")
@@ -1231,85 +1249,7 @@ func _mouse_look_rotate(relative: Vector2) -> void:
 	camera_pitch = clamp(camera_pitch - relative.y * sensitivity, -CAMERA_PITCH_LIMIT, CAMERA_PITCH_LIMIT)
 	_apply_camera_rotation()
 
-func _ingame_menu_visible() -> bool:
-	var menu = get_node_or_null("IngameMenu") as Control
-	return menu != null and menu.visible
-
-func _toggle_ingame_menu() -> void:
-	if _ingame_menu_visible():
-		_close_ingame_menu()
-	else:
-		_open_ingame_menu()
-
-func _open_ingame_menu() -> void:
-	_get_or_create_ingame_menu().visible = true
-
-func _close_ingame_menu() -> void:
-	var menu = get_node_or_null("IngameMenu") as Control
-	if menu != null:
-		menu.visible = false
-
-func _get_or_create_ingame_menu() -> Control:
-	var menu = get_node_or_null("IngameMenu") as Control
-	if menu != null:
-		return menu
-
-	menu = Control.new()
-	menu.name = "IngameMenu"
-	menu.set_anchors_preset(Control.PRESET_FULL_RECT)
-	menu.mouse_filter = Control.MOUSE_FILTER_STOP
-	menu.visible = false
-	add_child(menu)
-
-	var backdrop = ColorRect.new()
-	backdrop.color = Color(0, 0, 0, 0.55)
-	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
-	menu.add_child(backdrop)
-
-	var center = CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	menu.add_child(center)
-
-	var panel = PanelContainer.new()
-	panel.custom_minimum_size = Vector2(280, 200)
-	center.add_child(panel)
-
-	var content = VBoxContainer.new()
-	content.add_theme_constant_override("separation", 10)
-	panel.add_child(content)
-
-	var title = Label.new()
-	title.text = "Menu"
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 24)
-	content.add_child(title)
-
-	var resume_button = Button.new()
-	resume_button.text = "Resume"
-	resume_button.pressed.connect(_close_ingame_menu)
-	content.add_child(resume_button)
-
-	var save_button = Button.new()
-	save_button.text = "Save Game (F5 quick save)"
-	save_button.pressed.connect(open_save_screen)
-	content.add_child(save_button)
-
-	var load_button = Button.new()
-	load_button.text = "Restore Game (F6 quick load)"
-	load_button.pressed.connect(open_load_screen)
-	content.add_child(load_button)
-
-	var options_button = Button.new()
-	options_button.text = "Options (fonts, text size)"
-	options_button.pressed.connect(open_options)
-	content.add_child(options_button)
-
-	var quit_button = Button.new()
-	quit_button.text = "Quit to Desktop"
-	quit_button.pressed.connect(func() -> void: get_tree().quit())
-	content.add_child(quit_button)
-
-	return menu
+# (The right-click menu is the option bar: see "Option bar" below.)
 
 func _process(delta: float) -> void:
 	if game_hud != null and game_hud.visible and is_sidney_showing():
@@ -2331,8 +2271,16 @@ func _spawn_world_model(world_root: Node3D, model_name: String, node_name: Strin
 	node.visible = visible
 	var pivot: Variant = null if is_actor else asset_loader.billboard_pivot(decoded)
 	if pivot != null:
-		_billboards.append([node, pivot, node.transform * (pivot as Vector3)])
+		var materials: Array = []
+		for i in range(mesh_instance.get_surface_override_material_count()):
+			var material := mesh_instance.get_surface_override_material(i) as StandardMaterial3D
+			if material != null:
+				material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+				material.set_meta("base_color", material.albedo_color)
+				materials.append(material)
+		_billboards.append([node, pivot, node.transform * (pivot as Vector3), billboard_normal(decoded), materials])
 		_update_billboard(_billboards[-1], get_viewport().get_camera_3d())
+		_light_billboard(_billboards[-1])
 	if scene_objects != null:
 		scene_objects.register_box(model_name, node, _world_aabb(mesh_instance), noun, verb, visible, _world_faces(mesh_instance))
 	return node
@@ -2353,6 +2301,7 @@ func _update_billboards() -> void:
 		kept.append(entry)
 		if _update_billboard(entry, camera):
 			_dirty_model_geometry[str(node.get_meta("model_name", "")).to_lower()] = node
+			_light_billboard(entry)
 	_billboards = kept
 
 # A billboard's transform in its parent's space: turned about +Y so the model's
@@ -2376,6 +2325,42 @@ func _update_billboard(entry: Array, camera: Camera3D) -> bool:
 		return false
 	node.transform = placed
 	return true
+
+# Billboards are lit like gengine props (GKProp: LitTexture, uAmbientColor
+# 126 grey; Uber.glsl: texel * (ambient + 0.6 * max(0, N.L)) toward the SIF
+# globalLight), not by the Godot sun: their quad always faces the camera, so
+# with the sun behind the viewer the sun (1.6) plus ambient washed them out
+# white (PL4's PL4_BIGTREEFF*). gengine's light tops out near 1.1x the texture.
+# Unshaded, recomputed whenever the billboard turns.
+const BILLBOARD_AMBIENT = 126.0 / 255.0
+
+# The model-space normal its lighting uses: the mean of its vertex normals in
+# model space (gengine lights per vertex in mesh space). A double-sided model
+# averages out, so it falls back to -Z, the side that faces the camera.
+static func billboard_normal(model: Dictionary) -> Vector3:
+	var sum := Vector3.ZERO
+	for mesh_block in model.get("meshes", []):
+		for sub in mesh_block.get("submeshes", []):
+			var basis: Basis = sub.get("mesh_basis", Basis())
+			for n in sub.get("normals", PackedVector3Array()):
+				sum += basis * (n as Vector3)
+	return sum.normalized() if sum.length() > 0.001 else Vector3(0, 0, -1)
+
+# gengine's light factor for a surface normal and the direction to the light.
+static func billboard_light_factor(normal: Vector3, to_light: Vector3) -> float:
+	var n := normal.normalized()
+	var l := to_light.normalized()
+	return BILLBOARD_AMBIENT + ACTOR_LIGHT_COLOR.r * maxf(0.0, n.dot(l))
+
+func _light_billboard(entry: Array) -> void:
+	var node := entry[0] as Node3D
+	if node.has_meta("fixed_lighting"):
+		return   # SetModelLighting owns its colour
+	var normal: Vector3 = node.transform.basis * (entry[3] as Vector3)
+	var f := billboard_light_factor(normal, _global_light_world - (entry[2] as Vector3))
+	for material in entry[4]:
+		var base: Color = (material as StandardMaterial3D).get_meta("base_color", Color.WHITE)
+		(material as StandardMaterial3D).albedo_color = Color(base.r * f, base.g * f, base.b * f, base.a)
 
 func _world_faces(mesh_instance: MeshInstance3D) -> PackedVector3Array:
 	var to_world = mesh_instance.get_parent().transform * mesh_instance.transform
@@ -3445,6 +3430,10 @@ func _update_camera_glide(camera_node: Camera3D, delta: float) -> bool:
 	if _glide.is_empty():
 		return false
 	var t = clamp(_glide.t / CAMERA_GLIDE_DURATION, 0.0, 1.0)
+	# Camera glide off (option bar game options): the glide ends at once
+	# (gengine GameCamera::SceneUpdate, IsCameraGlideEnabled).
+	if not _setting_bool("camera_glide", true):
+		t = 1.0
 	camera_node.position = _glide.from_pos.lerp(_glide.to_pos, t)
 	camera_yaw = lerp_angle(_glide.from_yaw, _glide.to_yaw, t)
 	camera_pitch = lerp(_glide.from_pitch, _glide.to_pitch, t)
@@ -3600,7 +3589,8 @@ func _sound_stream(sound_name: String) -> AudioStream:
 
 # Plays a sound; 3D when `world_position` is set (GK3 world coordinates,
 # min/max distance in GK3 units). `done` fires when it ends (or right away).
-func _play_sound(sound_name: String, volume := 100, world_position: Variant = null, min_distance := 0.0, max_distance := 0.0, done := Callable()) -> Node:
+# kind picks the audio bus (GameSettings.bus_for): "sfx", "dialogue" or "music".
+func _play_sound(sound_name: String, volume := 100, world_position: Variant = null, min_distance := 0.0, max_distance := 0.0, done := Callable(), kind := "sfx") -> Node:
 	var stream = _sound_stream(sound_name)
 	if stream == null:
 		if done.is_valid():
@@ -3617,6 +3607,7 @@ func _play_sound(sound_name: String, volume := 100, world_position: Variant = nu
 			p3.max_distance = max_distance * preview_scale
 		p3.stream = stream
 		p3.volume_db = linear_to_db(clamp(volume / 100.0, 0.001, 1.0))
+		p3.bus = GameSettingsScript.bus_for(kind)
 		world_root.add_child(p3)
 		player = p3
 		p3.play()
@@ -3624,6 +3615,7 @@ func _play_sound(sound_name: String, volume := 100, world_position: Variant = nu
 		var p2 = AudioStreamPlayer.new()
 		p2.stream = stream
 		p2.volume_db = linear_to_db(clamp(volume / 100.0, 0.001, 1.0))
+		p2.bus = GameSettingsScript.bus_for(kind)
 		add_child(p2)
 		player = p2
 		p2.play()
@@ -3660,7 +3652,8 @@ func _on_animation_sound(node: Dictionary) -> void:
 			position = _noun_world_position(model_name)
 	var min_d = args[dist_index].to_float() if args.size() > dist_index else 0.0
 	var max_d = args[dist_index + 1].to_float() if args.size() > dist_index + 1 else 0.0
-	_play_sound(str(node.sound), int(node.get("volume", 100)), position, min_d, max_d)
+	# YAK sounds are the dialogue (VO) lines.
+	_play_sound(str(node.sound), int(node.get("volume", 100)), position, min_d, max_d, Callable(), "dialogue" if bool(node.get("is_yak", false)) else "sfx")
 
 func _on_sheep_sound(kind: String, sound_name: String, done: Callable) -> void:
 	match kind:
@@ -3706,6 +3699,9 @@ func _caption_label() -> Label:
 
 # The speaker picks the caption font/color (gengine CaptionsOverlay, FONTCOLOR.TXT).
 func _show_caption(text: String, speaker := "") -> void:
+	# Captions off (option bar game options; gengine CaptionsOverlay::AddCaption).
+	if not _setting_bool("captions", true):
+		return
 	_caption_serial += 1
 	var label = _caption_label()
 	if speaker.to_upper() != _caption_speaker and ui_fonts != null:
@@ -3726,6 +3722,8 @@ func _finish_caption(delay := 0.4) -> void:
 # stack, newest at the bottom (gengine CaptionsOverlay stacking). Drawn above
 # full-screen movies (their captions come from <movie>.YAK).
 func _show_timed_caption(text: String, speaker: String, seconds: float, anim := "") -> void:
+	if not _setting_bool("captions", true):
+		return
 	var box = get_node_or_null("TimedCaptionLayer/Lines") as VBoxContainer
 	if box == null:
 		var layer = CanvasLayer.new()
@@ -4419,6 +4417,7 @@ func _play_movie(movie_name: String) -> void:
 	player.stream = stream
 	layer.add_child(player)
 	player.play()
+	_movies_playing += 1
 	# Captions: <movie>.YAK runs as an animation from the movie's start and
 	# stops with it (GK3.exe FUN_004d8021 loads it, FUN_004d8378 starts it).
 	var caption_yak = movie_name.get_basename().to_upper() + ".YAK"
@@ -4432,6 +4431,7 @@ func _play_movie(movie_name: String) -> void:
 	if has_captions:
 		_get_animator().stop(caption_yak)
 		_clear_timed_captions(caption_yak)
+	_movies_playing -= 1
 	layer.queue_free()
 
 # ---- Remaining scene sysfuncs (queries, moods, soundtracks, screens, ...) ----
@@ -4582,6 +4582,9 @@ func _set_model_lighting(model_name: String, color: Color) -> void:
 		if material is StandardMaterial3D:
 			material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 			material.albedo_color = Color(min(color.r * 2.0, 1.0), min(color.g * 2.0, 1.0), min(color.b * 2.0, 1.0))
+	var prop_node := mesh_instance.get_parent()
+	if prop_node != null:
+		prop_node.set_meta("fixed_lighting", true)   # billboards stop relighting it
 	if model != null:
 		for material in model.rig.materials:
 			if material is StandardMaterial3D:
@@ -5099,7 +5102,9 @@ func _unload_scene_soundtracks() -> void:
 	_scene_soundtracks.clear()
 	_stop_soundtracks()
 
-func _start_soundtrack_sound(node: Dictionary, _sound_type: String, from_seconds: float) -> Dictionary:
+# The STK SoundType picks the bus: Music -> Music, anything else (SFX, Ambient) -> SFX.
+func _start_soundtrack_sound(node: Dictionary, sound_type: String, from_seconds: float) -> Dictionary:
+	var bus := GameSettingsScript.bus_for("music" if sound_type.to_lower().contains("music") else "sfx")
 	var stream = _sound_stream(str(node.name))
 	if stream == null:
 		return {}
@@ -5114,12 +5119,14 @@ func _start_soundtrack_sound(node: Dictionary, _sound_type: String, from_seconds
 		p3.max_distance = float(node.max_dist) * preview_scale
 		p3.stream = stream
 		p3.volume_db = volume_db
+		p3.bus = bus
 		world_root.add_child(p3)
 		player = p3
 	else:
 		var p2 = AudioStreamPlayer.new()
 		p2.stream = stream
 		p2.volume_db = volume_db
+		p2.bus = bus
 		add_child(p2)
 		player = p2
 	player.add_to_group("gk3_soundtrack_sounds")
@@ -5461,7 +5468,9 @@ func _ui_screen_showing() -> bool:
 	var options = get_node_or_null("OptionsLayer/OptionsPanel")
 	if options != null and options.visible:
 		return true
-	if is_inventory_showing() or is_inventory_inspect_showing() or _ingame_menu_visible() or is_binocs_showing() or is_fingerprint_showing() or is_driving_screen_showing() or is_sidney_showing():
+	if is_help_showing():
+		return true
+	if is_inventory_showing() or is_inventory_inspect_showing() or _option_bar_visible() or is_binocs_showing() or is_fingerprint_showing() or is_driving_screen_showing() or is_sidney_showing():
 		return true
 	var save_screen = get_node_or_null("SaveLoadLayer/SaveLoadScreen")
 	return save_screen != null and save_screen.visible
@@ -5944,7 +5953,7 @@ func _update_hover_cursor(delta: float) -> void:
 	if asset_loader == null or current_result_data.is_empty():
 		return
 	var camera = get_node_or_null("Camera3D") as Camera3D
-	var scene_input = camera != null and not mouse_look and not changing_timeblock and not _ui_screen_showing() 			and not _ingame_menu_visible() and (action_bar == null or not action_bar.is_showing())
+	var scene_input = camera != null and not mouse_look and not changing_timeblock and not _ui_screen_showing() 			and not _option_bar_visible() and (action_bar == null or not action_bar.is_showing())
 	if not scene_input:
 		_cursor_hover.reset()
 		_hover_mouse = Vector2(-1, -1)
@@ -6046,7 +6055,7 @@ func _apply_text_settings() -> void:
 		gps.refresh_style()
 	# Bitmap fonts stay crisp with nearest filtering.
 	var filter = CanvasItem.TEXTURE_FILTER_NEAREST if ui_fonts.original_style() else CanvasItem.TEXTURE_FILTER_PARENT_NODE
-	for path in ["GameHUD", "IngameMenu", "SaveLoadLayer/SaveLoadScreen", "OptionsLayer/OptionsPanel"]:
+	for path in ["GameHUD", "SaveLoadLayer/SaveLoadScreen", "OptionsLayer/OptionsPanel"]:
 		var node = get_node_or_null(path) as CanvasItem
 		if node != null:
 			node.texture_filter = filter
@@ -6072,8 +6081,278 @@ func _get_options_panel() -> GK3OptionsPanel:
 	return panel
 
 func open_options() -> void:
-	_close_ingame_menu()
+	_close_option_bar()
 	_get_options_panel().open()
+
+# ---- Option bar (gengine OptionBar; right click) ----
+# The original right-click bar, built from RC_LAYOUT.TXT (GK3OptionBar): score,
+# day/time, active item, inventory, hint/radio, room cameras, cinematics on/off,
+# help, and options (volume, save/restore, sound/graphics/game options, quit).
+
+func _get_option_bar() -> GK3OptionBar:
+	var bar = get_node_or_null("OptionBarLayer/OptionBar") as GK3OptionBar
+	if bar != null:
+		return bar
+	var layer = CanvasLayer.new()
+	layer.name = "OptionBarLayer"
+	layer.layer = 45   # over the inventory (15/16), driving map and movies' captions
+	add_child(layer)
+	bar = GK3OptionBar.new()
+	bar.texture_loader = _texture_by_name
+	bar.text_lookup = _localized_string
+	bar.settings = _settings()
+	if asset_loader != null and not asset_loader.find_asset(current_result_data, "RC_LAYOUT.TXT").is_empty():
+		bar.set_layout_text(asset_loader.read_asset(current_result_data, "RC_LAYOUT.TXT").get_string_from_ascii())
+	if ui_fonts != null:
+		var font_name = str(bar.layout.get("statusfont", "RC_GOUDY12"))
+		var font = ui_fonts.bitmap_font(font_name)
+		if font != null:
+			bar.status_font = GK3BitmapFont.without_fallbacks(font)
+			bar.status_font_size = GK3BitmapFont.glyph_height(font)
+	bar.state_provider = _option_bar_live_state
+	bar.camera_thumbnails = _room_camera_thumbnails
+	bar.inventory_requested.connect(func() -> void:
+		if _can_open_inventory():
+			show_inventory())
+	bar.inventory_exit_requested.connect(func() -> void:
+		if _can_exit_inventory_screens():
+			hide_inventory())
+	bar.screen_exit_requested.connect(_exit_current_screen)
+	bar.active_item_requested.connect(func() -> void:
+		# gengine: inspects the active item, or closes the close-up if one is up.
+		if is_inventory_inspect_showing():
+			inventory_uninspect()
+		else:
+			inventory_inspect(""))
+	bar.hint_requested.connect(show_hint)
+	# Radio: wait CallSheep(<location>, "RadioButton$") (GK3.exe FUN_004ed2c6, gengine OnRadioButtonPressed).
+	bar.radio_requested.connect(func() -> void:
+		var location = str(scene_logic.progress.get_location()) if scene_logic != null and scene_logic.progress != null else current_scene_key
+		if scene_logic != null and scene_logic.is_ready():
+			scene_logic.actions.execute_custom_action("SHEEP_COMMAND", "NONE", "NONE", "wait CallSheep(\"%s\", \"RadioButton$\")" % location))
+	bar.cinematics_changed.connect(func(enabled: bool) -> void:
+		var settings = _settings()
+		if settings != null and settings.has_method("set_cinematics"):
+			settings.set_cinematics(enabled))
+	bar.help_requested.connect(show_help_screen)
+	bar.controls_requested.connect(show_help_screen)
+	bar.camera_requested.connect(select_room_camera)
+	bar.save_requested.connect(open_save_screen)
+	bar.restore_requested.connect(open_load_screen)
+	bar.quit_requested.connect(func() -> void: get_tree().quit())
+	bar.graphics_requested.connect(open_options)
+	layer.add_child(bar)
+	return bar
+
+func _option_bar_visible() -> bool:
+	var bar = get_node_or_null("OptionBarLayer/OptionBar") as GK3OptionBar
+	return bar != null and bar.is_showing()
+
+func _close_option_bar() -> void:
+	var bar = get_node_or_null("OptionBarLayer/OptionBar") as GK3OptionBar
+	if bar != null:
+		bar.close()
+
+func _toggle_option_bar() -> void:
+	if _option_bar_visible():
+		_close_option_bar()
+	elif _can_show_option_bar():
+		open_option_bar()
+
+# gengine OptionBar::CanShow (not over pause/quit/help/save/load/death/binocs),
+# plus this port's own full-screen UIs (options panel, Sidney, movies, the
+# timeblock card, the MiniConsole).
+func _can_show_option_bar() -> bool:
+	if scene_logic == null or not scene_logic.is_ready() or changing_timeblock or _movies_playing > 0:
+		return false
+	if is_help_showing() or is_binocs_showing() or is_sidney_showing():
+		return false
+	if action_bar != null and action_bar.is_showing():
+		return false
+	for path in ["SaveLoadLayer/SaveLoadScreen", "OptionsLayer/OptionsPanel", "DebugConsoleLayer/DebugConsole"]:
+		var node = get_node_or_null(path) as Control
+		if node != null and node.visible:
+			return false
+	for screen_name in ["DeathScreen", "FinishedScreen"]:
+		if get_node_or_null(screen_name) != null:
+			return false
+	return true
+
+func open_option_bar() -> void:
+	var bar = _get_option_bar()
+	if mouse_look:
+		set_mouse_look(false)
+	bar.open(_option_bar_state(), bar.get_local_mouse_position())
+
+func cinematics_enabled() -> bool:
+	return _setting_bool("cinematics", true)
+
+# Day/time: the localized "Day<timeblock>" string (gengine
+# GameProgress::GetTimeblockDisplayName), e.g. "Day 1, 10:00 AM".
+func _timeblock_display_name() -> String:
+	var timeblock = str(scene_logic.progress.get_timeblock()) if scene_logic != null and scene_logic.progress != null else ""
+	var text = _localized_string("Day" + timeblock)
+	if text == "" and scene_logic != null and scene_logic.progress != null:
+		text = str(scene_logic.progress.get_timeblock_display_name())
+	return text
+
+func _option_bar_state() -> Dictionary:
+	var progress = scene_logic.progress if scene_logic != null else null
+	var inventory = _inventory_node()
+	var active = str(inventory.get_active_item_for(_ego_name())) if inventory != null else ""
+	return {
+		"score": int(progress.get_score()) if progress != null else 0,
+		"max_score": int(progress.get_max_score()) if progress != null else 0,
+		"timeblock_name": _timeblock_display_name(),
+		"active_item_texture": _inventory_item_texture(active, "icon") if active != "" else null,
+		"inventory_showing": is_inventory_showing(),
+		"exitable_screen": is_inventory_inspect_showing() or is_fingerprint_showing() or is_driving_screen_showing(),
+		# The radio replaces the hint button in Day 3, 9 PM (gengine OptionBar::Show).
+		"radio": progress != null and str(progress.get_timeblock()).to_upper() == "309P",
+		"cinematics": cinematics_enabled(),
+	}
+
+func _option_bar_live_state() -> Dictionary:
+	return {
+		"action_playing": scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing(),
+		"driving_screen": is_driving_screen_showing(),
+		"hint_available": is_hint_available(),
+	}
+
+# gengine GK3UI::ExitCurrentScreen: close-up, fingerprint kit, or driving map.
+func _exit_current_screen() -> void:
+	if is_inventory_inspect_showing():
+		inventory_uninspect()
+	elif is_fingerprint_showing():
+		_get_fingerprint_screen().hide_screen()
+	elif is_driving_screen_showing():
+		_get_driving_screen().cancel()
+
+# ---- Room cameras (option bar camera dropdown) ----
+# The scene's [ROOM_CAMERAS] (the views Tab cycles), each drawn into an 80x60
+# thumbnail. Picking one cuts to it.
+
+var _room_camera_views: Array = []   # [SubViewport] for the current scene
+
+func _room_camera_thumbnails() -> Array:
+	for view in _room_camera_views:
+		if is_instance_valid(view):
+			view.queue_free()
+	_room_camera_views.clear()
+	var textures: Array = []
+	var bsp = get_node_or_null("BSPPreview") as Node3D
+	if bsp == null:
+		return textures
+	var cell := Vector2(80, 60)
+	var bar = get_node_or_null("OptionBarLayer/OptionBar") as GK3OptionBar
+	if bar != null:
+		cell = GK3OptionBar.layout_vec2(bar.layout, "camSize")
+		if cell == Vector2.ZERO:
+			cell = Vector2(80, 60)
+	# Render at the window's pixel density so the thumbnails stay sharp.
+	var density := maxf(1.0, get_tree().root.content_scale_factor)
+	for i in mini(sif_cameras.size(), GK3OptionBar.MAX_CAMERAS):
+		var entry: Dictionary = sif_cameras[i]
+		var view := SubViewport.new()
+		view.size = Vector2i(cell * density)
+		view.world_3d = get_viewport().world_3d
+		view.render_target_update_mode = SubViewport.UPDATE_ONCE
+		view.msaa_3d = get_viewport().msaa_3d
+		var cam := Camera3D.new()
+		cam.current = true
+		cam.keep_aspect = Camera3D.KEEP_HEIGHT
+		cam.fov = GK3_DEFAULT_CAMERA_FOV
+		var fov_text = str(entry.get("fov", "")).strip_edges()
+		if fov_text != "" and float(fov_text) > 0.0:
+			cam.fov = clamp(float(fov_text), 1.0, 179.0)
+		var main_cam = get_node_or_null("Camera3D") as Camera3D
+		if main_cam != null:
+			cam.near = main_cam.near
+			cam.far = main_cam.far
+			cam.environment = main_cam.environment
+			cam.cull_mask = main_cam.cull_mask
+		cam.transform = room_camera_transform(_transform_to_preview_space(entry.get("pos", Vector3.ZERO)), entry.get("angle", ""))
+		view.add_child(cam)
+		add_child(view)
+		_room_camera_views.append(view)
+		textures.append(view.get_texture())
+	return textures
+
+# A SIF camera's view: angle {yaw, pitch} in degrees (see _apply_room_camera_view);
+# without an angle it looks down -Z, pitched 0.35 rad down.
+static func room_camera_transform(position: Vector3, raw_angle: Variant) -> Transform3D:
+	var angle := _parse_sif_angle(raw_angle)
+	var has_angle := str(raw_angle).find(",") >= 0
+	var yaw := PI - angle.x if has_angle else 0.0
+	var pitch := -angle.y if has_angle else -0.35
+	return Transform3D(Basis.from_euler(Vector3(pitch, yaw, 0.0)), position)
+
+func select_room_camera(index: int) -> void:
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if camera == null or index < 0 or index >= sif_cameras.size():
+		return
+	_glide = {}
+	inspect_noun = ""
+	sif_camera_index = index
+	_apply_room_camera_view(camera, sif_cameras[index])
+
+# ---- Hints (gengine HintManager; option bar hint button) ----
+# Hints exist only on the driving map (its saved state has a hintUnBlink timer,
+# GK3.exe FUN_0047d573): the button flashes the locations where
+# there is still something to do this timeblock. GK3.exe hard-codes this per
+# timeblock (it holds the TwoMenState / FiveMinTimer202p / UseCoordLER names);
+# the rules are gengine's reconstruction (HintManager::ShowHint).
+
+func is_hint_available() -> bool:
+	return is_driving_screen_showing()
+
+func show_hint() -> void:
+	if not is_hint_available() or scene_logic == null:
+		return
+	var progress = scene_logic.progress
+	var inventory = _inventory_node()
+	var ego = _ego_name()
+	var codes := GK3HintRules.hint_locations(str(progress.get_timeblock()), {
+		"nv": func(noun: String, verb: String) -> int: return int(progress.get_noun_verb_count(noun, verb)),
+		"topic": func(noun: String, topic: String) -> int: return int(progress.get_topic_count(noun, topic)),
+		"var": func(name: String) -> int: return int(progress.get_game_variable(name)),
+		"flag": func(name: String) -> bool: return bool(progress.get_flag(name)),
+		"has_item": func(item: String) -> bool: return inventory != null and bool(inventory.has_item_for(ego, item)),
+		"actor_at": func(actor: String, location: String) -> bool: return bool(progress.is_actor_at_location(actor, location)),
+		"location_count": func(actor: String, location: String) -> int: return int(progress.get_location_count(actor, location)),
+	})
+	var screen = _get_driving_screen()
+	for code in codes:
+		screen.flash_location(code)
+
+# ---- Help screen (gengine HelpScreen; HELPSCREEN.TXT) ----
+
+func _get_help_screen() -> GK3HelpScreen:
+	var screen = get_node_or_null("HelpLayer/HelpScreen") as GK3HelpScreen
+	if screen != null:
+		return screen
+	var layer = CanvasLayer.new()
+	layer.name = "HelpLayer"
+	layer.layer = 46
+	add_child(layer)
+	screen = GK3HelpScreen.new()
+	screen.texture_loader = _texture_by_name
+	screen.text_lookup = _localized_string
+	screen.font_loader = func(font_name: String) -> Font: return GK3BitmapFont.without_fallbacks(ui_fonts.bitmap_font(font_name)) if ui_fonts != null else null
+	layer.add_child(screen)
+	if asset_loader != null and not asset_loader.find_asset(current_result_data, "HELPSCREEN.TXT").is_empty():
+		screen.set_config_text(asset_loader.read_asset(current_result_data, "HELPSCREEN.TXT").get_string_from_ascii())
+	return screen
+
+func is_help_showing() -> bool:
+	var screen = get_node_or_null("HelpLayer/HelpScreen") as GK3HelpScreen
+	return screen != null and screen.is_showing()
+
+func show_help_screen() -> void:
+	_close_option_bar()
+	if mouse_look:
+		set_mouse_look(false)
+	_get_help_screen().open()
 
 # ---- GPS (gengine GPSOverlay; scene functions LER/MCF/BEC on/off) ----
 
@@ -6617,13 +6896,13 @@ func open_save_screen() -> void:
 		return
 	# The thumbnail is the game view, so grab it before the menu/save UI cover it.
 	_save_screenshot = await _capture_game_view()
-	_close_ingame_menu()
+	_close_option_bar()
 	_get_save_load_screen().open(GK3SaveLoadScreen.MODE_SAVE)
 
 # The current frame without the in-game menu or the HUD strip: the menu closes,
 # the HUD hides for one drawn frame.
 func _capture_game_view() -> Image:
-	_close_ingame_menu()
+	_close_option_bar()
 	var hud_visible = game_hud != null and game_hud.visible
 	if hud_visible:
 		game_hud.visible = false
@@ -6634,7 +6913,7 @@ func _capture_game_view() -> Image:
 	return image
 
 func open_load_screen() -> void:
-	_close_ingame_menu()
+	_close_option_bar()
 	_get_save_load_screen().open(GK3SaveLoadScreen.MODE_LOAD)
 
 # gengine SaveManager::HandleQuickSaveQuickLoad: F5 quick save, F6 quick load.
@@ -7448,13 +7727,22 @@ func _on_animation_camera(camera_name: String, glide: bool, done := Callable()) 
 		if done.is_valid():
 			done.call()
 
-# Sheep CutToCameraAngle / GlideToCameraAngle (gengine Scene::SetCameraPosition / GlideToCameraPosition).
+# Sheep CutToCameraAngle / ForceCutToCameraAngle / GlideToCameraAngle (gengine
+# Scene::SetCameraPosition / GlideToCameraPosition). CutToCameraAngle only cuts
+# with cinematics on or in forced cinematic mode (gengine SheepAPI_Camera
+# CutToCameraAngle); ForceCutToCameraAngle always does.
 func _on_sheep_camera_angle(kind: String, camera_name: String, done: Callable) -> void:
+	if kind == "cut" and not cinematics_enabled() and not forced_camera_cuts:
+		_call_if_valid(done)
+		return
 	_on_animation_camera(camera_name, kind == "glide", done)
 
 # gengine SetCameraPositionForConversation: a conversation's initial/final
 # dialogue camera when it starts/ends.
 func _conversation_camera(conversation: String, initial: bool) -> void:
+	# Only with cinematics on (gengine DialogueManager SetConversation / EndConversation).
+	if not cinematics_enabled():
+		return
 	for entry in scene_cameras_by_name.values():
 		if str(entry.get("dialogue", "")).nocasecmp_to(conversation) == 0 and bool(entry.get("initial" if initial else "final", false)):
 			_on_animation_camera(str(entry.name), false)

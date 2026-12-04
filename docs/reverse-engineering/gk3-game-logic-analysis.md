@@ -1261,6 +1261,30 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
     puts the actor offstage. IsActorOnMap `FUN_004a9834` reads that byte. No shipped
     script uses either.
 
+### Option bar, hints, cinematics (2026-12-04)
+
+Batches 247-251 (`D:	ools\work\out-248..251.json`, `fn-0x4ea018.txt`,
+`fn-0x4ed2c6.txt`, `fn-0x47d573.txt`).
+- Option bar constructor `FUN_004ea018`: reads every "rc_layout" key
+  (`backSprite` ... `advGraphOptLODTextPos`, the same set gengine's OptionBar
+  uses), then the ESTRINGS `CinematicEnable` / `CinematicDisable` texts.
+  Member names in the string table: mHintBtn, mCinematicBtn.
+- Radio button `FUN_004ed2c6`: `CallSheep(<current location>, "RadioButton$")`.
+- Hints:
+  - The exe's strings include the game variables gengine's
+    `HintManager::ShowHint` reads (TwoMenState `0x6777c4`, FiveMinTimer202p
+    `0x678fc4`, UseCoordLER `0x679864`). They're referenced from the
+    game-variable name table (`0x6eebe4..`), not by a direct string use, so the
+    hint function wasn't found this way.
+  - The driving map's saved state (`FUN_0047d573`) has a `hintUnBlink` timer
+    next to the follow state.
+- Engine prefs strings: "Cinematics" `0x7381b0`, "Captions" `0x73819e`, "Camera
+  Glide" `0x738184`. No direct code xrefs.
+- Sheep: "EnableCinematics()" / "DisableCinematics()", and
+  SetCameraGlide / IsCameraGlideEnabled. No shipped script calls the first three.
+- Ported in `option_bar.gd`, `hint_rules.gd`, `help_screen.gd` and
+  `interpreter.gd` ("Option bar").
+
 ## Raw evidence files
 
 - `D:\tools\gk3-inspect-utf8.json` — REA inspect Evidence (layout, counts)
