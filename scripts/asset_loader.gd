@@ -240,6 +240,13 @@ func load_game_data_incremental(data_dir: String) -> Dictionary:
 func _archive_priority() -> Array:
 	return ["override.brn", "ambient.brn", "common.brn", "core.brn", "day1.brn", "day2.brn", "day3.brn", "day23.brn", "day123.brn"]
 
+# gengine GEngine.cpp asset name resolver: a name "has an extension" only if it
+# ends in a dot and three characters. MOD texture names may contain other dots
+# (B31_BUTTCREAM's "PREP.HTOP", "PREP.HTUBE"), and those still get ".BMP".
+static func has_asset_extension(asset_name: String) -> bool:
+	var last := asset_name.length() - 1
+	return last > 3 and asset_name[last - 3] == "."
+
 func find_asset(game_data: Dictionary, asset_name: String) -> Dictionary:
 	var wanted = asset_name.to_lower()
 	var archives = game_data.get("brn", {})
@@ -254,7 +261,7 @@ func find_asset(game_data: Dictionary, asset_name: String) -> Dictionary:
 			result["archive_name"] = archive_name
 			result["archive_path"] = archive.get("path", "")
 			return result
-	if not wanted.contains("."):
+	if not has_asset_extension(wanted):
 		for extension in [".bmp", ".act", ".anm", ".gas", ".mul", ".bsp", ".shp"]:
 			var with_extension = find_asset(game_data, asset_name + extension)
 			if not with_extension.is_empty():
@@ -382,6 +389,8 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 				condition = header.substr(condition_at + 1).strip_edges()
 				header = header.substr(0, condition_at)
 			section = _canonical_sif_section_name(header)
+			if condition != "":
+				condition = GK3DataFixups.fix_condition(section, condition)   # shipped-data bug fixes
 			section_active = condition == "" or not sif_condition_evaluator.is_valid() or bool(sif_condition_evaluator.call(condition))
 			continue
 		if not section_active:

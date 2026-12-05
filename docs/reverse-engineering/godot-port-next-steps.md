@@ -277,6 +277,28 @@ runtime, so a Sheep compiler was the prerequisite.
     so Buchelli's absolute VitDinSitDownB/VitDinSitFig1b pose at Wilkes's table sat on a
     chair that isn't there in the original. The lightmaps (`<scene>.MUL`) didn't match
     the geometry either. Now his seated pose sits in dinchair06.
+  - Texture names with a dot (2026-12-05; gengine GEngine.cpp asset name resolver: a
+    name has an extension only if it ends in "." plus three characters).
+    `asset_loader.has_asset_extension` is used by `find_asset` and the texture
+    resolvers (`_resolve_texture_asset_name`, `_texture_by_name`). B31_BUTTCREAM's
+    "PREP.HTOP"/"PREP.HTUBE" were read as having the extensions HTOP/HTUBE, never got
+    ".BMP", and the tube on B31's sink drew untextured. It's now labelled
+    "Suppuration-H".
+  - Shipped-data bug fixes (deliberate deviations from the original data):
+    `scripts/data_fixups.gd` (`GK3DataFixups`). Each entry matches the shipped text
+    exactly. SIF section conditions are fixed in `asset_loader.decode_gk3_sif`; text
+    typos with `fix_text`.
+    - ESIDNEY.TXT [Translate Screen] AbbeTapeT1, the Arnaud tape translation
+      (2026-12-05): "spreak" -> "speak". Applied in `interpreter._sidney_string`.
+    - DIN207A.SIF [MODELS] (2026-12-05). The breakfast diners' table props use the
+      diners' [ACTORS] condition without its final `|| !GetFlag("vampire")`.
+      Once the tour is set up (KnockMosTour, Grace's buthane/t_tour_group and
+      abbe/t_introduce topics, HBHG book) but before "vampire" is set, the diners
+      sat and ate with every plate, fork, glass and cup missing (5 actors / 0
+      models). The fix adds the term, so the props follow the diners. Topic counts
+      are per ego (gengine `GameProgress::GetTopicCount`), as here.
+      Verified with the reporter's save: 5 actors / 45 models.
+      Tested: `tests/test_data_fixups.gd` — 11 checks (both fixes).
     40 of 229 shipped SCNs have no `BSP=`; all have a same-named BSP. The DIN_* and
     MOP_102P_WITH(OUT)VES01 variants actually change.
     Tested: `tests/test_scene_asset.gd` 15 checks.
@@ -663,9 +685,29 @@ runtime, so a Sheep compiler was the prerequisite.
     PLO 1943. `tests/test_camera_speed.gd`: 7 checks.
 
 - [x] Camera bounds (gengine GameCamera::ResolveCollisions; SIF `cameraBounds=<model>`).
+  - Near clip plane (2026-12-05): 12 world units (`CAMERA_NEAR_WORLD` x the preview
+    scale; gengine Camera.h: "GK3 seems to use 12.0f/24000.0f"), was a fixed 0.01
+    preview units (~0.5 world units). The depth precision lost near the lens made
+    almost coplanar surfaces z-fight: R27's two stationery sheets on the desk showed
+    stripes. With experimental character shadows on, a faint streak can remain
+    there. The extra shadow-light passes add both sheets' light where they are
+    coplanar within depth-test noise.
   - The player-moved camera (WASD/Space/Ctrl) is a 16-unit sphere (a CharacterBody3D
     on its own physics layer) swept against the scene's bounds models, with two
     slide passes. It keeps its height above the floor while moving (mHeight).
+  - Now a direct port (2026-12-05): `scripts/camera_collision.gd` (`GK3CameraCollision`,
+    gengine `ResolveCollisions` + `Collide::SphereTriangle`). It runs in GK3 world space
+    over the bounds models plus the CameraBoundaryBlockModel models
+    (`interpreter._rebuild_camera_collision`).
+    - The collision is one-sided: a triangle only stops motion toward its front face
+      (cross(p1 - p0, p2 - p0)), even while the sphere already overlaps it.
+    - Before this, a double-sided ConcavePolygonShape3D with `move_and_collide`
+      trapped a camera that started against the bounds. R29's FR_B29 and R31's
+      FR_B31 (leaving the bathroom) are next to the standing lamp's bounds, and the
+      camera moved 0.15 of 20 units in any direction. Now it leaves the lamp, slides
+      around it into the room, and is still stopped by the walls.
+    - The only addition is exact AABB culling of the triangles.
+    - `tests/test_camera_collision.gd`: 18 checks.
   - Scenes without a bounds model fall back to the room's BSP collision. The camera
     passes through characters.
   - Scripted cameras (SIF cameras, cuts, glides, inspect, binoculars) aren't
@@ -976,6 +1018,11 @@ runtime, so a Sheep compiler was the prerequisite.
   - Verified (R25): free-moved camera, then a CutToCameraAngle action with W held and
     the mouse moving. The camera stays exactly on the cut for the whole action and
     moves again afterwards.
+  - Forced cuts last for one scene: gengine gives each Scene its own GameCamera
+    (Scene.cpp, `mCamera = new GameCamera()`). `_load_camera_bounds` resets the flag, and
+    saves keep it (GameCamera::OnPersist). DU1_ALL PlaceEgo turns forced cuts on and never
+    off, so leaving the dumbwaiter for R27 used to keep the camera locked.
+    `tests/test_forced_camera_real.gd` (7 checks) plays DU1 -> R27.
 
 - [x] NPC idle GAS and GAS walks (Jean in LBY).
   - Actors with an init anim now start their idle GAS too, deferred one frame
@@ -1108,6 +1155,24 @@ runtime, so a Sheep compiler was the prerequisite.
     - The `lit_pass_input` toe is now 0.035.
     - LHE/LBY/R25/DIN/HAL/RC1 with shadows on: 0.487/0.181/0.270/0.142/0.157/
       0.382, against 0.486/0.182/0.272/0.143/0.156/0.384 without.
+  - Shadow-edge lines fix (2026-12-05): with character shadows on, bright jagged
+    lines ran along the room's own shadows (R31's plant, lampshade and walls;
+    other rooms too). The prop shadows option had no effect on them.
+    `pass_diffuse` did not do what it was meant to:
+    - Compatibility scene.glsl converts the albedo to linear
+      (`albedo = srgb_to_linear(albedo)`) before the lights, so `light()`'s
+      ALBEDO is already linear. Treating it as sRGB linearised it twice. For
+      dark texels that is the near-linear part of the curve, so the
+      correction did almost nothing: `pass(t) + pass(1 - t)` still overshot.
+    - It overshot at every partial shadow value, i.e. along every BSP shadow
+      edge: the hardware-filtered compare of the shadow maps. Godot puts both
+      lights in the atlas's smallest slots (128 px cube faces at the default
+      4096 / [2, 2, 3, 4]), so those edges are wide sawtooth bands.
+    - Measured: both lights' ATTENUATION is identical per pixel (same maps).
+      One additive pass shows `srgb(lin(a) * D)`, and passes add in screen
+      space. Now `pass_diffuse` converts light()'s ALBEDO back to sRGB first.
+      R31 DEFAULT, across a former line: within 1-3/255 of shadows off (it
+      was up to +27). Character shadows are unchanged.
   - Billboard models (2026-12-04): models whose MOD header flags have bit 2 set
     (`decode_gk3_model` read the flag, but nothing used it) now turn to face
     the camera every frame, about the vertical axis. Examples: tree and pine
@@ -1131,6 +1196,19 @@ runtime, so a Sheep compiler was the prerequisite.
       overrides it. Code: `interpreter.billboard_normal`,
       `billboard_light_factor`, `_light_billboard`.
       `tests/test_billboard.gd`: 22 checks.
+    - Animated props (2026-12-05): a prop or gasprop that an ANM/GAS drives is lit
+      the same gengine way (`GKProp::Init`: ambient 126 grey, `uLightPos` = SIF
+      globalLight; no BSP ambient, as in `Scene::ApplyAmbientLightColorToActors`).
+      It's baked per vertex by `GK3ModelRig`, as for actors
+      (`interpreter.PROP_AMBIENT`, `_wants_prop_lighting`).
+      Report: R25 207A, sleeping Gabriel (`glb`, GabR25Sleep.gas) blinked. 39 of
+      R25's BSP ambient OmniLights reach the sofa, GL Compatibility draws at most
+      8 per object, and each vertex-anim frame gives the mesh a new AABB.
+      His face also had a purple cast from those lights.
+      - Not covered: static props keep Godot lights, and the modern lighting
+        option and SetModelLighting/fullcolor still take precedence.
+      - Visible elsewhere: R25's window frame and monitor props are dimmer.
+      - The automated runs did not show the blink, before or after the change.
   - Options tabs (2026-12-04): `options_panel.gd` is now a `TabContainer` with two
     tabs. "General" has font, text size and preview, display, aspect ratio, UI
     size, the camera speeds and the debug free camera. "Advanced graphics" has
@@ -1203,6 +1281,33 @@ runtime, so a Sheep compiler was the prerequisite.
       `FUN_0047d573`).
     - The rules are gengine's `HintManager::ShowHint` reconstruction. The exe
       function itself isn't located yet.
+  - [x] Hints everywhere (port addition, off by default): Options → General →
+    "Hints everywhere" (`GameSettings.extended_hints`). With it on, the option
+    bar's hint button also works outside the driving map. It opens
+    `scripts/hint_panel.gd` (`GK3HintPanel`, modal; Esc closes it). The driving map
+    still flashes locations as before.
+    - Steps come from `config/hints.cfg` (our own wording, no game text; the format
+      is described in `scripts/hint_book.gd`, `GK3HintBook`). Each step has three
+      tiers: a vague nudge, then "Show more" for a clearer pointer, then
+      "Show solution". "Next hint" cycles through the other open steps.
+    - Relevance: a step shows in its timeblock(s) for the current ego, until its
+      GK3.exe score event(s) are awarded (the section name by default; `score=` can
+      list several, all needed) or its `done=`
+      Sheep condition holds. An optional `when=` condition can hide it.
+      Steps at the current location come first. Conditions are wrapped in `{}`
+      for `compile_condition`.
+    - Reveal state per step is saved with the game (`GameProgress.hint_tiers`).
+    - Content: every timeblock, 110A to 309P (332 steps). Written from a step-by-step
+      walkthrough, in our own words, with hint tiers ordered vague, clearer, solution. Every
+      GK3.exe score event has a step, except four alternate outcomes (the Serres
+      cellar doors and three DIN303P denouement results). Buchelli's collar is a
+      `done=` step (`GetNounVerbCount PRIEST_COLLAR_IN_SUITCASE LOOK`, read by
+      DIN303P.SHP). Day 3 2 AM is timeblock `202A` (score labels say `302a`).
+    - `export_presets.cfg` includes `config/hints.cfg`.
+    - Tests: `tests/test_hint_book.gd` (25 checks, synthetic) and
+      `tests/test_hints_real.gd` (8 checks). The real suite checks that every
+      score label exists in GK3.exe's table, that every score event has a step,
+      that conditions compile, and that there are no duplicates.
   - Help: `scripts/help_screen.gd` (`GK3HelpScreen`) from HELPSCREEN.TXT (three pages,
     nine-slice box, f_arial fonts).
     - Opened by the help button, F1 or Keyboard Controls.
@@ -1327,6 +1432,18 @@ runtime, so a Sheep compiler was the prerequisite.
   - Shared pieces in `sidney_screen.gd`: the subscreen menu bar (`SidMenuBar`, from
     gengine SidneyMenuBar), the subscreen background, MAIN MENU / close buttons,
     windows, and wrapped labels.
+    - Fix (2026-12-05): dropdown choices stacked upward from the bar (y = 13 - n*14),
+      so in Suspects and the other subscreens every choice after the first sat above
+      the bar and couldn't be reached with the mouse. gengine's y-up
+      `-13 + nextChoiceYPos` (0, -14, ...) means downward: now y = 13 + n*14.
+      `tests/test_sidney_make_id.gd` now 18 checks.
+    - Fix (2026-12-05): layering. The bar was an early child of its subscreen, so the
+      suspect window and the shared file list (a desktop child above all subscreens)
+      covered its dropdowns. gengine's canvas order is subscreen content < SidneyFiles
+      (2) < SidneyMenuBar (3) < SidneyPopup (4). Godot picks GUI input by tree order,
+      not `z_index`, so `add_menu_bar` / `make_popup` lift bars and popups onto
+      desktop layers above the file list. The holder follows the subscreen's
+      visibility. `tests/test_sidney_suspects.gd` now 42 checks.
   - Mail from ESIDNEYEMAIL.TXT. EMail1-3 always; EMail4 from 312P; EMail5 from 306P
     once the Serres symbols file is analyzed (SidAnalyzed bit 26); EMail6 with Egg.
   - NEW E-MAIL sound and label blinking on every subscreen.
@@ -1541,6 +1658,13 @@ runtime, so a Sheep compiler was the prerequisite.
     sequence's placeholder intro.srt is no longer used; the original intro has no captions.
   - Captions are always on (there is no captions option yet; the exe has one,
     gameOptCaptions).
+  - [x] Dialogue captions were hidden behind the inventory close-up: `CaptionLayer` was
+    CanvasLayer 15, the same as the inventory and under the close-up (16). It's now
+    `CAPTION_LAYER` 21: above the inventory, close-up, fingerprint kit (17) and action bar
+    (20), and below the timeblock screen (30). This matches gengine, where
+    CaptionsOverlay is canvas 16, over InventoryScreen 5, InventoryInspectScreen 6,
+    FingerprintScreen 7 and ActionBar 11.
+    `tests/test_ui_layers.gd`: 6 checks.
   - Real data: 205PEND.YAK's lines show and expire on time and stack where they overlap.
   - `tests/test_dialogue.gd` — 14 checks (SpeakerCaption durations), 0 failures.
 - [x] Head turning: TurnHead and the Lookit* head component (`scripts/head_turn.gd`,

@@ -46,6 +46,9 @@ var _last_location := ""
 var _actor_locations := {}            # actor (lower) -> location (lower); absent = offstage
 var _location_counts := {}            # "actor|location" (lower) -> visits, all timeblocks
 var _location_timeblock_counts := {}  # "actor|location|timeblock" (lower) -> visits
+# Port addition ("hints everywhere", GK3HintPanel): hint step id -> hints revealed.
+# Saved with the game, so a reloaded save doesn't hand out the solution again.
+var hint_tiers := {}
 
 
 # ---- Score ----
@@ -307,6 +310,7 @@ func get_state() -> Dictionary:
 		"ego": _ego, "location": _location, "last_location": _last_location,
 		"actor_locations": _actor_locations.duplicate(true), "location_counts": _location_counts.duplicate(true),
 		"location_timeblock_counts": _location_timeblock_counts.duplicate(true),
+		"hint_tiers": hint_tiers.duplicate(),
 	}
 
 func set_state(state: Dictionary) -> void:
@@ -322,6 +326,7 @@ func set_state(state: Dictionary) -> void:
 	_changing_timeblock = bool(state.get("changing_timeblock", false))
 	_ego = str(state.get("ego", DEFAULT_EGO))
 	_location = str(state.get("location", ""))
+	hint_tiers = (state.get("hint_tiers", {}) as Dictionary).duplicate()
 	_last_location = str(state.get("last_location", ""))
 	_actor_locations = (state.get("actor_locations", {}) as Dictionary).duplicate(true)
 	_location_counts = (state.get("location_counts", {}) as Dictionary).duplicate(true)
@@ -370,6 +375,7 @@ func load_state(path: String = "user://game_progress.cfg") -> bool:
 
 func reset() -> void:
 	_score = 0
+	hint_tiers.clear()
 	_score_events.clear()
 	_flags.clear()
 	_game_variables.clear()

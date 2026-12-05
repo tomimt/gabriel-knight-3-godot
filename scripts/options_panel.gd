@@ -23,6 +23,7 @@ var _move_speed: HSlider
 var _look_value: Label
 var _move_value: Label
 var _free_camera: CheckBox
+var _extended_hints: CheckBox
 var _modern_lighting: CheckBox
 var _modern_shadows: CheckBox
 var _prop_shadows: CheckBox
@@ -127,6 +128,13 @@ func _init() -> void:
 		if settings != null:
 			settings.set_debug_free_camera(on))
 	general.add_child(_free_camera)
+	_extended_hints = CheckBox.new()
+	_extended_hints.text = "Hints everywhere (not only on the driving map)"
+	_extended_hints.tooltip_text = "The option bar's hint button gives step-by-step hints for what is left to do: a vague nudge first, then a clearer one, then the solution."
+	_extended_hints.toggled.connect(func(on: bool) -> void:
+		if settings != null:
+			settings.set_extended_hints(on))
+	general.add_child(_extended_hints)
 	_note = Label.new()
 	_note.text = "Original fonts scale in whole steps to stay sharp."
 	_note.modulate = Color(1, 1, 1, 0.7)
@@ -255,6 +263,7 @@ func open() -> void:
 		_look_value.text = "%.1fx" % float(settings.mouse_look_speed)
 		_move_value.text = "%.1fx" % float(settings.camera_move_speed)
 		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
+		_extended_hints.set_pressed_no_signal(bool(settings.extended_hints))
 		_modern_lighting.set_pressed_no_signal(bool(settings.modern_lighting))
 		_modern_shadows.set_pressed_no_signal(bool(settings.modern_shadows))
 		_prop_shadows.set_pressed_no_signal(bool(settings.prop_shadows))

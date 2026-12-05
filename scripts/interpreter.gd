@@ -98,7 +98,9 @@ var _ui_theme: Theme = null      # GK3UIFonts.make_theme, given to every UI root
 var camera_bounds_enabled = true   # Sheep Enable/DisableCameraBoundaries (reset per scene)
 var _camera_has_bounds_model = false
 var _camera_collider: CharacterBody3D = null
-var _camera_block_models = {}       # CameraBoundaryBlockModel names (lower)
+var _camera_block_models = {}       # CameraBoundaryBlockModel name (lower) -> GK3 world faces
+var _camera_bounds_faces := PackedVector3Array()   # SIF cameraBounds models, GK3 world
+var _camera_collision := GK3CameraCollision.new()   # bounds + block models (gengine mBoundsModels)
 var _ambient_lights = []          # [{ pos (world), radius, color }] BSP lights for actor ambient
 var _global_light_world = Vector3(0, 1000, 0)   # SIF globalLight
 var _timeblock_rules: GK3TimeblockRules = null   # when a timeblock is complete (timeblock_rules.gd)
@@ -367,6 +369,12 @@ func _input(event: InputEvent) -> void:
 			return
 		var keycode = event.keycode
 		var physical_keycode = event.physical_keycode
+		if is_hint_panel_showing():
+			# The hint window is modal: Esc closes it, other keys do nothing.
+			if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
+				_get_hint_panel().close_panel()
+			get_viewport().set_input_as_handled()
+			return
 		if is_driving_screen_showing() and physical_keycode in [KEY_M, KEY_TAB, KEY_I]:
 			return
 		if keycode == KEY_ESCAPE or physical_keycode == KEY_ESCAPE:
@@ -518,11 +526,19 @@ func _set_debug_overlay_visible(visible: bool) -> void:
 # CameraBoundaryBlock/UnblockModel (a scene model becomes a camera obstacle).
 
 const CAMERA_COLLIDER_RADIUS = 16.0   # world units (gengine kCameraColliderRadius)
+const CAMERA_NEAR_WORLD = 12.0        # world units, GK3's near clip plane (gengine Camera.h)
 const CAMERA_BOUNDS_LAYER = 8         # physics layer bit for bounds/block bodies
 
 func _load_camera_bounds(general_info: Dictionary, timeblock_info: Dictionary) -> void:
 	camera_bounds_enabled = true
+	# Each gengine Scene creates its own GameCamera (Scene.cpp, mCamera = new
+	# GameCamera()), so SetForcedCameraCuts lasts only until the location changes.
+	# DU1_ALL PlaceEgo turns it on and never off: leaving the dumbwaiter for R27
+	# kept the player camera locked.
+	forced_camera_cuts = false
 	_camera_block_models.clear()
+	_camera_bounds_faces = PackedVector3Array()
+	_rebuild_camera_collision()
 	var bsp_node = get_node_or_null("BSPPreview") as Node3D
 	if bsp_node == null:
 		return
@@ -544,6 +560,8 @@ func _load_camera_bounds(general_info: Dictionary, timeblock_info: Dictionary) -
 				for i in indices.size():
 					faces.append(vertices[indices[i]])
 	_camera_has_bounds_model = not faces.is_empty()
+	_camera_bounds_faces = faces
+	_rebuild_camera_collision()
 	if _camera_has_bounds_model:
 		bsp_node.add_child(_make_camera_blocker("CameraBounds", faces))
 		print("Camera bounds: %s (%d triangles)" % [", ".join(names), faces.size() / 3])
@@ -606,6 +624,16 @@ func _move_camera(camera: Camera3D, motion: Vector3) -> void:
 	if not camera_bounds_enabled or _camera_collider == null or not is_instance_valid(_camera_collider):
 		camera.position = start + motion
 		return
+	# With bounds models: gengine's one-sided swept-sphere collision in GK3
+	# world space (GK3CameraCollision, GameCamera::ResolveCollisions).
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if not _camera_collision.is_empty() and bsp_node != null:
+		var to_world: Transform3D = bsp_node.transform.affine_inverse()
+		var world_start: Vector3 = to_world * start
+		var world_end: Vector3 = to_world * (start + motion)
+		camera.position = bsp_node.transform * _camera_collision.resolve(world_start, world_end - world_start)
+		return
+	# No bounds model (gengine: no collision): the room itself stops the camera here.
 	_camera_collider.position = start
 	# The camera passes through characters (only the room/bounds stop it).
 	if player_body != null and is_instance_valid(player_body):
@@ -650,8 +678,17 @@ func _set_camera_block_model(model_name: String, blocked: bool) -> void:
 		if faces.is_empty():
 			return
 		bsp_node.add_child(_make_camera_blocker(node_name, faces))
-		_camera_block_models[model_name.to_lower()] = true
+		_camera_block_models[model_name.to_lower()] = faces
+	_rebuild_camera_collision()
 	_ensure_camera_collider()
+
+# gengine GameCamera::AddBounds: the SIF bounds models and the Sheep block
+# models are all bounds models.
+func _rebuild_camera_collision() -> void:
+	var faces := _camera_bounds_faces.duplicate()
+	for key in _camera_block_models:
+		faces.append_array(_camera_block_models[key])
+	_camera_collision.set_faces(faces)
 
 # gengine GameCamera::SceneUpdateMovement: no player camera movement (WASD,
 # arrows, mouse look) while an action/cutscene plays or in forced cinematic
@@ -695,17 +732,32 @@ func _enable_actor_lighting(model: GK3AnimatedModel) -> void:
 	model.rig.light_color = ACTOR_LIGHT_COLOR
 	model.rig.dirty = true
 
+# Animated props (a scene prop or gasprop that an ANM/GAS drives, e.g. R25
+# 207A's sleeping Gabriel "glb") are lit like gengine props (GKProp::Init:
+# LitTexture with uAmbientColor 126 grey, uLightPos = the SIF globalLight; no
+# BSP ambient, see Scene::ApplyAmbientLightColorToActors's "TODO: props").
+# Under Godot lights an animated prop flickered: R25 has 39 BSP ambient
+# OmniLights within reach of the sofa, GL Compatibility draws at most 8 per
+# object, and every vertex-anim frame gives the mesh a new AABB, so Godot kept
+# picking a different 8. Static props keep Godot lighting.
+const PROP_AMBIENT = Color(126.0 / 255.0, 126.0 / 255.0, 126.0 / 255.0)
+
+func _wants_prop_lighting(model: GK3AnimatedModel) -> bool:
+	return model.kind == GK3AnimatedModel.KIND_PROP and model.has_meta("prop_lighting")
+
 func _update_actor_lighting() -> void:
 	_aim_character_light()
 	if animator == null:
 		return
 	for key in animator._models:
 		var model = animator._models[key]
-		if model == null or model.kind != GK3AnimatedModel.KIND_ACTOR or not model.rig.lighting or model.has_meta("fixed_lighting"):
+		if model == null or not (model.kind == GK3AnimatedModel.KIND_ACTOR or _wants_prop_lighting(model)) or not model.rig.lighting or model.has_meta("fixed_lighting"):
 			continue
-		var floor_local = model.rig.floor_point(model.config) if not model.config.is_empty() else null
-		var floor_world: Vector3 = model.model_world * (floor_local as Vector3) if floor_local != null else model.model_world.origin
-		var ambient = _ambient_light_at(floor_world)
+		var ambient := PROP_AMBIENT
+		if model.kind == GK3AnimatedModel.KIND_ACTOR:
+			var floor_local = model.rig.floor_point(model.config) if not model.config.is_empty() else null
+			var floor_world: Vector3 = model.model_world * (floor_local as Vector3) if floor_local != null else model.model_world.origin
+			ambient = _ambient_light_at(floor_world)
 		var light_local = model.model_world.affine_inverse() * _global_light_world
 		if not ambient.is_equal_approx(model.rig.ambient) or light_local.distance_to(model.rig.light_local) > 1.0:
 			model.rig.ambient = ambient
@@ -780,7 +832,7 @@ func _apply_graphics_settings() -> void:
 	if animator != null:
 		for key in animator._models:
 			var model = animator._models[key]
-			if model != null and model.kind == GK3AnimatedModel.KIND_ACTOR:
+			if model != null and (model.kind == GK3AnimatedModel.KIND_ACTOR or (_wants_prop_lighting(model) and not model.has_meta("fixed_lighting"))):
 				_set_actor_lighting_mode(model, modern_lighting)
 	# Under a ceiling, a point light inside the room (gengine's uLightPos is a
 	# point light too). A directional light acts like a sun outside the BSP: the
@@ -1779,7 +1831,13 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	if camera:
 		camera.position = Vector3(0, 0, 10)
 		camera.look_at(Vector3.ZERO, Vector3.UP)
-		camera.near = 0.01
+		# GK3's near clip plane, 12 world units (gengine Camera.h: "GK3 seems to
+		# use 12.0f/24000.0f"). A fixed 0.01 preview units (~0.5 world units)
+		# spent the depth buffer's precision near the lens: almost coplanar
+		# surfaces z-fought (R27's stationery sheets on the desk). The player
+		# camera keeps 16 units (kCameraColliderRadius) from the camera bounds,
+		# so the plane can't cut into walls it collides with.
+		camera.near = CAMERA_NEAR_WORLD * preview_scale
 		camera.far = 1000.0
 	print("Scene geometry bounds: min=%s max=%s extent=%s" % [bounds_min, bounds_max, bounds_size])
 	print("Scene textures applied: %d/%d surfaces" % [textured_surface_count, surface_materials.size()])
@@ -3185,7 +3243,7 @@ func _get_action_bar() -> GK3ActionBar:
 		return action_bar
 	var layer = CanvasLayer.new()
 	layer.name = "ActionBarLayer"
-	layer.layer = 20
+	layer.layer = ACTION_BAR_LAYER
 	add_child(layer)
 	action_bar = GK3ActionBar.new()
 	action_bar.icon_loader = _load_verb_icon
@@ -3707,13 +3765,25 @@ func _on_sheep_sound(kind: String, sound_name: String, done: Callable) -> void:
 
 # ---- Captions (gengine CaptionsOverlay) ----
 
+# CanvasLayer order of the screens captions must clear (tests/test_ui_layers.gd).
+const INVENTORY_LAYER = 15
+const INVENTORY_INSPECT_LAYER = 16
+const FINGERPRINT_LAYER = 17
+const ACTION_BAR_LAYER = 20
+const CAPTION_LAYER = 21
+const TIMEBLOCK_LAYER = 30
+
 func _caption_label() -> Label:
 	var label = get_node_or_null("CaptionLayer/Caption") as Label
 	if label != null:
 		return label
 	var layer = CanvasLayer.new()
 	layer.name = "CaptionLayer"
-	layer.layer = 15
+	# Over the inventory (15), the close-up (16), the fingerprint kit (17) and the
+	# action bar (20), below the timeblock screen (30): gengine CaptionsOverlay
+	# uses canvas order 16, above InventoryScreen 5, InventoryInspectScreen 6,
+	# FingerprintScreen 7 and ActionBar 11 (UI::AddCanvas calls).
+	layer.layer = CAPTION_LAYER
 	add_child(layer)
 	label = Label.new()
 	label.name = "Caption"
@@ -3919,7 +3989,7 @@ func _lip_sync(noun: String, mouth: String) -> void:
 # ---- Model / scene textures (ANM MTEXTURES / STEXTURES) ----
 
 func _texture_by_name(texture_name: String) -> Texture2D:
-	var asset = texture_name if texture_name.get_extension() != "" else texture_name + ".BMP"
+	var asset = texture_name if asset_loader.has_asset_extension(texture_name) else texture_name + ".BMP"
 	if asset_loader.find_asset(current_result_data, asset).is_empty():
 		return null
 	var image = asset_loader.get_cached_texture_image(current_result_data, asset)
@@ -4448,7 +4518,7 @@ func _get_timeblock_screen() -> GK3TimeblockScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "TimeblockLayer"
-	layer.layer = 30
+	layer.layer = TIMEBLOCK_LAYER
 	add_child(layer)
 	screen = GK3TimeblockScreen.new()
 	screen.texture_loader = func(texture_name: String) -> Texture2D: return _texture_by_name(texture_name)
@@ -5389,7 +5459,7 @@ func _get_inventory_screen() -> GK3InventoryScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "InventoryLayer"
-	layer.layer = 15   # below the action bar (20)
+	layer.layer = INVENTORY_LAYER   # below the action bar (20)
 	add_child(layer)
 	screen = GK3InventoryScreen.new()
 	screen.item_texture_loader = func(item: String) -> Texture2D: return _inventory_item_texture(item, "list")
@@ -5406,7 +5476,7 @@ func _get_inventory_inspect_screen() -> GK3InventoryInspectScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "InventoryInspectLayer"
-	layer.layer = 16
+	layer.layer = INVENTORY_INSPECT_LAYER
 	add_child(layer)
 	screen = GK3InventoryInspectScreen.new()
 	screen.texture_loader = _texture_by_name
@@ -5555,7 +5625,7 @@ func _ui_screen_showing() -> bool:
 	var options = get_node_or_null("OptionsLayer/OptionsPanel")
 	if options != null and options.visible:
 		return true
-	if is_help_showing():
+	if is_help_showing() or is_hint_panel_showing():
 		return true
 	if is_inventory_showing() or is_inventory_inspect_showing() or _option_bar_visible() or is_binocs_showing() or is_fingerprint_showing() or is_driving_screen_showing() or is_sidney_showing():
 		return true
@@ -5575,7 +5645,7 @@ func _get_driving_screen() -> GK3DrivingScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "DrivingLayer"
-	layer.layer = 13   # below captions (15) and the menus
+	layer.layer = 13   # below captions (21) and the menus
 	add_child(layer)
 	screen = GK3DrivingScreen.new()
 	if not asset_loader.find_asset(current_result_data, "PATHDATA.TXT").is_empty():
@@ -5822,6 +5892,7 @@ func _sidney_string(section: String, key: String) -> String:
 		_sidney_text = {"#": {}}
 		if not asset_loader.find_asset(current_result_data, "ESIDNEY.TXT").is_empty():
 			_sidney_text.merge(GK3SidneyFiles.parse_text(asset_loader.read_asset(current_result_data, "ESIDNEY.TXT").get_string_from_ascii()))
+			GK3DataFixups.fix_text("ESIDNEY.TXT", _sidney_text)   # shipped typos
 	return str(_sidney_text.get(section.to_lower(), {}).get(key.to_lower(), ""))
 
 # A Sidney .FON in the current font style: the bitmap font itself, or the
@@ -5847,7 +5918,7 @@ func _get_sidney_screen() -> GK3SidneyScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "SidneyLayer"
-	layer.layer = 11   # below the inventory / captions (15) and the action bar (20)
+	layer.layer = 11   # below the inventory (15), the action bar (20) and captions (21)
 	add_child(layer)
 	screen = GK3SidneyScreen.new()
 	screen.files = _sidney_file_system()
@@ -5936,7 +6007,7 @@ func _get_fingerprint_screen() -> GK3FingerprintScreen:
 		return screen
 	var layer = CanvasLayer.new()
 	layer.name = "FingerprintLayer"
-	layer.layer = 17
+	layer.layer = FINGERPRINT_LAYER
 	add_child(layer)
 	screen = GK3FingerprintScreen.new()
 	screen.image_loader = func(texture_name: String) -> Image: return _ui_image(texture_name if texture_name.get_extension() != "" else texture_name + ".BMP")
@@ -6252,7 +6323,7 @@ func _toggle_option_bar() -> void:
 func _can_show_option_bar() -> bool:
 	if scene_logic == null or not scene_logic.is_ready() or changing_timeblock or _movies_playing > 0:
 		return false
-	if is_help_showing() or is_binocs_showing() or is_sidney_showing():
+	if is_help_showing() or is_binocs_showing() or is_sidney_showing() or is_hint_panel_showing():
 		return false
 	if action_bar != null and action_bar.is_showing():
 		return false
@@ -6391,10 +6462,13 @@ func select_room_camera(index: int) -> void:
 # the rules are gengine's reconstruction (HintManager::ShowHint).
 
 func is_hint_available() -> bool:
-	return is_driving_screen_showing()
+	return is_driving_screen_showing() or _setting_bool("extended_hints", false)
 
 func show_hint() -> void:
 	if not is_hint_available() or scene_logic == null:
+		return
+	if not is_driving_screen_showing():
+		_show_extended_hints()
 		return
 	var progress = scene_logic.progress
 	var inventory = _inventory_node()
@@ -6411,6 +6485,53 @@ func show_hint() -> void:
 	var screen = _get_driving_screen()
 	for code in codes:
 		screen.flash_location(code)
+
+# ---- "Hints everywhere" (port addition; GameSettings.extended_hints) ----
+# Outside the driving map the hint button opens GK3HintPanel with tiered hints
+# (vague, direct, solution) for the steps still open this timeblock: the
+# authored config/hints.cfg, filtered by GK3.exe's score events (GK3HintBook).
+
+const HINTS_FILE = "res://config/hints.cfg"
+var _hint_book: GK3HintBook = null
+
+func _get_hint_book() -> GK3HintBook:
+	if _hint_book == null:
+		_hint_book = GK3HintBook.new()
+		var text := FileAccess.get_file_as_string(HINTS_FILE)
+		if text == "":
+			push_warning("Hints: %s not found" % HINTS_FILE)
+		elif not _hint_book.load_text(text):
+			push_warning("; ".join(_hint_book.errors))
+	return _hint_book
+
+func open_hint_steps() -> Array:
+	var progress = scene_logic.progress
+	return _get_hint_book().relevant(str(progress.get_timeblock()), _ego_name(), str(progress.get_location()), {
+		"scored": func(label: String) -> bool: return bool(progress.has_score_event(label)),
+		"condition": func(text: String) -> bool: return scene_logic.evaluate_condition(text),
+	})
+
+func _get_hint_panel() -> GK3HintPanel:
+	var panel = get_node_or_null("HintLayer/HintPanel") as GK3HintPanel
+	if panel != null:
+		return panel
+	var layer = CanvasLayer.new()
+	layer.name = "HintLayer"
+	layer.layer = 50
+	add_child(layer)
+	panel = GK3HintPanel.new()
+	layer.add_child(panel)
+	return panel
+
+func is_hint_panel_showing() -> bool:
+	var panel = get_node_or_null("HintLayer/HintPanel") as GK3HintPanel
+	return panel != null and panel.is_showing()
+
+func _show_extended_hints() -> void:
+	_close_option_bar()
+	var panel := _get_hint_panel()
+	panel.tiers = scene_logic.progress.hint_tiers   # shared: reveals are saved with the game
+	panel.open(open_hint_steps())
 
 # ---- Help screen (gengine HelpScreen; HELPSCREEN.TXT) ----
 
@@ -6765,7 +6886,7 @@ func _capture_scene_state() -> Dictionary:
 		"scene_soundtracks": _scene_soundtracks.duplicate(),
 		"scene_override": str(_scene_override.get("name", "")),
 		"gps": is_gps_on(),   # gengine GPSOverlay::OnPersist
-		"camera_bounds": { "enabled": camera_bounds_enabled, "blocks": _camera_block_models.keys() },   # GameCamera::OnPersist
+		"camera_bounds": { "enabled": camera_bounds_enabled, "blocks": _camera_block_models.keys(), "forced_cuts": forced_camera_cuts },   # GameCamera::OnPersist
 		"custom": custom_scene.get_state() if custom_scene != null else {},   # the custom class's persisted fields
 	}
 
@@ -6958,6 +7079,7 @@ func _apply_scene_state(scene: Dictionary) -> void:
 	var bounds: Dictionary = scene.get("camera_bounds", {})
 	if not bounds.is_empty():
 		camera_bounds_enabled = bool(bounds.get("enabled", true))
+		forced_camera_cuts = bool(bounds.get("forced_cuts", false))   # GameCamera mForcedCinematicMode
 		for model_name in bounds.get("blocks", []):
 			_set_camera_block_model(str(model_name), true)
 	if bool(scene.get("gps", false)):
@@ -7643,6 +7765,11 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 		var ao := _graphics_setting("ambient_occlusion")
 		for material in model.rig.materials:
 			_set_actor_stencil(material, ao)
+	elif actor_node != null and not actor_node.has_meta("fixed_lighting") and not _billboards.any(func(e: Array) -> bool: return e[0] == actor_node):
+		model.set_meta("prop_lighting", true)   # see PROP_AMBIENT
+		if not _graphics_setting("modern_lighting"):
+			_enable_actor_lighting(model)
+			model.rig.ambient = PROP_AMBIENT
 	if is_actor and animator != null:
 		# gengine Scene: DOR_<model> is loaded for each actor that has one.
 		model.facing_helper = animator._model("DOR_" + model_name)
@@ -8039,7 +8166,7 @@ func _resolve_texture_asset_name(result_data: Dictionary, texture_name: String) 
 		return ""
 	if not asset_loader.find_asset(result_data, candidate).is_empty():
 		return candidate
-	if not candidate.contains("."):
+	if not asset_loader.has_asset_extension(candidate):   # gengine: "PREP.HTOP" -> PREP.HTOP.BMP
 		for extension in [".BMP", ".bmp", ".ACT", ".act", ".TGA", ".tga", ".DDS", ".dds", ".PNG", ".png"]:
 			var with_extension = candidate + extension
 			if not asset_loader.find_asset(result_data, with_extension).is_empty():

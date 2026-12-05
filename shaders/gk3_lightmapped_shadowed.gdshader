@@ -24,7 +24,8 @@ varying flat int object_id;
 // The inverse of what one lit pass puts on screen for ALBEDO with
 // DIFFUSE_LIGHT = 1. Measured with constant colours (LBY, one pass: ALBEDO
 // 0.0625/0.125/0.25/0.5 -> 11/29/63/128 of 255): the identity with a toe at the
-// dark end. A pass shows linear_to_srgb(srgb_to_linear(ALBEDO) * DIFFUSE), so
+// dark end. A pass shows linear_to_srgb(srgb_to_linear(ALBEDO) * DIFFUSE) (light()
+// sees the srgb_to_linear(ALBEDO) part as its ALBEDO), so
 // DIFFUSE in 0..1 fades the colour to black and 1 leaves it as given.
 vec3 lit_pass_input(vec3 y) {
 	vec3 toe = 0.035 * pow(1.0 - clamp(2.0 * y, 0.0, 1.0), vec3(4.0)) * smoothstep(vec3(0.0), vec3(0.01), y);
@@ -35,14 +36,22 @@ vec3 srgb_to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
 
-// DIFFUSE_LIGHT that makes a pass show t * ALBEDO (t in 0..1). The pass is not
-// linear in DIFFUSE (see lit_pass_input): the light's t and the mask's 1 - t
-// would otherwise add up to more than the colour wherever the shadow is partial
-// (soft edges, PCF on the BSP's own shadows, acne): bright bands on the ground
-// and too-bright exteriors.
-vec3 pass_diffuse(vec3 albedo, float t) {
-	vec3 a = max(albedo, vec3(0.0001));
-	return srgb_to_linear(a * t) / srgb_to_linear(a);
+vec3 linear_to_srgb(vec3 c) {
+	return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, step(c, vec3(0.0031308)));
+}
+
+// DIFFUSE_LIGHT that makes a pass show t * the fragment()'s ALBEDO (t in 0..1).
+// The pass is not linear in DIFFUSE (see lit_pass_input): the light's t and the
+// mask's 1 - t would otherwise add up to more than the colour wherever the
+// shadow is partial (the hardware-filtered edges of every BSP shadow, acne):
+// bright sawtooth lines along the room's own shadows.
+// `albedo_linear` is light()'s ALBEDO, which Godot has already converted to
+// linear (Compatibility scene.glsl: albedo = srgb_to_linear(albedo) before the
+// lights). Treating it as sRGB linearised it twice, and for dark texels
+// (the near-linear toe of the curve) the correction did nearly nothing.
+vec3 pass_diffuse(vec3 albedo_linear, float t) {
+	vec3 a_lin = max(albedo_linear, vec3(0.000001));
+	return srgb_to_linear(linear_to_srgb(a_lin) * t) / a_lin;
 }
 
 void vertex() {
