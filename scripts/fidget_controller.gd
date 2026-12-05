@@ -16,9 +16,6 @@ var player: GK3GasPlayer
 var load_gas := Callable()    # name -> GK3GasScript (or null)
 var slots := { IDLE: "", TALK: "", LISTEN: "" }
 var active := NONE
-# True when a scripted (non-GAS) anim stopped the fidget; the interpreter
-# restarts idle fidgets for these once the action is over.
-var stopped_by_script := false
 
 
 func set_slot(type: String, gas_name: String) -> void:
@@ -39,7 +36,6 @@ func start(type: String) -> void:
 	var gas := _load(str(slots.get(type, "")))
 	if gas == null:
 		return
-	stopped_by_script = false
 	active = type
 	player.play(gas)
 

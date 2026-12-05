@@ -21,6 +21,12 @@ const STUCK_TIME = 0.35           # seconds without progress before giving up
 const STUCK_MIN_FRACTION = 0.25   # of the distance move_speed covers in STUCK_TIME
 
 var move_speed := 1.8
+# false: follow the path exactly, without colliding (gengine Walker: the walker
+# boundary path is the only constraint). The interpreter turns collisions off
+# when the scene has a walker boundary. With them on, the capsule could catch
+# on furniture next to the path (R25 106P: the plant by the couch) and the walk
+# gave up short of its spot.
+var collide := true
 var ground_offset := 0.24
 var _target_position = null # Vector3 or null (current waypoint)
 var _waypoints: Array = []    # remaining waypoints after the current one
@@ -118,7 +124,10 @@ func _physics_process(delta: float) -> void:
 				_turning = false
 				_finished()
 
-	move_and_slide()
+	if collide:
+		move_and_slide()
+	else:
+		global_position += Vector3(velocity.x, 0.0, velocity.z) * delta
 
 func _arrive(snap: bool) -> void:
 	if snap:

@@ -66,6 +66,7 @@ var scene_preview_center = Vector3.ZERO
 var scene_preview_size = Vector3.ONE
 var scene_preview_bounds_center = Vector3.ZERO
 var scene_floor_faces: PackedVector3Array = PackedVector3Array()
+var scene_floor_model := ""   # SIF [GENERAL] floor= (BSP object floor heights come from)
 # X/Z grid over scene_floor_faces (cell -> triangle start indices) so floor
 # queries test a handful of triangles instead of the whole room every frame.
 const FLOOR_GRID_CELL = 32.0
@@ -324,6 +325,7 @@ func _reset_scene_runtime_caches() -> void:
 	cached_surface_light_colors.clear()
 	unresolved_position_labels.clear()
 	scene_floor_faces = PackedVector3Array()
+	scene_floor_model = ""
 
 
 func load_game_folder(path: String) -> Dictionary:
@@ -461,6 +463,7 @@ func _handle_scene_left_click() -> void:
 			world_target = walker_boundary.find_nearest_walkable_position(world_target)
 		_walk_ego(world_target)
 	else:
+		player_body.collide = true
 		player_body.walk_to(target)
 
 # Ray (preview space, parametric over `ray`) -> nearest clickable scene object,
@@ -1658,7 +1661,7 @@ func _load_selected_scene(result_data: Dictionary, report: Label) -> void:
 	var scene_entry = asset_loader.find_asset(result_data, selected_scene_asset)
 	if not scene_entry.is_empty():
 		print("Selected scene asset: %s" % selected_scene_asset)
-		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, selected_scene_asset))
+		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, selected_scene_asset), selected_scene_asset)
 		_apply_scene_lighting_profile(scene_info)
 		var chosen_bsp = scene_info.get("bsp", "")
 		if chosen_bsp != "":
@@ -1680,7 +1683,7 @@ func show_scene_preview_for_asset(result_data: Dictionary, _report: Label, scene
 	var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
 	if scene_entry.is_empty():
 		return
-	var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name))
+	var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name), scene_asset_name)
 	var bsp_name = scene_info.get("bsp", "")
 	var bsp_entry = asset_loader.find_asset(result_data, bsp_name) if bsp_name != "" else {}
 	if bsp_entry.is_empty():
@@ -1855,7 +1858,9 @@ static func lightmapped_translucent_shader() -> Shader:
 # Only the geometry changes: actors, positions and the camera stay, and the
 # BSPPreview transform is kept so world coordinates still line up.
 
-func _override_scene_asset(scene_asset_name: String) -> bool:
+# `floor_model`: the override BSP's floor object (BINOCS.TXT FLOOR=); "" keeps
+# the scene's (gengine Scene::OverrideSceneAsset).
+func _override_scene_asset(scene_asset_name: String, floor_model := "") -> bool:
 	var instance = get_node_or_null("BSPPreview") as MeshInstance3D
 	var collider = get_node_or_null("BSPPreview/BSPCollision")
 	if instance == null or collider == null or collider.get_child_count() == 0:
@@ -1864,7 +1869,7 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 	if asset_loader.find_asset(current_result_data, asset).is_empty():
 		push_warning("SetScene: no scene asset %s" % asset)
 		return false
-	var info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(current_result_data, asset))
+	var info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(current_result_data, asset), asset)
 	var bsp_name = str(info.get("bsp", ""))
 	if bsp_name == "":
 		return false
@@ -1880,7 +1885,9 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 			materials.append(instance.get_surface_override_material(i))
 		_scene_override = { "mesh": instance.mesh, "materials": materials, "objects": scene_objects,
 			"shape": (collider.get_child(0) as CollisionShape3D).shape, "faces": scene_floor_faces,
-			"ambient_lights": _ambient_lights.duplicate(), "lightmap": current_lightmap_asset_name }
+			"ambient_lights": _ambient_lights.duplicate(), "lightmap": current_lightmap_asset_name,
+			"floor_model": scene_floor_model }
+	scene_floor_model = floor_model if floor_model != "" else str(_scene_override.floor_model)
 	var original: GK3SceneObjects = _scene_override.objects
 	var mesh: ArrayMesh = bundle.mesh
 	var objects = GK3SceneObjects.new()
@@ -1929,6 +1936,7 @@ func _clear_scene_override() -> void:
 	_floor_grid_faces_size = -1
 	_ambient_lights = _scene_override.ambient_lights
 	current_lightmap_asset_name = _scene_override.lightmap
+	scene_floor_model = _scene_override.floor_model
 	_scene_override = {}
 	_sync_scene_texture_overlays()
 
@@ -1948,7 +1956,7 @@ func _show_scene_playable_state(result_data: Dictionary, report: Label, scene_ke
 	lines.append("Timeblock SIF: %s" % ("ready" if not timeblock_sif.is_empty() else "missing"))
 	lines.append("Scene asset: %s" % ("ready" if not scene_asset.is_empty() else "missing"))
 	if not scene_asset.is_empty():
-		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name))
+		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name), scene_asset_name)
 		scene_bsp_name = scene_info.get("bsp", "")
 		lines.append("Resolved geometry: %s" % scene_bsp_name)
 	if not general_sif.is_empty():
@@ -2013,7 +2021,7 @@ func _resolve_scene_bsp_name(result_data: Dictionary) -> String:
 		var scene_entry = asset_loader.find_asset(result_data, scene_asset_name)
 		if scene_entry.is_empty():
 			continue
-		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name))
+		var scene_info = asset_loader.decode_gk3_scene_asset(asset_loader.read_asset(result_data, scene_asset_name), scene_asset_name)
 		var bsp_name = scene_info.get("bsp", "")
 		if bsp_name != "":
 			return bsp_name
@@ -2441,6 +2449,7 @@ func _apply_scene_object_states(general_info: Dictionary, timeblock_info: Dictio
 	if scene_objects == null:
 		return
 	scene_objects.apply_sif_models(general_info.get("models", []) + timeblock_info.get("models", []))
+	scene_floor_model = str(timeblock_info.get("floor", general_info.get("floor", "")))
 	_rebuild_bsp_collision()
 
 func _rebuild_bsp_collision() -> void:
@@ -2453,8 +2462,20 @@ func _rebuild_bsp_collision() -> void:
 	shape.backface_collision = true
 	shape.set_faces(faces)
 	collider.shape = shape
-	scene_floor_faces = faces
+	scene_floor_faces = _floor_model_faces(faces)
 	_floor_grid_faces_size = -1
+
+# Floor heights (walkers, ego, camera) come from the SIF floor model alone
+# (gengine BSP::GetFloorInfo: only polygons of mFloorObjectIndex), so actors
+# never step onto chairs or tables in their way (DIN 106P: Buchelli walking to
+# Wilkes's table). Without a floor model, every solid face counts.
+func _floor_model_faces(fallback: PackedVector3Array) -> PackedVector3Array:
+	if scene_floor_model == "" or scene_objects == null:
+		return fallback
+	var id = int(scene_objects._index_by_name.get(scene_floor_model.to_lower(), -1))
+	if id < 0 or not scene_objects._triangles.has(id):
+		return fallback
+	return scene_objects._triangles[id]
 
 # Sheep InitEgoPosition / SetActorPosition (gengine Scene::InitEgoPosition).
 func _on_sheep_actor_position(actor_noun: String, position_name: String, init_ego: bool) -> void:
@@ -3516,6 +3537,7 @@ func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, ex
 	var points = []
 	for node in nodes:
 		points.append(_world_to_player_space(node))
+	player_body.collide = walker_boundary == null
 	player_body.walk_path(points, finish, final_yaw, exact, stop_check)
 
 # gengine Walker::SkipPathNodesOutsideFrustum: when ego starts off-screen, he
@@ -4098,58 +4120,103 @@ func _face_reset(noun: String) -> void:
 		_set_face_layer(noun, "M", "")
 
 # gengine DialogueManager::SetConversation / EndConversation: participants
-# (SIF [LISTENERS]) switch to the conversation's talk/listen fidgets and listen;
-# ending restores their fidgets and idles them.
+# (SIF [LISTENERS]) switch to the conversation's talk/listen fidgets; ending
+# restores them and idles the participants. The Sheep caller waits (`done`).
+# The order matters (DIN 106P, Wilkes pouring a drink while Buchelli talks): a
+# fidget only (re)starts after the participant's enter/exit anim, and entering
+# first interrupts the running fidget (GasPlayer::Interrupt: a pour finishes
+# and its USE CLEANUP anim plays). Otherwise the GAS anim starts beside the
+# scripted one: the actor's half is refused, the prop's half (the bottle) plays.
 func _on_conversation_changed(conversation: String, done := Callable()) -> void:
-	# Enter/exit anims of the participants (SIF [LISTENERS] enter=/exit=); the
-	# Sheep caller waits for them (gengine DialogueManager conversation anims).
-	var anims = []
-	var key = "exit" if conversation == "" else "enter"
-	var lookup = _active_conversation if conversation == "" else conversation
+	var entering = conversation != ""
+	var lookup = conversation if entering else _active_conversation
+	var entries = []
 	for entry in scene_conversations:
-		if str(entry.get("dialogue", "")).nocasecmp_to(lookup) == 0 and str(entry.get(key, "")) != "":
-			anims.append(str(entry[key]))
-	if anims.is_empty():
-		if done.is_valid():
+		if lookup != "" and str(entry.get("dialogue", "")).nocasecmp_to(lookup) == 0:
+			entries.append(entry)
+	# One wait per participant; `done` once all of them are through.
+	var remaining = [entries.size() + 1]
+	var finish_one = func() -> void:
+		remaining[0] -= 1
+		if remaining[0] == 0 and done.is_valid():
 			done.call()
+	if entering:
+		_active_conversation = conversation
+		_conversation_camera(conversation, true)
+		for entry in entries:
+			_enter_conversation_participant(entry, finish_one)
 	else:
-		var remaining = [anims.size()]
-		for anim in anims:
-			# A missing anim calls finish right away (GK3Animator.start).
-			_get_animator().start(anim, { "finish": func() -> void:
-				remaining[0] -= 1
-				if remaining[0] == 0 and done.is_valid():
-					done.call() })
-	if conversation == "":
 		if _active_conversation != "":
 			_conversation_camera(_active_conversation, false)
 		_active_conversation = ""
+		# EndConversation: fidget slots are restored at once...
 		for noun in _conversation_saved:
 			var controller = fidgets.get(noun)
 			if controller == null:
 				continue
 			controller.slots[GK3FidgetController.TALK] = _conversation_saved[noun][0]
 			controller.slots[GK3FidgetController.LISTEN] = _conversation_saved[noun][1]
-			controller.start(GK3FidgetController.IDLE)
 			_face_reset(noun)
 		_conversation_saved.clear()
+		# ...and each participant idles after its exit anim.
+		for entry in entries:
+			var controller = fidgets.get(str(entry.get("actor", "")).to_upper())
+			_play_conversation_anim(str(entry.get("exit", "")), func() -> void:
+				if controller != null:
+					_start_idle_when_free(controller)
+				finish_one.call())
+	finish_one.call()
+
+# gengine SetConversation, per participant: with a talk or listen fidget for the
+# conversation, interrupt the current fidget (for talk), switch the slots, play
+# the enter anim, then start listen (else talk; neither = keep idling).
+func _enter_conversation_participant(entry: Dictionary, finished: Callable) -> void:
+	var noun = str(entry.get("actor", "")).to_upper()
+	var controller = fidgets.get(noun)
+	var talk = str(entry.get("talk", ""))
+	var listen = str(entry.get("listen", ""))
+	if controller == null or (talk == "" and listen == ""):
+		_play_conversation_anim(str(entry.get("enter", "")), finished)
 		return
-	_active_conversation = conversation
-	_conversation_camera(conversation, true)
-	for entry in scene_conversations:
-		if str(entry.get("dialogue", "")).nocasecmp_to(conversation) != 0:
-			continue
-		var noun = str(entry.get("actor", "")).to_upper()
-		var controller = fidgets.get(noun)
-		if controller == null:
-			continue
+	controller.player.interrupt(true, func() -> void:
+		# The fidget is replaced once the enter anim is over; until then the old
+		# one must not start anything new.
+		controller.active = GK3FidgetController.NONE
+		controller.player.play(null)
 		if not _conversation_saved.has(noun):
 			_conversation_saved[noun] = [controller.slots[GK3FidgetController.TALK], controller.slots[GK3FidgetController.LISTEN]]
-		if str(entry.get("talk", "")) != "":
-			controller.slots[GK3FidgetController.TALK] = str(entry.talk)
-		if str(entry.get("listen", "")) != "":
-			controller.slots[GK3FidgetController.LISTEN] = str(entry.listen)
-		controller.start(GK3FidgetController.LISTEN)
+		if talk != "":
+			controller.slots[GK3FidgetController.TALK] = talk
+		if listen != "":
+			controller.slots[GK3FidgetController.LISTEN] = listen
+		var fidget_type = GK3FidgetController.LISTEN if listen != "" else GK3FidgetController.TALK
+		_play_conversation_anim(str(entry.get("enter", "")), func() -> void:
+			controller.start(fidget_type)
+			finished.call()))
+
+# Starts the idle fidget once the actor's scripted vertex anim is over.
+# Deviation (timing): an ANM finishes when its last frame executes, one frame
+# before its vertex anims end (gengine Animator vs VertexAnimator); an idle GAS
+# started then has its first anim refused on the still-busy actor (gengine
+# GKActor::StartAnimation fromAutoScript) while its props play: DIN 106P,
+# Wilkes's idle pours right away (wi2Din106pIdle.gas), so the bottle poured alone.
+func _start_idle_when_free(controller: GK3FidgetController) -> void:
+	var model: GK3AnimatedModel = null
+	for key in _fidgets_by_model:
+		if _fidgets_by_model[key] == controller and animator != null:
+			model = animator._models.get(key)
+	for _i in 30:   # at most half a second at 60 fps
+		if model == null or not is_instance_valid(self) or not model.is_playing() or model._from_autoscript:
+			break
+		await get_tree().process_frame
+	controller.start(GK3FidgetController.IDLE)
+
+# A conversation enter/exit anim (a missing one finishes at once, GK3Animator.start).
+func _play_conversation_anim(anim: String, finished: Callable) -> void:
+	if anim == "":
+		finished.call()
+	else:
+		_get_animator().start(anim, { "finish": finished })
 
 # ---- Walking for any actor (gengine Walker / WalkTo sysfuncs) ----
 
@@ -4291,7 +4358,12 @@ func _update_npc_walks(delta: float) -> void:
 			_npc_walks.erase(key)
 			if not is_nan(float(walk.heading)):
 				node.rotation.y = deg_to_rad(float(walk.heading))
-			_end_walk_anims(walk.anims, func() -> void: call_deferred("_resume_idle_fidgets"), bool(walk.get("from_gas", false)))
+			var walk_from_gas = bool(walk.get("from_gas", false))
+			var walker_noun = str(key).to_upper()
+			var walk_anims: Dictionary = walk.anims
+			_end_walk_anims(walk_anims, func() -> void:
+				if not walk_from_gas:
+					_restart_idle_after_walk(walker_noun, str(walk_anims.get("stop", ""))), walk_from_gas)
 			var done: Callable = walk.done
 			if done.is_valid():
 				done.call()
@@ -6557,7 +6629,7 @@ func _binocs_zoom_in() -> void:
 		return
 	_binocs.out_angle = _binocs.angle
 	_binocs.out_pos = camera_node.position
-	_override_scene_asset(str(entry.scene))
+	_override_scene_asset(str(entry.scene), str(entry.get("floor", "")))
 	camera_node.position = _transform_to_preview_space(entry.pos)
 	var angle = Vector2(deg_to_rad(entry.angle.x), deg_to_rad(entry.angle.y))
 	_binocs.angle = angle
@@ -7432,25 +7504,34 @@ func _on_scripted_anim(model_name: String) -> void:
 	var controller = _fidgets_by_model.get(GK3Animator.model_key(model_name))
 	if controller != null and controller.active != GK3FidgetController.NONE:
 		controller.stop()
-		controller.stopped_by_script = true
 
-# Deviation: gengine only restarts fidgets from scripts/dialogue, which would
-# leave actors frozen after every walk or action; restart the idle fidget of
-# actors whose fidget a scripted anim stopped, once nothing is animating them
-# and no action is playing.
-func _resume_idle_fidgets() -> void:
-	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
+# gengine Walker (path done, not a GAS walk): the walker's idle fidget restarts.
+# A scripted anim otherwise only stops a fidget; it stays stopped until a walk,
+# a conversation end or a script restarts it (R25 106P: Mosely stands for the
+# handshake, and his sitting idle must not bring him back to the couch after
+# each choice). Runs once the walk's stop anim is over; if a script already
+# started another anim on the actor (WalkToAnimation then the anim), gengine
+# would have stopped the fidget again at once, so it stays off.
+func _restart_idle_after_walk(noun: String, stop_anim: String) -> void:
+	var controller = fidgets.get(noun.to_upper())
+	if controller == null:
 		return
-	for model_key in _fidgets_by_model:
-		var controller = _fidgets_by_model[model_key]
-		if not controller.stopped_by_script or controller.active != GK3FidgetController.NONE:
-			continue
-		if controller.noun == ego_noun and (_ego_walking_anim or (player_body != null and player_body.is_walking())):
-			continue
-		var model = animator._models.get(model_key) if animator != null else null
-		if model != null and model.is_playing():
-			continue
-		controller.start(GK3FidgetController.IDLE)
+	var model: GK3AnimatedModel = null
+	for key in _fidgets_by_model:
+		if _fidgets_by_model[key] == controller and animator != null:
+			model = animator._models.get(key)
+	var stop_acts = {}
+	var stop = _get_animator().load_animation(stop_anim) if stop_anim != "" else null
+	if stop != null:
+		for node in stop.vertex_nodes:
+			stop_acts[str(node.act).to_upper()] = true
+	for _i in 30:   # the stop anim's last frame (an ANM finishes one frame early)
+		if model == null or not is_instance_valid(self) or not model.is_playing() or model._from_autoscript:
+			break
+		if not stop_acts.has(str(model.playing_animation().name).to_upper()):
+			return   # a scripted anim took over
+		await get_tree().process_frame
+	controller.start(GK3FidgetController.IDLE)
 
 # Sheep fidget sysfuncs (SheepAPI_Actors.cpp).
 func _on_sheep_fidget(kind: String, target: String, gas_name: String, done: Callable) -> void:
@@ -7474,7 +7555,6 @@ func _on_sheep_fidget(kind: String, target: String, gas_name: String, done: Call
 		"start_listen":
 			controller.start(GK3FidgetController.LISTEN)
 		"stop", "stop_prop":
-			controller.stopped_by_script = false
 			controller.stop(done)
 			return
 	if done.is_valid():
@@ -7568,7 +7648,6 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 		model.facing_helper = animator._model("DOR_" + model_name)
 		model.facing_helper_reversed = model_name.to_upper() in ["MOS", "DEM"]
 	model.scripted_anim_started = func() -> void: _on_scripted_anim(model_name)
-	model.anim_stopped = func() -> void: call_deferred("_resume_idle_fidgets")
 	model.model_world = bsp_node.global_transform.affine_inverse() * mesh_instance.global_transform
 	model.model_world.basis = model.model_world.basis.orthonormalized()
 	model.apply_mesh = func(mesh: ArrayMesh) -> void:
@@ -7655,7 +7734,7 @@ func _update_ego_walk_animation() -> void:
 		_begin_walk_anims(anims, start_anim, func() -> bool: return _ego_walking_anim)
 	elif not moving and _ego_walking_anim:
 		_ego_walking_anim = false
-		_end_walk_anims(anims, _resume_idle_fidgets)
+		_end_walk_anims(anims, func() -> void: _restart_idle_after_walk(ego_noun, str(anims.get("stop", ""))))
 
 # Stride speed of a walk loop: hip travel over the anim, in preview units/s.
 func _walk_speed_from_anim(walk_anim: String, cfg: Dictionary) -> float:
@@ -7900,7 +7979,7 @@ func _show_scene_skybox(result_data: Dictionary, report: Label, scene_asset_name
 		report.text += "\nSkybox: %s missing" % resolved_scene_asset
 		return
 	var scene_data = asset_loader.read_asset(result_data, resolved_scene_asset)
-	var scene_info = asset_loader.decode_gk3_scene_asset(scene_data)
+	var scene_info = asset_loader.decode_gk3_scene_asset(scene_data, resolved_scene_asset)
 	var skybox_names = scene_info.get("skybox", {})
 	if skybox_names.is_empty():
 		report.text += "\nSkybox: no faces defined in %s" % resolved_scene_asset
@@ -8041,7 +8120,6 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 	scene_logic.api.scene_query = _scene_query
 	_setup_inventory(result_data)
 	_setup_ui_fonts(result_data)
-	scene_logic.actions.action_finished.connect(func(_action: Dictionary) -> void: call_deferred("_resume_idle_fidgets"))
 
 func _setup_inventory(result_data: Dictionary) -> void:
 	var inventory = _inventory_node()

@@ -249,6 +249,37 @@ runtime, so a Sheep compiler was the prerequisite.
     `tests/test_approach_planner.gd` — 19 checks.
   - Other walkers are path obstacles (20-unit radius, gengine WalkerBoundary
     mWalkers); NPCs walk too (see "Dialogue, sounds, ...").
+  - Floor height from the SIF floor model only (2026-12-05; gengine
+    `BSP::GetFloorInfo` with `mFloorObjectIndex`, used by `Walker`, `GKActor`,
+    `GameCamera`). `decode_gk3_sif` reads `floor=`. `interpreter._floor_model_faces`
+    restricts `scene_floor_faces` to that object (all solid faces if it is missing).
+    SetScene/binocular overrides use BINOCS.TXT `FLOOR=` (else the scene's floor)
+    and restore it afterwards. Before this, floor height used every BSP triangle:
+    in DIN 106P (Vit_Wil_Overhear$), Buchelli rose to 18–38 units leaving his seat
+    and reaching Wilkes's chair. Now he stays at floor height (max 2.1).
+    Tested: `tests/test_scene_asset.gd` 12 checks.
+  - Ego follows walker-boundary paths without physics collisions (2026-12-05;
+    gengine `Walker` has no collision, the path is the only constraint;
+    `player_character.collide`, off whenever the scene has a walker boundary).
+    Before this, the CharacterBody3D slid along BSP collision and gave up after
+    0.35 s without progress. In R25 106P (MoseGrace1st$: WalkTo GABRIEL TALK_GRACE),
+    Gabriel caught on the plant and stopped at (203, 179), 94 units short, so the
+    conversation cameras showed an empty spot. He now ends on TALK_GRACE. The path
+    still brushes the plant's leaves, because the 64x64 walk map lets the leg
+    graze the blocked edge (gengine's line check is the same). Scenes without a
+    walker boundary still collide.
+    Tested: `tests/test_player_walk.gd` — 6 checks, 0 failures.
+  - SCN without `BSP=` uses its own name as the BSP (2026-12-05; gengine
+    `SceneAsset`: "default to the asset name with no extension").
+    `decode_gk3_scene_asset(data, asset_name)`. Before this, the interpreter fell back
+    to the location's plain BSP, e.g. DIN.BSP instead of `DIN_106P(C)_207A-202P_205P(B)`.
+    DIN's variants have different chairs (106P(c) has dinchair03/06, DIN.BSP has 02/04),
+    so Buchelli's absolute VitDinSitDownB/VitDinSitFig1b pose at Wilkes's table sat on a
+    chair that isn't there in the original. The lightmaps (`<scene>.MUL`) didn't match
+    the geometry either. Now his seated pose sits in dinchair06.
+    40 of 229 shipped SCNs have no `BSP=`; all have a same-named BSP. The DIN_* and
+    MOP_102P_WITH(OUT)VES01 variants actually change.
+    Tested: `tests/test_scene_asset.gd` 15 checks.
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
@@ -351,6 +382,31 @@ runtime, so a Sheep compiler was the prerequisite.
     ([DIALOGUE_CAMERAS], now parsed with [CINEMATIC_CAMERAS]) cut to the
     conversation's initial/final camera. CutToCameraAngle / ForceCutToCameraAngle /
     GlideToCameraAngle (gengine Scene::SetCameraPosition).
+  - Conversation fidget order (2026-12-05; gengine `DialogueManager::SetConversation` /
+    `EndConversation`). Entering: participants with a talk/listen GAS first interrupt
+    their fidget (`GasPlayer::Interrupt` for talk: a playing anim with a USE CLEANUP
+    finishes, then its cleanup plays), then the enter anim, then listen (else talk).
+    Ending: slots restore at once; each participant idles after its exit anim
+    (`interpreter._on_conversation_changed`). Before this, the idle/listen GAS started
+    in parallel with the enter/exit anim. Its first anim was refused on the busy actor
+    (`GKActor::StartAnimation` fromAutoScript) but its props still played: in DIN 106P
+    (Vit_Wil_Overhear$, BUCHWILK) Wilkes's idle starts with wi2DinScotchA, so the
+    bottle (scotchwi2) poured on its own.
+    - Deviation (timing): an ANM finishes one frame before its vertex anims end, so
+      the idle waits until the actor's scripted vertex anim has stopped
+      (`_start_idle_when_free`).
+    - Verified in DIN 106P, starting the overhear mid-pour: the pour finishes,
+      ScotchB plays, then wi2dinsittalka. After wi2dinsittalkc, every pour plays
+      on both Wilkes and the bottle (25/25 samples).
+  - Idle restarts only where gengine restarts them (2026-12-05): when a walk ends
+    (`Walker`, non-GAS walks only), at conversation end, at actor init, or from Sheep.
+    A scripted anim only stops the fidget (`GKActor::StartAnimation`). It no longer
+    restarts the idle when it finishes. `interpreter._restart_idle_after_walk`
+    waits for the walk-stop anim and skips the restart if a scripted anim has taken
+    over. Before this, every scripted anim's end and every finished action restarted
+    the idle. In R25 106P (T_PrinceJamesMen), Mosely went back to his sitting
+    MosR25Idle after each handshake choice (GabR25Shake*). Verified: after the
+    choice-1 handshake he stays standing.
   - Lip sync (gengine FaceController): LIPSYNCH blends <face>_MOUTHnn onto the
     actor's <face>_FACE texture at FACES.TXT "Mouth Offset" (blinks were added later).
   - Sounds: ANM [SOUNDS] (2D, or 3D at a model or x/y/z with min/max distance; YAK

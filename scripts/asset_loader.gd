@@ -320,7 +320,10 @@ func list_asset_names(game_data: Dictionary, prefix: String, extensions: Array, 
 					return names
 	return names
 
-func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
+# `asset_name`: the SCN's own name. Without a BSP= line the BSP is named after
+# it (gengine SceneAsset: "default to the asset name with no extension"), e.g.
+# DIN_106P(C)_207A-202P_205P(B).SCN -> its own BSP, with that variant's chairs.
+func decode_gk3_scene_asset(data: PackedByteArray, asset_name := "") -> Dictionary:
 	var result = {"ok": false, "bsp": "", "skybox": {}, "skybox_azimuth": 0.0}
 	if data.is_empty():
 		return result
@@ -343,6 +346,8 @@ func decode_gk3_scene_asset(data: PackedByteArray) -> Dictionary:
 			result["skybox_azimuth"] = float(value)   # degrees (gengine SceneAsset)
 		elif section == "skybox":
 			result["skybox"][key] = value
+	if str(result["bsp"]) == "" and asset_name != "":
+		result["bsp"] = asset_name.get_file().get_basename()
 	result["ok"] = true
 	return result
 
@@ -498,6 +503,10 @@ func decode_gk3_sif(data: PackedByteArray) -> Dictionary:
 					if not result.has("camera_bounds"):
 						result["camera_bounds"] = []
 					result["camera_bounds"].append(bounds_model)
+			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "floor":
+				# floor=<BSP object>: the only geometry floor heights come from
+				# (gengine SceneInitFile [GENERAL] "floor" -> BSP::SetFloorObjectName).
+				result["floor"] = _strip_gk3_sif_quotes(line.substr(separator2 + 1).split(",")[0].strip_edges())
 			elif separator2 >= 0 and line.substr(0, separator2).strip_edges().to_lower() == "custom":
 				# custom=<kind>: the scene's puzzle class (GK3.exe FUN_0050fad5: Bridge,
 				# Chess, Circle, CoordinateDevice, Laser, Angels, Holy, Langolier).

@@ -37,8 +37,11 @@ var _distance_conditions := []    # [node, met]
 var _current_anim := ""
 var _anim_playing := false
 var _anim_done_callback := Callable()
-var _config := {}                 # interrupt config (cleanups/ipos/newidle/clearflag)
-var _talk_config := {}
+# Interrupt config (cleanups/ipos/newidle/clearflag). Filled from the start:
+# interrupt() can run before any script played (a conversation participant
+# whose fidget never started).
+var _config := _empty_config()
+var _talk_config := _empty_config()
 
 
 static func _empty_config() -> Dictionary:
@@ -94,7 +97,7 @@ func interrupt(for_talk: bool, done := Callable()) -> void:
 		if flag != "" and clear_flag.is_valid():
 			clear_flag.call(flag)
 		_walk_to_interrupt_pos(for_talk, func() -> void:
-			var new_idle := str((_talk_config if for_talk else _config).new_idle)
+			var new_idle := str((_talk_config if for_talk else _config).get("new_idle", ""))
 			if new_idle != "" and set_idle.is_valid():
 				set_idle.call(new_idle)
 			if done.is_valid():
