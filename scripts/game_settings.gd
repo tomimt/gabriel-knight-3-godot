@@ -43,6 +43,9 @@ extends Node
 #                when off (gengine GameCamera::IsCameraGlideEnabled, default on)
 #   captions     dialogue captions (gengine CaptionsOverlay::CaptionsEnabled;
 #                on by default here, as this port always showed them)
+#   extended_hints  port addition, off by default: the option bar's hint button
+#                works everywhere, not only on the driving map, and opens tiered
+#                hints for what is left this timeblock (GK3HintBook, config/hints.cfg)
 
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
@@ -86,6 +89,7 @@ var mutes := { "master": false, "sfx": false, "dialogue": false, "music": false 
 var cinematics := true
 var camera_glide := true
 var captions := true
+var extended_hints := false
 var path := PATH   # tests point this elsewhere
 
 
@@ -164,6 +168,7 @@ func load_settings() -> void:
 	cinematics = bool(cfg.get_value("game", "cinematics", true))
 	camera_glide = bool(cfg.get_value("game", "camera_glide", true))
 	captions = bool(cfg.get_value("game", "captions", true))
+	extended_hints = bool(cfg.get_value("game", "extended_hints", false))
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -189,6 +194,7 @@ func save_settings() -> void:
 	cfg.set_value("game", "cinematics", cinematics)
 	cfg.set_value("game", "camera_glide", camera_glide)
 	cfg.set_value("game", "captions", captions)
+	cfg.set_value("game", "extended_hints", extended_hints)
 	cfg.save(path)
 
 # ---- Audio (option bar sound section) ----
@@ -253,6 +259,13 @@ func set_camera_glide(enabled: bool) -> void:
 	if enabled == camera_glide:
 		return
 	camera_glide = enabled
+	save_settings()
+	gameplay_changed.emit()
+
+func set_extended_hints(enabled: bool) -> void:
+	if enabled == extended_hints:
+		return
+	extended_hints = enabled
 	save_settings()
 	gameplay_changed.emit()
 
