@@ -366,7 +366,7 @@ func build() -> void:
 	_root = screen.make_subscreen("Suspects")
 	screen.make_main_menu_button(_root, hide)
 	_bar = GK3SidneyScreen.SidMenuBar.new(screen, _t("ScreenName"))
-	_root.add_child(_bar)
+	screen.add_menu_bar(_root, _bar)
 	var open_menu := _bar.add_dropdown(_t("Menu1Name"))
 	_bar.add_choice(open_menu, _t("MenuItem1"), func() -> void:
 		screen.show_files(func(id: int) -> void: open_file(id + 1)))

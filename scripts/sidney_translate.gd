@@ -118,7 +118,7 @@ func build() -> void:
 	var bar := GK3SidneyScreen.SidMenuBar.new(screen, _t("ScreenName"))
 	bar.next_dropdown_x = 24.0
 	bar.dropdown_spacing = 26.0
-	_root.add_child(bar)
+	screen.add_menu_bar(_root, bar)
 	var open_menu := bar.add_dropdown(_t("MenuName"))
 	bar.add_choice(open_menu, _t("MenuItem1"), func() -> void:
 		screen.show_files(func(id: int) -> void: open_from_list(id)))

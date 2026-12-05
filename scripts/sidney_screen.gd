@@ -63,6 +63,12 @@ var analyze: GK3SidneyAnalyze = null
 var _desktop: Control
 var _main_buttons := {}
 var _file_window: Control
+# Desktop layers above every subscreen, in gengine's canvas order: subscreen
+# content (0) < file list (SidneyFiles canvas 2) < menu bars (SidneyMenuBar
+# canvas 3) < popups (SidneyPopup canvas 4). Godot picks GUI input by tree
+# order, not z_index, so the bars and popups are lifted out of their subscreen.
+var _menu_layer: Control
+var _popup_layer: Control
 var _file_list: VBoxContainer
 var _file_select := Callable()
 var _add_box: Control
@@ -288,7 +294,9 @@ class SidMenuBar:
 		for c in d.choices:
 			w = maxi(w, int(c.size.x))
 		button.size = Vector2(w, button.size.y + 2)
-		button.position = Vector2(0, 13 - float(d.next_y))
+		# gengine (y up): anchored at -13 + nextChoiceYPos, which goes 0, -14, -28...
+		# Each choice hangs below the previous one (Godot y grows down).
+		button.position = Vector2(0, 13 + float(d.next_y))
 		# gengine: one random SIDBUTTON1-5 sound (the original seems to pick one per run).
 		button.press_sound = "SIDBUTTON%d.WAV" % screen.random.randi_range(1, 5)
 		button.activated.connect(func() -> void:
@@ -535,16 +543,38 @@ func make_subscreen(subscreen_name: String) -> Control:
 	var bg := _image(root, "S_BKGND")
 	bg.size = DESKTOP_SIZE
 	_desktop.add_child(root)
-	# Keep the file list window and popups above subscreens.
-	for top in [_file_window, _add_box, _popup, _notice]:
+	# Keep the file list window, menu bars and popups above subscreens.
+	for top in [_file_window, _add_box, _menu_layer, _popup_layer, _popup, _notice]:
 		if top != null:
 			_desktop.move_child(top, -1)
 	return root
 
+# A subscreen's menu bar, drawn (and clickable) above the subscreen's windows
+# and the file list, as gengine's canvas order 3 has it.
+func add_menu_bar(subscreen: Control, bar: SidMenuBar) -> void:
+	_lift(bar, subscreen, _menu_layer)
+	subscreen.set_meta("menu_bar", bar)
+
 func make_popup(parent: Control) -> SidPopup:
 	var p := SidPopup.new(self)
-	parent.add_child(p)
+	_lift(p, parent, _popup_layer)
 	return p
+
+# Puts `node` on a desktop layer, in a holder shown only while `home` (its
+# subscreen) is, and freed with it.
+func _lift(node: Control, home: Control, layer: Control) -> void:
+	if layer == null:
+		home.add_child(node)
+		return
+	var holder := Control.new()
+	holder.name = "%s_%s" % [home.name, layer.get_child_count()]
+	holder.size = DESKTOP_SIZE
+	holder.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	holder.visible = home.visible
+	home.visibility_changed.connect(func() -> void: holder.visible = home.visible)
+	home.tree_exiting.connect(holder.queue_free)
+	layer.add_child(holder)
+	holder.add_child(node)
 
 # MAIN MENU, 10 px from the bottom-right corner (SidneyUtil::CreateMainMenuButton).
 func make_main_menu_button(parent: Control, callback: Callable) -> SidButton:
@@ -754,6 +784,16 @@ func _build() -> void:
 	_desktop.add_child(exit)
 	_build_file_window()
 	_build_add_data()
+	for layer_name in ["MenuBars", "Popups"]:
+		var layer := Control.new()
+		layer.name = layer_name
+		layer.size = DESKTOP_SIZE
+		layer.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		_desktop.add_child(layer)
+		if layer_name == "MenuBars":
+			_menu_layer = layer
+		else:
+			_popup_layer = layer
 	_build_popup()
 	_notice = _label(_desktop, "", "SID_TEXT_14", Vector2(0, 440), Vector2(DESKTOP_SIZE.x, 16))
 	_notice.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER

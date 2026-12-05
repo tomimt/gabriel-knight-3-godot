@@ -135,7 +135,7 @@ func build() -> void:
 	_root = screen.make_subscreen("Email")
 	screen.make_main_menu_button(_root, hide)
 	var bar := GK3SidneyScreen.SidMenuBar.new(screen, screen.text("EMail Screen", "ScreenName"))
-	_root.add_child(bar)
+	screen.add_menu_bar(_root, bar)
 	var open_menu := bar.add_dropdown(screen.text("EMail Screen", "Menu1Name"))
 	bar.add_choice(open_menu, screen.text("EMail Screen", "Menu1Item1"), show_list)
 	_build_list()

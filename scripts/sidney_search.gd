@@ -271,7 +271,7 @@ func build() -> void:
 	screen.make_main_menu_button(_root, hide)
 	_bar = GK3SidneyScreen.SidMenuBar.new(screen, screen.text("Search Screen", "ScreenName"))
 	_bar.next_dropdown_x = 405.0
-	_root.add_child(_bar)
+	screen.add_menu_bar(_root, _bar)
 	_history_menu = _bar.add_dropdown("History")
 	# Search bar: 520x48 at (60, 88).
 	var bar_box := screen.make_window(_root, Vector2(PAGE_WIDTH, 48), Vector2(60, 88))

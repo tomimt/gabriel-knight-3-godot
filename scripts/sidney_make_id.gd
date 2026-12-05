@@ -88,7 +88,7 @@ func build() -> void:
 	_root = screen.make_subscreen("MakeId")
 	screen.make_main_menu_button(_root, hide)
 	var bar := GK3SidneyScreen.SidMenuBar.new(screen, _t("ScreenName"))
-	_root.add_child(bar)
+	screen.add_menu_bar(_root, bar)
 	var job_id := 1
 	for c in CATEGORY_SIZES.size():
 		var menu := bar.add_dropdown(_t("Menu%dName" % (c + 1)))
