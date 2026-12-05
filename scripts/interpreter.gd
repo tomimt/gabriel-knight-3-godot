@@ -1879,7 +1879,8 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 		for i in instance.get_surface_override_material_count():
 			materials.append(instance.get_surface_override_material(i))
 		_scene_override = { "mesh": instance.mesh, "materials": materials, "objects": scene_objects,
-			"shape": (collider.get_child(0) as CollisionShape3D).shape, "faces": scene_floor_faces }
+			"shape": (collider.get_child(0) as CollisionShape3D).shape, "faces": scene_floor_faces,
+			"ambient_lights": _ambient_lights.duplicate(), "lightmap": current_lightmap_asset_name }
 	var original: GK3SceneObjects = _scene_override.objects
 	var mesh: ArrayMesh = bundle.mesh
 	var objects = GK3SceneObjects.new()
@@ -1902,6 +1903,11 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 	scene_objects = objects
 	scene_objects.visibility_changed.connect(_sync_scene_texture_overlays)
 	_sync_scene_texture_overlays()
+	# gengine Scene::GetBSP returns the override BSP, so actor ambient
+	# (ApplyAmbientLightColorToActors) comes from its lights: e.g. Mosely and
+	# Buthane seen at LHM through the binoculars from CD1.
+	current_lightmap_asset_name = asset.get_basename() + ".MUL"
+	_set_ambient_lights(current_result_data, bundle.get("lights", []))
 	_scene_override["name"] = asset.get_basename().to_upper()
 	_rebuild_bsp_collision()
 	print("SetScene: %s (BSP %s)" % [asset, bsp_name])
@@ -1921,6 +1927,8 @@ func _clear_scene_override() -> void:
 	scene_objects = _scene_override.objects
 	scene_floor_faces = _scene_override.faces
 	_floor_grid_faces_size = -1
+	_ambient_lights = _scene_override.ambient_lights
+	current_lightmap_asset_name = _scene_override.lightmap
 	_scene_override = {}
 	_sync_scene_texture_overlays()
 
@@ -7779,11 +7787,7 @@ func _anim_start_pose_for(model_name: String, anim_name: String) -> Dictionary:
 
 func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale: float, preview_position: Vector3, bounds_center: Vector3, mirror_x: bool = false) -> void:
 	var mul_textures = _get_cached_mul_textures(result_data)
-	# Actor ambient uses every BSP light (gengine BSP::CalculateAmbientLightColor),
-	# not just the ones turned into Godot lights below.
-	_ambient_lights.clear()
-	for light_data in lights:
-		_ambient_lights.append({ "pos": light_data["position"], "radius": float(light_data["radius"]), "color": _surface_light_color(mul_textures, int(light_data.get("surface", 0))) })
+	_set_ambient_lights(result_data, lights)
 	var range_multiplier = 1.05 if current_scene_is_interior else 0.65
 	var energy_scale = 3.0 if current_scene_is_interior else 2.0
 	var energy_bias = 1.0 if current_scene_is_interior else 0.6
@@ -7810,6 +7814,15 @@ func _create_scene_lights(result_data: Dictionary, lights: Array, preview_scale:
 		light.shadow_blur = 0.0
 		light.light_specular = 0.0
 		add_child(light)
+
+# Actor ambient uses every BSP light (gengine BSP::CalculateAmbientLightColor),
+# not just the ones turned into Godot lights; colors come from the lightmaps
+# named by current_lightmap_asset_name.
+func _set_ambient_lights(result_data: Dictionary, lights: Array) -> void:
+	var mul_textures = _get_cached_mul_textures(result_data)
+	_ambient_lights.clear()
+	for light_data in lights:
+		_ambient_lights.append({ "pos": light_data["position"], "radius": float(light_data["radius"]), "color": _surface_light_color(mul_textures, int(light_data.get("surface", 0))) })
 
 func _get_cached_mul_textures(result_data: Dictionary) -> Array:
 	# The scene's lightmaps are <scene asset>.MUL, e.g. R25_A.MUL (not just any .MUL).

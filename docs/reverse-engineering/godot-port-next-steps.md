@@ -524,6 +524,12 @@ runtime, so a Sheep compiler was the prerequisite.
     the BINOCS.SHP actor on the tower; zoom out and exit restore the scene and play
     GabPutBinoc.
   - Tested: `tests/test_binocs.gd` — 24 checks, 0 failures.
+  - Actor ambient follows the override BSP (2026-12-05; gengine `Scene::GetBSP` returns
+    `mOverrideBSP`, used by `ApplyAmbientLightColorToActors`). `_override_scene_asset` swaps
+    `_ambient_lights` to the override's BSP lights (colors from `<asset>.MUL`) and
+    `_clear_scene_override` restores them. Before this, Mosely/Buthane seen at LHM from
+    CD1 104P were outside every CD1 light, so their ambient was black. Now they get
+    (1,1,1), the same as when LHM is loaded directly.
 - [x] Fingerprint kit: `scripts/fingerprint_screen.gd` (`GK3FingerprintScreen`,
   gengine FingerprintScreen); Sheep ShowFingerprintInterface(noun).
   - Layout: FP_BASE with the brush, dust, tape and card areas on the left and the
