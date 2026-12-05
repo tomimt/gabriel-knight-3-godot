@@ -159,6 +159,7 @@ var _fidgets_by_model = {}       # model key -> GK3FidgetController
 var _gas_cache = {}
 # BSP objects + props/actors of the current scene (visibility, picking, collision).
 var scene_objects: GK3SceneObjects = null
+var skybox_mask := GK3SkyboxMask.new()   # skybox hit-test masks (see _pick_scene_object)
 # The scene's puzzle class (SIF custom=; GK3CustomScene) and its kind.
 var custom_scene: GK3CustomScene = null
 var soundtracks: GK3SoundtrackPlayer = null
@@ -473,7 +474,12 @@ func _pick_scene_object(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary
 		# Small tolerance: a visible object is both the solid hit and the pick.
 		max_t = (solid_hit.position - ray_origin).dot(ray) / ray.length_squared() + 0.01
 	var to_world = bsp_node.global_transform.affine_inverse()
-	return scene_objects.pick(to_world * ray_origin, to_world.basis * ray, max_t)
+	var picked = scene_objects.pick(to_world * ray_origin, to_world.basis * ray, max_t)
+	# gengine Scene::Raycast: only a ray that hits nothing else reaches the
+	# skybox, whose mask pixel names a SIF "skybox_<index>" hit test.
+	if picked.is_empty() and solid_hit.is_empty() and scene_objects.has_sky_hit_tests() and not skybox_mask.is_empty() 			and _scene_object_name_under_ray(ray_origin, ray) == "":
+		picked = scene_objects.pick_sky(skybox_mask.palette_index(ray))
+	return picked
 
 # Name of the visible BSP object under a preview-space ray ("" if none).
 func _scene_object_name_under_ray(ray_origin: Vector3, ray: Vector3) -> String:
@@ -1882,6 +1888,7 @@ func _override_scene_asset(scene_asset_name: String) -> bool:
 	# Props/actors stay pickable; the scene's hit tests stay enabled in the new BSP
 	# (gengine: e.g. CEM on day 1, 6 PM is a variant of the same scene).
 	objects._boxes = original._boxes
+	objects._sky = original._sky
 	for id in original._states:
 		var state: Dictionary = original._states[id]
 		var key = str(state.get("name", "")).to_lower()
@@ -7869,6 +7876,7 @@ func _surface_light_color(mul_textures: Array, surface_index: int) -> Color:
 	return color
 
 func _show_scene_skybox(result_data: Dictionary, report: Label, scene_asset_name: String = "") -> void:
+	skybox_mask = GK3SkyboxMask.new()
 	var resolved_scene_asset = scene_asset_name
 	if resolved_scene_asset == "":
 		resolved_scene_asset = _resolve_scene_asset_name(result_data, current_scene_key)
@@ -7908,6 +7916,12 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary, az
 		if key == "up" or key == "down":
 			image = _rotate_image_counterclockwise(image)
 		textures[face_keys[key]] = ImageTexture.create_from_image(image)
+		# gengine Skybox: an optional "<face>_MASK" palettized bitmap for hit tests.
+		var mask_name = _resolve_texture_asset_name(result_data, face_texture_name + "_MASK")
+		if mask_name != "":
+			var mask = GK3SkyboxMask.decode_bmp8_indices(asset_loader.read_asset(result_data, mask_name))
+			if not mask.is_empty():
+				skybox_mask.faces[face_keys[key]] = GK3SkyboxMask.rotate_counterclockwise(mask) if key == "up" or key == "down" else mask
 	if textures.is_empty():
 		return 0
 	var fallback: Texture2D = textures.values()[0]
@@ -7917,6 +7931,8 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary, az
 		material.set_shader_parameter(face_keys[key], textures.get(face_keys[key], fallback))
 	material.set_shader_parameter("azimuth", deg_to_rad(azimuth_degrees))
 	material.set_shader_parameter("flip_x", -1.0 if FLIP_SCENE_GEOMETRY_X else 1.0)
+	skybox_mask.azimuth = deg_to_rad(azimuth_degrees)
+	skybox_mask.flip_x = -1.0 if FLIP_SCENE_GEOMETRY_X else 1.0
 	var sky = Sky.new()
 	sky.sky_material = material
 	var environment = world_environment.environment

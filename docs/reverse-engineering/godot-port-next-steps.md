@@ -857,6 +857,25 @@ runtime, so a Sheep compiler was the prerequisite.
   - Verified in RC1: the panorama is continuous through a full turn and at steep
     pitch (no seams). Tested: `tests/test_scene_asset.gd` 10 checks.
 
+- [x] Skybox hit tests (2026-12-05) — the binoculars at the CD1 lookout couldn't be
+  used: ORANGE_ROCK, MT_CARDOU, RLC_IN_PAN and VIEW_OF_LHOMME_MORE (CD1_ALL.NVC
+  `<noun>, BINOCULARS -> cd1_all UseBinocs$`) are SIF models `skybox_254/255/253/252`,
+  `type=hittest`, with no BSP object, so they were never clickable.
+  - gengine `Scene::CreateSceneModel`: a `skybox_<n>` hit test maps palette index n to
+    its noun. `Scene::Raycast`: a ray that hits nothing else reads the skybox
+    (`Skybox::Raycast`): the face's optional `<face texture>_MASK` bitmap (8-bit,
+    palettized) gives the palette index at the hit pixel.
+  - `scripts/skybox_mask.gd` (`GK3SkyboxMask`) decodes the masks and uses the same face/UV
+    mapping as `gk3_skybox.gdshader` (azimuth, X flip, up/down turned). `GK3SceneObjects`
+    keeps the sky hit tests (`pick_sky`; Show/HideModel toggle them; SetScene keeps
+    them); `interpreter._pick_scene_object` falls back to them, so clicks and hover both see them.
+  - Masks ship for CD1, RLC, CSE, MCF and MCB.
+  - Verified at CD1 102P/104P/106P: the picked yaw ranges match the SIF look positions
+    (MT_CARDOU 28–60° / LOOK_CARDOU 31°, ORANGE_ROCK 77–83° / LOOK_PL3 85°,
+    LHM 113–124° / LOOK_CSDLHM 112°, RLC 175–189° / LOOK_RLC 180°); BINOCULARS on
+    ORANGE_ROCK opens the binocular view. Not yet checked against GK3.exe.
+  - Tested: `tests/test_skybox_mask.gd` — 25 checks, 0 failures.
+
 - [x] STEXTURES overlays follow Show/HideSceneModel (2026-12-03):
   - R25 WINDOW OPEN (`R25_ALL.SHP` Window_Open$) hides R25BACKGROUND, the painted
     outside wall seen through the window. Then it cuts to `Look_out_window`, a

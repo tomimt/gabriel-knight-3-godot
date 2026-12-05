@@ -6,6 +6,8 @@ class_name GK3SceneObjects
 # models and Sheep give them (gengine Scene::CreateSceneModel, BSPActor):
 #   type=scene    visible + clickable BSP object (noun/verb), "hidden" = neither
 #   type=HitTest  never drawn; clickable unless "hidden"
+#   skybox_<n>    a HitTest on the skybox: palette index n of the face masks
+#                 (gengine Scene::CreateSceneModel mSkyboxHitTests; GK3SkyboxMask)
 #   props/actors  their own meshes (registered by the interpreter as boxes for picking)
 # All positions here are GK3 world space (the BSP's own coordinates).
 
@@ -25,6 +27,7 @@ var _tri_surfaces := {}         # object id -> PackedInt32Array (mesh surface pe
 var surface_image := Callable()
 var _surface_images := {}
 var _boxes := {}                # lower name -> { node, aabb (world), noun, verb, visible }
+var _sky := {}                  # palette index -> { name, noun, verb, interactive }
 var _mask_image: Image
 var _undrawn := {}              # object id -> true (drawn by an overlay instead)
 var mask_texture: ImageTexture
@@ -43,6 +46,7 @@ func setup(mesh: ArrayMesh, names: PackedStringArray) -> void:
 	_tri_surfaces.clear()
 	_surface_images.clear()
 	_boxes.clear()
+	_sky.clear()
 	_undrawn.clear()
 	for s in mesh.get_surface_count():
 		var arrays := mesh.surface_get_arrays(s)
@@ -117,9 +121,14 @@ func apply_sif_models(models: Array) -> void:
 		if type != TYPE_SCENE and type != TYPE_HITTEST:
 			continue
 		var name := str(model.get("model", "")).to_lower()
+		var hidden: bool = model.get("hidden", false)
+		if type == TYPE_HITTEST and name.begins_with("skybox_"):
+			# gengine: the palette index is the name after "skybox_" (StringUtil::ToInt).
+			_sky[name.substr(7).to_int() & 0xff] = { "name": name, "noun": str(model.get("noun", "")),
+				"verb": str(model.get("verb", "")), "interactive": not hidden }
+			continue
 		if not _index_by_name.has(name):
 			continue
-		var hidden: bool = model.get("hidden", false)
 		_states[_index_by_name[name]] = {
 			"name": object_names[_index_by_name[name]],
 			"noun": str(model.get("noun", "")),
@@ -130,6 +139,17 @@ func apply_sif_models(models: Array) -> void:
 			"interactive": not hidden,
 		}
 	_update_mask()
+
+# The skybox hit test for a mask palette index, as a pick result
+# ({ name, noun, verb, t = INF }), or {} (index 0, unknown or hidden).
+func pick_sky(palette_index: int) -> Dictionary:
+	var sky: Dictionary = _sky.get(palette_index, {})
+	if palette_index <= 0 or sky.is_empty() or not sky.interactive or str(sky.noun).is_empty():
+		return {}
+	return { "name": sky.name, "noun": sky.noun, "verb": sky.verb, "t": INF }
+
+func has_sky_hit_tests() -> bool:
+	return not _sky.is_empty()
 
 func get_state(name: String) -> Dictionary:
 	var id: int = _index_by_name.get(name.to_lower(), -1)
@@ -145,6 +165,9 @@ func is_visible(name: String) -> bool:
 # mask bit (and clickability, except hit tests); props/actors toggle their node.
 func set_model_visible(name: String, visible: bool) -> bool:
 	var key := name.to_lower()
+	if key.begins_with("skybox_") and _sky.has(key.substr(7).to_int() & 0xff):
+		_sky[key.substr(7).to_int() & 0xff].interactive = visible   # never drawn, like other hit tests
+		return true
 	if _boxes.has(key):
 		_boxes[key].visible = visible
 		var node: Node3D = _boxes[key].node
