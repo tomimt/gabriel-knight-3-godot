@@ -187,6 +187,29 @@ func set_model_visible(name: String, visible: bool) -> bool:
 	_update_mask()
 	return true
 
+# Takes over the scene's object states for an override BSP (Sheep SetScene,
+# binoculars; gengine Scene::OverrideSceneAsset). Props/actors and skybox hit
+# tests stay as they are. BSP objects match by name: gengine Scene::Raycast hits
+# the override BSP and maps the hit name to the scene's BSPActors, so a SIF
+# scene model keeps its noun, verb and interactivity (GRI303P: the light switch
+# swaps in gri_b, and the car, doors and crates stay clickable). Hit tests stay
+# hit tests (OverrideSceneAsset re-enables them, undrawn). Everything else is
+# drawn: a freshly loaded BSP has every surface visible.
+func adopt_states(original: GK3SceneObjects) -> void:
+	_boxes = original._boxes
+	_sky = original._sky
+	for id: int in original._states:
+		var state: Dictionary = original._states[id]
+		var key := str(state.get("name", "")).to_lower()
+		if not _index_by_name.has(key):
+			continue
+		var copy := state.duplicate()
+		copy.name = object_names[_index_by_name[key]]
+		if str(state.get("type", "")) != TYPE_HITTEST:
+			copy.visible = true
+		_states[_index_by_name[key]] = copy
+	_update_mask()
+
 func set_hit_test_enabled(name: String, enabled: bool) -> void:
 	var id: int = _index_by_name.get(name.to_lower(), -1)
 	if id >= 0 and _states.has(id):
@@ -242,6 +265,35 @@ func solid_faces() -> PackedVector3Array:
 		faces.append_array(_triangles[id])
 	return faces
 
+# True when a world-space ray meets the triangle's front side. gengine
+# BSP::RaycastPolygon only counts front-side hits (a click from a camera behind a
+# wall goes through the wall's unrendered back). The BSP triangles here wind the
+# other way from gengine's (a floor seen from above has (b - a) x (c - a)
+# pointing down), so front-facing means a positive dot with the ray.
+static func faces_ray(a: Vector3, b: Vector3, c: Vector3, direction: Vector3) -> bool:
+	return (b - a).cross(c - a).dot(direction) > 0.0
+
+# Nearest front-facing hit on solid BSP geometry (what solid_faces() returns)
+# along a world-space ray, as the ray parameter t; INF if none nearer than
+# max_t. This is the click occluder: the physics collision shape is
+# double-sided for walking.
+func solid_hit_t(origin: Vector3, direction: Vector3, max_t := INF) -> float:
+	var best_t := max_t
+	for id: int in _triangles:
+		var state: Dictionary = _states.get(id, {})
+		if not state.is_empty() and (state.type == TYPE_HITTEST or not state.visible):
+			continue
+		var tris: PackedVector3Array = _triangles[id]
+		for i in range(0, tris.size() - 2, 3):
+			if not faces_ray(tris[i], tris[i + 1], tris[i + 2], direction):
+				continue
+			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
+			if hit != null:
+				var t: float = ((hit as Vector3) - origin).dot(direction) / direction.length_squared()
+				if t > 0.0 and t < best_t:
+					best_t = t
+	return best_t if best_t < max_t else INF
+
 # Name of the nearest hit-testable BSP object along a world-space ray, noun or
 # not (GK3.exe click hooks see the hit object's name, e.g. TE1's "te1tilefloor").
 # With include_boxes, visible props/actors count too (TE5's te5sq squares are
@@ -271,6 +323,8 @@ func pick_any(origin: Vector3, direction: Vector3, max_t := INF, include_boxes :
 		var tris: PackedVector3Array = _triangles[id]
 		var hit_test := str(state.get("type", "")) == TYPE_HITTEST
 		for i in range(0, tris.size() - 2, 3):
+			if not faces_ray(tris[i], tris[i + 1], tris[i + 2], direction):
+				continue
 			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
 			if hit != null:
 				var t: float = (hit - origin).dot(direction) / direction.length_squared()
@@ -292,7 +346,9 @@ func pick(origin: Vector3, direction: Vector3, max_t := INF) -> Dictionary:
 			continue
 		var tris: PackedVector3Array = _triangles[id]
 		var hit_test := str(state.type) == TYPE_HITTEST
-		for i in range(0, tris.size(), 3):
+		for i in range(0, tris.size() - 2, 3):
+			if not faces_ray(tris[i], tris[i + 1], tris[i + 2], direction):
+				continue
 			var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, tris[i], tris[i + 1], tris[i + 2])
 			if hit != null:
 				var t: float = (hit - origin).dot(direction) / direction.length_squared()

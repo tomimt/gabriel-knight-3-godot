@@ -658,6 +658,23 @@ Ported in `scripts/cursor_hover.gd`.
     `FUN_00500e7d`. If neither handles it, the default cursor.
   - Every path except "handled by `FUN_00500e7d`" clears +0x88 (last noun) and
     +0x8c (toggle).
+- **Scene click** (`FUN_00500642`, the only caller of `FUN_00500bf8`):
+  - A child layer at +0x48 gets it first (vtable +0x70).
+  - Then the same raycast as hover (+0x50 → vtable +0xc4) returns the hit name
+    and a second name.
+  - Then the custom class click hook (vtable +0x110). If that doesn't handle it,
+    `FUN_00500bf8` (noun lookup `FUN_004d90bd`, verb / verb bar).
+- **Scene raycast `FUN_0052a0e2`**:
+  - BSP: `FUN_00548320` → `FUN_00564380`, from the screen point through
+    `FUN_005431a0`, then `FUN_00564440`, the same BSP ray as `FUN_00548350`.
+  - Models: `FUN_0052ba02/26/4a` walk the three object lists (+0xc0, +0xf0, +0x120)
+    with `FUN_0052bbfb`. That adds every object whose model is set (+0x50) and
+    whose +0x54 byte is set, if its screen rect (`FUN_004d6dc0`) contains the
+    mouse. The ego isn't excluded.
+  - `FUN_00547bc0` then ray-tests those models (model vtable +0x38).
+  - The nearer of the BSP and model hits wins (`FUN_004b5bb8` distances).
+  - Port: front-face BSP hits only (gengine `BSP::RaycastPolygon`),
+    `interpreter._click_solid_hit` / `GK3SceneObjects.faces_ray`.
 - **`FUN_00500e7d`**:
   - The name must map to a noun (`FUN_004d90bd`).
   - The object's verb (`FUN_004da433`: +0x18; INSPECT 0x6c becomes INSPECT_UNDO 0x6d
@@ -1320,6 +1337,25 @@ Batches 247-251 (`D:	ools\work\out-248..251.json`, `fn-0x4ea018.txt`,
   SetCameraGlide / IsCameraGlideEnabled. No shipped script calls the first three.
 - Ported in `option_bar.gd`, `hint_rules.gd`, `help_screen.gd` and
   `interpreter.gd` ("Option bar").
+
+### Bitmap font loader (found 2026-12-06)
+
+Batches 259-263 (`D:\tools\work\out-260..263.json`, `fn-0x495908.txt`). The
+"Line Count" string (`0x679e50`) is used only by `FUN_00495908`, the .FON loader.
+- Keys: "Bitmap Name", "Char Extra" (+0x44), "Line Extra" (+0x48), "Line Count"
+  (+0x4c, default 1), "Default Char" (+0x30, then forced to a space).
+- Background pixel: `GetPixel(bitmap, 0, 2)`. Line height:
+  bitmap height / Line Count. Line y advances by that each line.
+- Glyph scan: for each line, x = 1 .. width-1 on the line's top row. Every pixel
+  that differs from the background starts a glyph (up to 256). With more than one
+  line, the last start of each line is dropped (it's the line's end marker).
+- Afterwards: width -= 1; glyph height = height / Line Count - 1. Max glyph width
+  is the widest gap between starts. This matches gengine `Font::Load`.
+- Consequence: a bitmap whose lines aren't height / Line Count apart loses glyphs
+  in the original too. F_TIMES_R_I_12 (Sidney's italic Times, 491x51, Line
+  Count=3) has its marker rows at 0, 16 and 32. Row 17 is empty, so its second
+  line gets no glyphs. The port fixes this as a shipped-data bug
+  (`GK3DataFixups.font_line_height`).
 
 ## Raw evidence files
 

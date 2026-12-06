@@ -37,6 +37,54 @@ const _TEXT_FIXES := {
 	],
 }
 
+# ---- NVC [LOGIC] case conditions ----
+# file (upper case) -> case name (upper case) -> { condition: the shipped text,
+# replacement }. Matched like SIF conditions (whitespace and case ignored).
+#
+# MS3_ALL.NVC LOOKED_UP_ASMODEUS_ON_SIDNEY: a copy of NOT_LOOKED_UP_ASMODEUS
+# (`!GetFlag("Asmodeus")`). Before Grace looks Asmodeus up on Sidney, both
+# match and the alphabetical tie-break plays the "after" line ("That's Asmodeus,
+# demon guardian of lost treasure"). After it, neither matches, so Gabriel's
+# ego-less SEEN/NOT_SEEN_DEVIL_IN_CHURCH lines play in Grace's voice slot
+# ("It's an angel holdin' a devil in chains"). The fix drops the `!`.
+const _NVC_LOGIC_FIXES := {
+	"MS3_ALL.NVC": {
+		"LOOKED_UP_ASMODEUS_ON_SIDNEY": {
+			"condition": "{!GetFlag(\"Asmodeus\") && IsCurrentEgo(\"GRACE\")}",
+			"replacement": "{GetFlag(\"Asmodeus\") && IsCurrentEgo(\"GRACE\")}",
+		},
+	},
+}
+
+# The condition to compile for an NVC [LOGIC] case.
+static func fix_nvc_logic(nvc_name: String, case_name: String, condition: String) -> String:
+	var fix: Dictionary = _NVC_LOGIC_FIXES.get(nvc_name.get_file().to_upper(), {}).get(case_name.to_upper(), {})
+	if not fix.is_empty() and _squash(fix.condition) == _squash(condition):
+		return fix.replacement
+	return condition
+
+# ---- Font bitmap line heights ----
+# bitmap name (upper case) -> { size: the shipped bitmap's size, line_height }.
+# The loader steps lines by bitmap height / Line Count (GK3.exe FUN_00495908,
+# gengine Font::Load) and reads each line's glyph markers from that row.
+#
+# F_TIMES_R_I_12 (F_TIMES_I.FON, Sidney's italic Times): the bitmap is 491x51
+# with Line Count=3, but its lines are 16 rows apart (markers on rows 0, 16
+# and 32; rows 48-50 are empty padding). At 51/3 = 17, row 17 has no markers,
+# so the punctuation line and most accented letters get no glyphs
+# (74 of 181), and the next lookups are taken from the wrong line.
+const _FONT_LINE_HEIGHTS := {
+	"F_TIMES_R_I_12": { "size": Vector2i(491, 51), "line_height": 16 },
+}
+
+# The line height for a font bitmap: the fixup when the name and size match
+# the shipped bitmap, else `default_height`.
+static func font_line_height(bitmap_name: String, image_size: Vector2i, default_height: int) -> int:
+	var fix: Dictionary = _FONT_LINE_HEIGHTS.get(bitmap_name.get_basename().to_upper(), {})
+	if fix.is_empty() or fix.size != image_size:
+		return default_height
+	return int(fix.line_height)
+
 static func _squash(text: String) -> String:
 	return text.replace(" ", "").replace("\t", "").to_lower()
 

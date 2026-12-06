@@ -547,7 +547,7 @@ func parse_nvc(text: String, nvc_name: String) -> Dictionary:
 			if eq < 0:
 				continue
 			var case_name := line.substr(0, eq).strip_edges()
-			var condition := _repair_braces(line.substr(eq + 1).strip_edges())
+			var condition := GK3DataFixups.fix_nvc_logic(nvc_name, case_name, _repair_braces(line.substr(eq + 1).strip_edges()))
 			var script := compiler.compile_condition(condition, "%s [LOGIC] %s" % [nvc_name, case_name])
 			if script == null:
 				push_warning("GK3ActionManager: %s" % "; ".join(compiler.errors))

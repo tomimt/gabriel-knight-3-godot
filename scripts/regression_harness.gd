@@ -28,6 +28,7 @@ class_name GK3RegressionHarness
 #   expect item <actor> <item> <true|false>
 #   expect location <code> / expect timeblock <code> / expect ego <actor>
 #   expect action <noun> <verb> <true|false>   an action is available
+#   expect case <noun> <verb> <case>    the case the action would run now
 #   expect chats <noun> <n>             chat count
 
 const STEP := 0.1                # simulated seconds per settle step
@@ -203,6 +204,9 @@ func check_expectation(words: PackedStringArray) -> String:
 			return _compare(progress.get_ego().to_upper(), args[0].to_upper())
 		"action":
 			return _compare(scene_logic.actions.has_action(args[0], args[1]), want_bool)
+		"case":
+			var chosen: Dictionary = scene_logic.actions.get_highest_priority_action(args[0], args[1])
+			return _compare(str(chosen.get("case", "<none>")).to_upper(), args[2].to_upper())
 	return "unknown expectation '%s'" % kind
 
 static func _compare(actual: Variant, expected: Variant) -> String:

@@ -247,6 +247,13 @@ static func has_asset_extension(asset_name: String) -> bool:
 	var last := asset_name.length() - 1
 	return last > 3 and asset_name[last - 3] == "."
 
+# The asset a sound name refers to. Audio is typed by .WAV (gengine GEngine.cpp
+# assetNameResolver.AddTypeExtension<Audio>(".WAV")), so a bare name means
+# <name>.WAV. It must not go through find_asset's extension guessing: "TE4Fire"
+# would find TE4FIRE.GAS before TE4Fire.WAV.
+static func sound_asset_name(sound_name: String) -> String:
+	return sound_name if has_asset_extension(sound_name) else sound_name + ".WAV"
+
 func find_asset(game_data: Dictionary, asset_name: String) -> Dictionary:
 	var wanted = asset_name.to_lower()
 	var archives = game_data.get("brn", {})

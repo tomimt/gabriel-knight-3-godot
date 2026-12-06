@@ -436,10 +436,7 @@ func _handle_scene_left_click() -> void:
 	var mouse_pos = get_viewport().get_mouse_position()
 	var ray_origin = camera.project_ray_origin(mouse_pos)
 	var ray_end = ray_origin + camera.project_ray_normal(mouse_pos) * 200.0
-	var query = PhysicsRayQueryParameters3D.create(ray_origin, ray_end)
-	query.collision_mask = 1
-	query.exclude = [player_body.get_rid()]
-	var result = space_state.intersect_ray(query)
+	var result = _click_solid_hit(ray_origin, ray_end - ray_origin)
 	# No scene interaction while an action plays (gengine GameCamera::CanInteract).
 	if scene_logic != null and scene_logic.is_ready() and scene_logic.actions.is_action_playing():
 		if game_hud != null:
@@ -458,21 +455,96 @@ func _handle_scene_left_click() -> void:
 		print("Picked %s (noun %s, verb %s)" % [picked.name, picked.noun, picked.verb])
 		_interact_with_object(str(picked.noun), str(picked.verb), str(picked.name))
 		return
-	if result.is_empty():
+	var floor_target: Variant = _floor_click_target(ray_origin, ray_end - ray_origin, result)
+	if floor_target == null:
 		return
-	var target: Vector3 = result.get("position", Vector3.ZERO)
-	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(target))
+	print("[MovementDebug] Click-to-move target=%s" % _format_vec3(floor_target))
 	# A plain walk replaces any pending approach (its action no longer runs).
 	# gengine Scene::Interact: walk to the nearest walkable spot on the boundary.
-	var bsp_node = get_node_or_null("BSPPreview") as Node3D
-	if bsp_node != null:
-		var world_target = bsp_node.transform.affine_inverse() * target
+	if get_node_or_null("BSPPreview") != null:
+		var world_target: Vector3 = floor_target
 		if walker_boundary != null:
 			world_target = walker_boundary.find_nearest_walkable_position(world_target)
 		_walk_ego(world_target)
 	else:
 		player_body.collide = true
-		player_body.walk_to(target)
+		player_body.walk_to(floor_target)
+
+# First solid thing a click/hover ray (preview space, `ray` is the full segment)
+# meets: { position } in preview space, or {}. The BSP part only counts front
+# faces (gengine BSP::RaycastPolygon; GK3.exe's scene raycast FUN_0052a0e2 →
+# FUN_00548320 is the same BSP ray), because the physics shape is double-sided
+# for walking: TE6's fight cameras sit behind te6_walls, whose unrendered back
+# faces swallowed every click, so Gabriel only said "I don't have time for that
+# now!" instead of retreating (GK3HolyScene.on_click). Other colliders on layer
+# 1 still come from physics.
+func _click_solid_hit(ray_origin: Vector3, ray: Vector3) -> Dictionary:
+	var space_state = get_world_3d().direct_space_state
+	if space_state == null:
+		return {}
+	var query = PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray)
+	query.collision_mask = 1
+	var exclude: Array[RID] = []
+	if player_body != null and is_instance_valid(player_body):
+		exclude.append(player_body.get_rid())
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	var collision = get_node_or_null("BSPPreview/BSPCollision") as CollisionObject3D
+	if bsp_node == null or collision == null or scene_objects == null:
+		query.exclude = exclude
+		return space_state.intersect_ray(query)
+	exclude.append(collision.get_rid())
+	query.exclude = exclude
+	var hit: Dictionary = space_state.intersect_ray(query)
+	var best_t := INF
+	if not hit.is_empty():
+		best_t = ((hit.position as Vector3) - ray_origin).dot(ray) / ray.length_squared()
+	var to_world: Transform3D = bsp_node.global_transform.affine_inverse()
+	var bsp_t: float = scene_objects.solid_hit_t(to_world * ray_origin, to_world.basis * ray, minf(best_t, 1.0))
+	if bsp_t < best_t:
+		return { "position": ray_origin + ray * bsp_t }
+	return hit
+
+# Where a click that picked nothing walks to (GK3 world space), or null for no
+# walk. gengine Scene::Interact walks only when the nearest BSP hit
+# (BSP::RaycastNearest with forWalk) belongs to the SIF floor model; the floor
+# model's surfaces are hit even when it is hidden (BSP::SetFloorObjectName flags
+# them walkHitTest). Any other surface swallows the click: TE3's floor model
+# te3_floor02 is only the altar top, so clicking the pit floor or a wall walked
+# Gabriel off the entry ledge into the air, and clicking the stone door
+# (te3_stonedoor, no noun) walked him through it. Without a floor model, any
+# solid surface walks, as before.
+func _floor_click_target(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary) -> Variant:
+	var bsp_node = get_node_or_null("BSPPreview") as Node3D
+	if bsp_node == null:
+		return null if solid_hit.is_empty() else solid_hit.position
+	var to_world: Transform3D = bsp_node.global_transform.affine_inverse()
+	if not _has_floor_model():
+		return null if solid_hit.is_empty() else to_world * solid_hit.position
+	var origin: Vector3 = to_world * ray_origin
+	var direction: Vector3 = to_world.basis * ray
+	var solid_t := INF
+	if not solid_hit.is_empty():
+		solid_t = (solid_hit.position - ray_origin).dot(ray) / ray.length_squared()
+	var best_t := INF
+	var faces := scene_floor_faces
+	for i in range(0, faces.size() - 2, 3):
+		if not GK3SceneObjects.faces_ray(faces[i], faces[i + 1], faces[i + 2], direction):
+			continue
+		var hit: Variant = Geometry3D.ray_intersects_triangle(origin, direction, faces[i], faces[i + 1], faces[i + 2])
+		if hit != null:
+			var t: float = ((hit as Vector3) - origin).dot(direction) / direction.length_squared()
+			if t > 0.0 and t < best_t:
+				best_t = t
+	# Same tolerance as _pick_scene_object: the visible floor is also the solid hit.
+	if best_t == INF or best_t > solid_t + 0.01:
+		return null
+	return origin + direction * best_t
+
+func _has_floor_model() -> bool:
+	if scene_floor_model == "" or scene_objects == null:
+		return false
+	var id = int(scene_objects._index_by_name.get(scene_floor_model.to_lower(), -1))
+	return id >= 0 and scene_objects._triangles.has(id)
 
 # Ray (preview space, parametric over `ray`) -> nearest clickable scene object,
 # not hidden behind the first solid hit. GK3SceneObjects works in world space.
@@ -490,7 +562,35 @@ func _pick_scene_object(ray_origin: Vector3, ray: Vector3, solid_hit: Dictionary
 	# skybox, whose mask pixel names a SIF "skybox_<index>" hit test.
 	if picked.is_empty() and solid_hit.is_empty() and scene_objects.has_sky_hit_tests() and not skybox_mask.is_empty() 			and _scene_object_name_under_ray(ray_origin, ray) == "":
 		picked = scene_objects.pick_sky(skybox_mask.palette_index(ray))
-	return picked
+	# The ego is clickable too: gengine's GameCamera raycast (Scene::Raycast with
+	# no ignore list) includes every actor, so an inventory item can be used on
+	# Gabriel/Grace (LER307A.NVC GRACE/COORDINATE_FIXING_DEVICE: the GPS).
+	var ego_hit := _pick_ego(ray_origin, ray, float(picked.get("t", max_t)))
+	return ego_hit if not ego_hit.is_empty() else picked
+
+# The ego's mesh under a preview-space ray, nearer than max_t (the same ray
+# parameter scene_objects.pick uses: the BSP transform is affine, so t carries
+# over). {} if it isn't hit.
+func _pick_ego(ray_origin: Vector3, ray: Vector3, max_t: float) -> Dictionary:
+	if player_body == null or not is_instance_valid(player_body) or not player_body.is_visible_in_tree() or ego_noun == "":
+		return {}
+	var body_mesh := player_body.get_node_or_null("Body") as MeshInstance3D
+	if body_mesh == null or body_mesh.mesh == null:
+		return {}
+	var xform := body_mesh.global_transform
+	if (xform * body_mesh.get_aabb()).intersects_ray(ray_origin, ray) == null:
+		return {}
+	var faces := body_mesh.mesh.get_faces()
+	var best_t := max_t
+	for i in range(0, faces.size(), 3):
+		var hit: Variant = Geometry3D.ray_intersects_triangle(ray_origin, ray, xform * faces[i], xform * faces[i + 1], xform * faces[i + 2])
+		if hit != null:
+			var t: float = ((hit as Vector3) - ray_origin).dot(ray) / ray.length_squared()
+			if t > 0.0 and t < best_t:
+				best_t = t
+	if best_t >= max_t:
+		return {}
+	return { "name": ego_model_name, "noun": ego_noun, "verb": "", "t": best_t }
 
 # Name of the visible BSP object under a preview-space ray ("" if none).
 func _scene_object_name_under_ray(ray_origin: Vector3, ray: Vector3) -> String:
@@ -526,7 +626,7 @@ func _set_debug_overlay_visible(visible: bool) -> void:
 # CameraBoundaryBlock/UnblockModel (a scene model becomes a camera obstacle).
 
 const CAMERA_COLLIDER_RADIUS = 16.0   # world units (gengine kCameraColliderRadius)
-const CAMERA_NEAR_WORLD = 12.0        # world units, GK3's near clip plane (gengine Camera.h)
+const CAMERA_NEAR_WORLD = 8.0         # world units, near clip plane (gengine Camera.h mNearClipPlane)
 const CAMERA_BOUNDS_LAYER = 8         # physics layer bit for bounds/block bodies
 
 func _load_camera_bounds(general_info: Dictionary, timeblock_info: Dictionary) -> void:
@@ -822,6 +922,10 @@ func _apply_graphics_settings() -> void:
 			var material = bsp.get_surface_override_material(i) as ShaderMaterial
 			if material != null and material.shader != shader and not material.get_meta("translucent", false):
 				material.shader = shader
+		# STEXTURES overlays (_on_scene_texture) stay on the unlit shader.
+		for child in bsp.get_children():
+			if child is MeshInstance3D and child.has_meta("stex_object"):
+				child.layers = LAYER_BSP
 	# Characters on their own layer; scene lights and the sun never touch the BSP.
 	for mesh in _character_meshes():
 		mesh.layers = LAYER_ACTORS
@@ -1840,8 +1944,12 @@ func _show_first_bsp(result_data: Dictionary, report: Label, scene_name: String 
 	if camera:
 		camera.position = Vector3(0, 0, 10)
 		camera.look_at(Vector3.ZERO, Vector3.UP)
-		# GK3's near clip plane, 12 world units (gengine Camera.h: "GK3 seems to
-		# use 12.0f/24000.0f"). A fixed 0.01 preview units (~0.5 world units)
+		# Near clip plane, 8 world units (gengine Camera.h mNearClipPlane; its
+		# comment guesses GK3 uses 12, "but 12.0f doesn't look great"). The shipped
+		# data needs less than 12: LER307A's inspect camera for the cave note
+		# (lernote) is 8.6-9 units from it, and at 12 the note and the cave wall
+		# behind it were clipped away, showing the outdoors through the wall.
+		# A fixed 0.01 preview units (~0.5 world units)
 		# spent the depth buffer's precision near the lens: almost coplanar
 		# surfaces z-fought (R27's stationery sheets on the desk). The player
 		# camera keeps 16 units (kCameraColliderRadius) from the camera bounds,
@@ -1960,16 +2068,10 @@ func _override_scene_asset(scene_asset_name: String, floor_model := "") -> bool:
 	var objects = GK3SceneObjects.new()
 	objects.setup(mesh, bundle.get("object_names", PackedStringArray()))
 	objects.surface_image = _surface_image_lookup(current_result_data, bundle)
-	# Props/actors stay pickable; the scene's hit tests stay enabled in the new BSP
-	# (gengine: e.g. CEM on day 1, 6 PM is a variant of the same scene).
-	objects._boxes = original._boxes
-	objects._sky = original._sky
-	for id in original._states:
-		var state: Dictionary = original._states[id]
-		var key = str(state.get("name", "")).to_lower()
-		if str(state.get("type", "")) == GK3SceneObjects.TYPE_HITTEST and objects._index_by_name.has(key):
-			objects._states[objects._index_by_name[key]] = state.duplicate()
-	objects._update_mask()
+	# Props/actors, scene models and hit tests stay pickable in the new BSP by
+	# name (gengine: e.g. CEM on day 1, 6 PM, or GRI's lit gri_b, is a variant of
+	# the same scene).
+	objects.adopt_states(original)
 	var built = _build_bsp_materials(current_result_data, bundle, objects)
 	instance.mesh = mesh
 	for i in built.materials.size():
@@ -3686,11 +3788,9 @@ func _sound_stream(sound_name: String) -> AudioStream:
 	if _sound_streams.has(key):
 		return _sound_streams[key]
 	var stream: AudioStream = null
-	for candidate in [sound_name, sound_name + ".WAV"]:
-		if asset_loader.find_asset(current_result_data, candidate).is_empty():
-			continue
+	var candidate: String = asset_loader.sound_asset_name(sound_name)
+	if not asset_loader.find_asset(current_result_data, candidate).is_empty():
 		stream = asset_loader.decode_audio_stream(asset_loader.read_asset(current_result_data, candidate), candidate)
-		break
 	if stream == null:
 		push_warning("Sound %s not found or not decodable" % sound_name)
 	_sound_streams[key] = stream
@@ -4047,6 +4147,12 @@ func _on_scene_texture(_scene: String, model_name: String, texture_name: String)
 	var overlay_name = "STex_" + model_name.to_lower()
 	var old = bsp.get_node_or_null(overlay_name)
 	if old != null:
+		# Out of the tree now, not at frame end: a node added under the same name
+		# while the old one is still a child gets renamed (@MeshInstance3D@N), so
+		# it's never found again and keeps drawing over later swaps. TE1 calls
+		# clearTiles twice in one frame (Restart$, SceneEnterDialogue$), which left
+		# unlit sword overlays covering the lit ones from LightTiles$ ("reset").
+		bsp.remove_child(old)
 		old.queue_free()
 	var verts = PackedVector3Array()
 	var uvs = PackedVector2Array()
@@ -4082,6 +4188,13 @@ func _on_scene_texture(_scene: String, model_name: String, texture_name: String)
 	var material: Material
 	if template is ShaderMaterial:
 		material = template.duplicate()
+		# Always the unlit lightmapped shader (the original's look). The modern
+		# shadows variant emits only (1 - shadow_strength) and relies on the
+		# CharacterShadowLight/Mask passes to add the rest; on an overlay coplanar
+		# with its masked BSP object those passes don't cancel (shadow acne, or a
+		# dark layer: TE1's lit sword tiles). Character shadows skip overlays.
+		if material.shader == LIGHTMAPPED_SHADOWED_SHADER:
+			material.shader = LIGHTMAPPED_SHADER
 		material.set_shader_parameter("albedo_texture", texture)
 		material.set_shader_parameter("has_albedo_texture", true)
 		material.set_shader_parameter("use_object_mask", false)
@@ -4095,6 +4208,9 @@ func _on_scene_texture(_scene: String, model_name: String, texture_name: String)
 	overlay.name = overlay_name
 	overlay.mesh = mesh
 	overlay.material_override = material
+	# The BSP's layer, so scene lights (culled off LAYER_BSP) leave it alone too.
+	overlay.layers = bsp.layers
+	overlay.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	overlay.set_meta("stex_object", model_name.to_lower())
 	bsp.add_child(overlay)
 	scene_objects.set_object_drawn(model_name, false)
@@ -6177,14 +6293,7 @@ func _update_hover_cursor(delta: float) -> void:
 	_hover_timer = 0.1
 	var ray_origin = camera.project_ray_origin(mouse)
 	var ray = camera.project_ray_normal(mouse) * 200.0
-	var solid_hit = {}
-	var space_state = get_world_3d().direct_space_state
-	if space_state != null:
-		var query = PhysicsRayQueryParameters3D.create(ray_origin, ray_origin + ray)
-		query.collision_mask = 1
-		if player_body != null and is_instance_valid(player_body):
-			query.exclude = [player_body.get_rid()]
-		solid_hit = space_state.intersect_ray(query)
+	var solid_hit := _click_solid_hit(ray_origin, ray)
 	var picked = _pick_scene_object(ray_origin, ray, solid_hit)
 	var object_name = str(picked.name) if not picked.is_empty() else _scene_object_name_under_ray(ray_origin, ray)
 	var noun = str(picked.get("noun", "")) if not picked.is_empty() else ""

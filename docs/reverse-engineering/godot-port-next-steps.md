@@ -3,6 +3,39 @@
 Ordered by dependency and impact. Cross-referenced against
 [gk3-game-logic-analysis.md](gk3-game-logic-analysis.md) evidence.
 
+## Engine version
+
+- [x] Godot 4.7.2 test (2026-12-06): headless import is clean. All synthetic and
+  real-data suites give the same results as on 4.5.1. A 30-minute play session
+  (scene changes, save load, timeblock change, Sidney) found no 4.7.2 regressions.
+- [ ] Later, low priority: 4.7 should improve shadow handling and the like.
+  Check whether it helps the real-time character shadows, shadow acne/bias and
+  the shadow-light passes ("Real-time character shadows", "Shadow acne on
+  props"). Not a priority at the moment.
+  - 4.7.2 is a maintenance release
+    ([release notes](https://godotengine.org/article/maintenance-release-godot-4-7-2/)).
+    Its only rendering change is "Fix PCSS shadows using shadow range begin in
+    the wrong space" (GH-120774). PCSS (soft shadows from the light size) may not
+    apply to the GL Compatibility renderer this project uses; check before relying
+    on it. The notes list no changes to audio, fonts, Image or GDScript, and no
+    known incompatibilities with 4.7.1.
+  - Feature releases ([4.7](https://godotengine.org/releases/4.7/),
+    [4.6](https://godotengine.org/releases/4.6/), read 2026-12-06): neither page
+    lists shadow changes or a change stated for the Compatibility renderer.
+    Possible leads:
+    - 4.7's new AreaLight3D ("softer shadows and more realistic reflections";
+      the renderer isn't stated, so check Compatibility support).
+    - Per-pass environment uniform buffers (4.7).
+    - Octahedral reflection probes and the SSR overhaul (4.6).
+    The 4.6 glow change (blended before tonemapping, Screen the default) doesn't
+    affect this project: it uses no Environment glow, tonemap or reflection
+    probes. No breaking GDScript, audio or font changes are listed.
+    Migration guides:
+    [4.6](https://docs.godotengine.org/en/stable/tutorials/migrating/upgrading_to_godot_4.6.html),
+    [4.7](https://docs.godotengine.org/en/4.7/tutorials/migrating/upgrading_to_godot_4.7.html).
+    When this comes up, read the Compatibility renderer's shadow notes in the
+    4.6/4.7 changelogs, not just the release pages.
+
 ## Phase 1 — Game state core (prerequisite for everything)
 
 The port has no game-progress state at all: no score, no flags, no timeblock
@@ -232,6 +265,40 @@ runtime, so a Sheep compiler was the prerequisite.
     -> 26 ms on RC1's 392x507 map). Unlike gengine, every search starts at step 4
     again (a GDScript BFS at step 1 is slow on big outdoor maps; ~0.2 s for an
     unreachable cross-map goal on RC1).
+  - Floor clicks walk only when the nearest BSP hit is the SIF floor model
+    (2026-12-06; `interpreter._floor_click_target`). gengine `Scene::Interact`
+    uses `BSP::RaycastNearest(forWalk)` and compares the hit name with
+    `GetFloorModelName()`. The floor model's surfaces count even when it is
+    hidden (`BSP::SetFloorObjectName` sets walkHitTest). Any other surface
+    swallows the click. Before, any solid surface walked to the nearest
+    walkable spot under it.
+    - TE3 bug: the floor model `te3_floor02` is only the altar top (5
+      triangles at y -214). The boundary joins the entry ledge (y 27), the pit
+      (te3_floor, y -559) and the exit corridor into one region, and no floor
+      triangle lies under any of it. Clicking the pit floor or a wall walked
+      Gabriel off the ledge at ledge height (walking in the air). Clicking the
+      noun-less stone door prop (te3_stonedoor) walked him through it.
+    - Checked with a 32x18 click grid per scene. TE3: walk clicks 79 → 0. R25,
+      LBY, DIN, CSE, TE1 and PLO keep their floor areas; walls, ceilings and
+      furniture no longer start a walk.
+  - Clicks and hover hit BSP polygons only on their front side (2026-12-06;
+    `GK3SceneObjects.faces_ray`, used by `pick`, `pick_any`, `solid_hit_t` and
+    the floor-model test; `interpreter._click_solid_hit` is the occluder for
+    clicks and hover). gengine `BSP::RaycastPolygon` skips back-side hits.
+    GK3.exe's click path (`FUN_00500642`) uses the same BSP ray through
+    `FUN_0052a0e2` → `FUN_00548320`. The physics shape stays double-sided for
+    walking, so the click occluder no longer comes from it for BSP surfaces.
+    - TE6 bug: the fight cameras sit outside te6_walls. Every click hit the
+      wall's back face, which isn't rendered, so after the talisman Gabriel only
+      said "I don't have time for that now!" (`GK3HolyScene.on_click`: any name but
+      te6_floor/dem/tomb) and couldn't retreat. Click grid at the fight camera:
+      te6_walls 547/576 → floor 250, demon, Gabriel and Montreaux as drawn.
+    - Our BSP triangles wind opposite to gengine's: a floor seen from above
+      has (b − a) × (c − a) pointing down. R25, LBY, GRI, TE1 and TE3 click
+      maps (48x27, by noun) are unchanged.
+    - The ego stays clickable: GK3.exe's raycast gathers every object with a
+      model and the +0x54 flag whose screen rect holds the mouse
+      (`FUN_0052bbfb` over the three actor lists), with no ego exclusion.
   - Used by floor clicks (nearest walkable spot), every ego walk (`_walk_ego` ->
     `player_character.walk_path` waypoints), NearModel (nearest walkable point to the
     model); exact walks (WalkTo, Anim start poses) end on the exact spot even off the
@@ -286,7 +353,9 @@ runtime, so a Sheep compiler was the prerequisite.
     "Suppuration-H".
   - Shipped-data bug fixes (deliberate deviations from the original data):
     `scripts/data_fixups.gd` (`GK3DataFixups`). Each entry matches the shipped text
-    exactly. SIF section conditions are fixed in `asset_loader.decode_gk3_sif`; text
+    exactly. SIF section conditions are fixed in `asset_loader.decode_gk3_sif`, NVC
+    [LOGIC] cases in `action_manager.parse_nvc`, font line heights in
+    `GK3BitmapFont.line_height`; text
     typos with `fix_text`.
     - ESIDNEY.TXT [Translate Screen] AbbeTapeT1, the Arnaud tape translation
       (2026-12-05): "spreak" -> "speak". Applied in `interpreter._sidney_string`.
@@ -299,13 +368,65 @@ runtime, so a Sheep compiler was the prerequisite.
       are per ego (gengine `GameProgress::GetTopicCount`), as here.
       Verified with the reporter's save: 5 actors / 45 models.
       Tested: `tests/test_data_fixups.gd` — 11 checks (both fixes).
+    - MS3_ALL.NVC [LOGIC] LOOKED_UP_ASMODEUS_ON_SIDNEY (2026-12-06). It repeats
+      NOT_LOOKED_UP_ASMODEUS (`!GetFlag("Asmodeus") && IsCurrentEgo("GRACE")`).
+      Before the Sidney search, both matched and the alphabetical tie-break
+      played the "after" line ("That's Asmodeus, demon guardian of lost
+      treasure"). After it, neither matched, so Gabriel's ego-less
+      NOT_SEEN_DEVIL_IN_CHURCH line ("an angel holdin' a devil in chains")
+      played for Grace. The original has the same bug. Fixed with
+      `GK3DataFixups.fix_nvc_logic`, applied in `action_manager.parse_nvc`, which
+      drops the `!`. Tested: `tests/test_data_fixups.gd` now 20 checks;
+      regression `tests/regression/ms3_307a_asmodeus.txt` (3 checks), using the
+      harness's new `expect case <noun> <verb> <case>`.
+    - F_TIMES_R_I_12.BMP font line height (2026-12-06). Sidney's italic Times
+      (F_TIMES_I.FON, used on Search pages) is 491x51 with Line Count=3. Its lines,
+      though, are 16 rows apart (markers on rows 0/16/32, 3 padding rows). The
+      loader steps by height / Line Count (GK3.exe `FUN_00495908`, gengine
+      `Font::Load`), so 51/3 = 17 missed line 2. Only 74 of 181 glyphs loaded,
+      and punctuation and accented letters were taken from the wrong line.
+      `GK3DataFixups.font_line_height` gives 16 when the name and size match;
+      `GK3BitmapFont.line_height` uses it for the scan, the marker clearing and the
+      glyph height. Now 181/181 glyphs, glyph height 15 like F_TIMES.
+      Tested: `tests/test_data_fixups.gd` now 15 checks; `tests/test_fonts.gd` now
+      84 checks.
     40 of 229 shipped SCNs have no `BSP=`; all have a same-named BSP. The DIN_* and
     MOP_102P_WITH(OUT)VES01 variants actually change.
     Tested: `tests/test_scene_asset.gd` 15 checks.
+  - Sound names (2026-12-06): `asset_loader.sound_asset_name` turns a bare name
+    into `<name>.WAV` (gengine `GEngine.cpp` types Audio by ".WAV").
+    `interpreter._sound_stream` used to try the bare name first. `find_asset`
+    guesses extensions (.bmp/.act/.anm/.gas/...), so CS8Fire.STK's "TE4Fire"
+    found TE4FIRE.GAS, a 26-byte text file. FFmpeg rejected it and CS8's fire
+    was silent. Found during the Godot 4.7.2 test session.
+    Tested: `tests/test_scene_asset.gd` now 18 checks.
 - [x] Scene objects (`scripts/scene_objects.gd`, `class_name GK3SceneObjects`)
   - BSP object names and each surface's object index are parsed; the object id is
     baked into vertex COLOR (mesh cache `meshes_v3`), and the lightmapped shader
     discards hidden objects via a mask texture — no mesh split needed.
+  - The ego is clickable (2026-12-06): `interpreter._pick_ego` tests the ray
+    against the ego's current mesh (`Body`), and the ego wins when nearer than the
+    picked object. It feeds both clicks and the hover cursor. gengine's
+    GameCamera raycast (`Scene::Raycast`, no ignore list) includes every actor.
+    Before this, an inventory item couldn't be used on Gabriel/Grace: on day 3
+    7 AM the coordinate fixing device (GPS) couldn't be used on Grace at LER,
+    which blocks UseCoordLER and the timeblock. Verified with a windowed run:
+    the pick returns GRACE and the action shows the GPS readout. Regression:
+    `tests/regression/ler_307a_gps.txt` (2 checks; it guards the ShowCoord/
+    HideCoord toggle, not the click).
+  - Scene models stay clickable under a SetScene/binoculars override BSP
+    (2026-12-06): `GK3SceneObjects.adopt_states` carries the scene's states over
+    by object name. Previously only hit tests carried over. gengine
+    `Scene::Raycast` casts against the override BSP (`GetBSP`) and maps the hit
+    name to the scene's BSPActors. `Scene::OverrideSceneAsset` re-enables the
+    hit tests, and a fresh BSP draws every surface, so scene models are drawn
+    even if hidden in the scene but keep their BSPActor's interactivity. Bug:
+    at GRI303P the light switch (`gri_all` `light`) runs
+    `SetSceneNoPreloadTextures("gri_b")`. After that the car, doors, crates,
+    toolbox and switch had no noun, so CAR LOOK (GRI303P.NVC) couldn't be
+    reached. Verified with a windowed run from the LIGHT_CAR camera: before,
+    0 of 105 rays over the car picked it; after, 105 of 105, and the click
+    opens the verb bar.
   - SIF models: `type=scene` = visible/clickable BSP object, `hidden` = neither;
     `type=HitTest` = never drawn, clickable unless hidden (gengine
     Scene::CreateSceneModel). Walk collision is rebuilt from visible non-hit-test
@@ -313,7 +434,7 @@ runtime, so a Sheep compiler was the prerequisite.
     the made bed and hides the sheet-only/unmade variants.
   - Clicking: a CPU ray pick over clickable objects (BSP triangles and prop/actor
     triangles) opens the verb menu; floor clicks still walk.
-  - Tested: `tests/test_scene_objects.gd` — 17 checks, 0 failures.
+  - Tested: `tests/test_scene_objects.gd` — 40 checks, 0 failures.
 - [x] Actors and props at their GK3 locations
   - Props/gas props render their own .MOD, which is authored in world space
     (gengine GKProp sets no position). Actors stand at their SIF `pos=` position
@@ -739,6 +860,13 @@ runtime, so a Sheep compiler was the prerequisite.
     stripes. With experimental character shadows on, a faint streak can remain
     there. The extra shadow-light passes add both sheets' light where they are
     coplanar within depth-test noise.
+  - Near clip plane 12 -> 8 world units (2026-12-06), gengine's own value
+    (Camera.h `mNearClipPlane = 8.0f`; its comment says GK3 "seems to use 12" but
+    12 "doesn't look great"). The data needs less than 12: LER307A's inspect
+    camera for the cave note (`lernote`) is 8.6-9 units from it. At 12, the note
+    and the cave wall behind it were clipped, so inspecting the note looked out
+    through the wall. Verified with a windowed render: the note fills the view.
+    Recheck R27's stationery sheets for z-fighting.
   - The player-moved camera (WASD/Space/Ctrl) is a 16-unit sphere (a CharacterBody3D
     on its own physics layer) swept against the scene's bounds models, with two
     slide passes. It keeps its height above the floor while moving (mHeight).
@@ -1026,6 +1154,36 @@ runtime, so a Sheep compiler was the prerequisite.
     LHM 113–124° / LOOK_CSDLHM 112°, RLC 175–189° / LOOK_RLC 180°); BINOCULARS on
     ORANGE_ROCK opens the binocular view. Not yet checked against GK3.exe.
   - Tested: `tests/test_skybox_mask.gd` — 25 checks, 0 failures.
+
+- [x] Stale STEXTURES overlays when a texture is swapped twice in one frame (2026-12-06):
+  - `interpreter._on_scene_texture` replaced `STex_<model>` with `queue_free()`
+    and added the new overlay under the same name in the same frame. Godot renamed
+    the new node to `@MeshInstance3D@N`, so later swaps and
+    `custom_scene.set_model_visible` never found it, and it stayed drawn on top.
+  - TE1 chessboard: at entry, `clearTiles` runs from both `Restart$` and
+    `SceneEnterDialogue$` (TE1.SHP). That left 16 unlit sword overlays covering
+    the glow textures that `LightTiles$` ("reset") draws when Gabriel steps into
+    the FLOOR_TILES trigger or makes his first jump. The cells were lit but
+    looked unlit, so spent and unspent swords were hard to tell apart.
+  - Fix: the old overlay is removed from the tree at once (`remove_child`, then
+    `queue_free`).
+  - Verified with windowed runs. After the first jump: 15 lit cells, 16 named
+    overlays, 0 strays (before: 16 strays). Walking into FLOOR_TILES draws all 16
+    glow textures, and `Restart$` unlights them, as TE1.SHP intends. Not covered
+    by a headless test (it needs the scene's node tree).
+  - Overlays were also drawn too dark with modern shadows on. They duplicated
+    the surface's `gk3_lightmapped_shadowed` material, which draws only
+    (1 - shadow_strength) of the texel itself. The CharacterShadowLight pass,
+    culled to LAYER_BSP, adds the rest, but overlays sat on the default layer
+    and stayed at 40%. Putting them on LAYER_BSP brought the colour back, but
+    an overlay coplanar with its masked BSP object then got shadow acne
+    (stripes) or a dark patch. Overlays now always use the unlit
+    `gk3_lightmapped` shader (the original look), on LAYER_BSP, with no shadow
+    casting. Trade-off: character shadows don't fall on texture-swapped
+    objects.
+  - Per TE1.SHP / TE1309P.NVC, the swords are unlit while Gabriel stands at
+    GABE_INIT (FLOOR strip). They light once he walks into the FLOOR_TILES strip
+    or makes his first jump, and unlight again if he walks back into FLOOR.
 
 - [x] STEXTURES overlays follow Show/HideSceneModel (2026-12-03):
   - R25 WINDOW OPEN (`R25_ALL.SHP` Window_Open$) hides R25BACKGROUND, the painted
@@ -1808,6 +1966,21 @@ runtime, so a Sheep compiler was the prerequisite.
   - `tests/test_cursor_hover.gd`: 29 checks; `test_driving_screen.gd`: 76.
 
 ## Still open from Phases 1-3
+
+Milestone (2026-12-06): the game has been played through to the end once.
+
+Bug list from the first full playthrough (2026-12-06; not investigated yet):
+- [ ] TE6 demon fight: contacting Grace about the demon while Gabriel stands on
+      the sarcophagus makes the game unresponsive.
+- [ ] TE6 demon fight: walking away from the demon, Gabriel walks in an arc that
+      takes him to the vampire in the middle of the pentagram.
+- [ ] Solomon's temple (scene not identified yet): picking up the gloves leaves
+      a gloved Gabriel model standing in front of the glove pedestal. The normal
+      Gabriel model stays the playable character.
+- [ ] TE3 pendulum room: the door closes in front of Gabriel. Possibly the door's
+      initial position is wrong and its animation plays in the wrong direction.
+- [ ] End sequence: the ending cinematics aren't hooked up. They don't play and
+      aren't converted.
 
 Watch list (revisit only if they cause trouble):
 - 23 shipped YAKs have no DIALOGUECUE (found 2026-12-05 by the YAK cue check in

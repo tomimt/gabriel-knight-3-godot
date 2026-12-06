@@ -99,8 +99,16 @@ static func _rgb(image: Image, x: int, y: int) -> Vector3i:
 	var c := image.get_pixel(x, y)
 	return Vector3i(c.r8, c.g8, c.b8)
 
+# Rows from one line's marker row to the next: bitmap height / Line Count
+# (GK3.exe FUN_00495908, gengine Font::Load), unless GK3DataFixups corrects
+# a shipped bitmap.
+static func line_height(fon: Dictionary, image: Image) -> int:
+	var default_height := image.get_height() / maxi(1, int(fon.get("line_count", 1)))
+	return GK3DataFixups.font_line_height(str(fon.get("bitmap", "")), image.get_size(), default_height)
+
 # gengine Font::Load glyph scan: code point -> Rect2i in the strip (marker line excluded).
-static func extract_glyphs(image: Image, chars: PackedInt32Array, line_count: int) -> Dictionary:
+# `line_h` <= 0 means height / line_count.
+static func extract_glyphs(image: Image, chars: PackedInt32Array, line_count: int, line_h: int = 0) -> Dictionary:
 	var glyphs := {}
 	var w := image.get_width()
 	var h := image.get_height()
@@ -111,7 +119,8 @@ static func extract_glyphs(image: Image, chars: PackedInt32Array, line_count: in
 	while x < w and _rgb(image, x, 0) == bg:
 		x += 1
 	var marker := _rgb(image, mini(x, w - 1), 0)
-	var line_h := h / line_count
+	if line_h <= 0:
+		line_h = h / line_count
 	var y := 0
 	var line := 1
 	var i := 0
@@ -184,7 +193,7 @@ static func bake_texture(image: Image, fon: Dictionary, alpha_image: Image = nul
 			out.set_pixel(xx, yy, c)
 	# The marker lines aren't part of any glyph; clear them so scaled glyphs
 	# don't pick up the markers above them.
-	var line_h := image.get_height() / maxi(1, int(fon.get("line_count", 1)))
+	var line_h := line_height(fon, image)
 	for line in maxi(1, int(fon.get("line_count", 1))):
 		for xx in image.get_width():
 			out.set_pixel(xx, line * line_h, Color(0, 0, 0, 0))
@@ -196,11 +205,12 @@ static func build(fon: Dictionary, image_loader: Callable) -> FontFile:
 	if image == null:
 		return null
 	var alpha_image: Image = image_loader.call(str(fon.alpha)) if str(fon.alpha) != "" else null
-	var glyphs := extract_glyphs(image, fon.chars, int(fon.line_count))
+	var line_h := line_height(fon, image)
+	var glyphs := extract_glyphs(image, fon.chars, int(fon.line_count), line_h)
 	if glyphs.is_empty():
 		return null
 	var baked := bake_texture(image, fon, alpha_image)
-	var glyph_h := image.get_height() / int(fon.line_count) - 1
+	var glyph_h := line_h - 1
 	var font := FontFile.new()
 	font.fixed_size = glyph_h
 	font.fixed_size_scale_mode = TextServer.FIXED_SIZE_SCALE_INTEGER_ONLY
