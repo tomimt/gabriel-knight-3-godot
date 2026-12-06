@@ -1061,6 +1061,42 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
   Unload (`FUN_004b63e4`): empty. The other own slots (0x4b65a6..0x4b669a) forward
   layer calls to a child at +0x48.
 
+### Actor floor height (found 2026-12-05)
+- `FUN_00417e56(snap)`, the actor grounding:
+  - It first derives the actor from its model (`FUN_0041c0e8`). Height
+    (+0x114) = the lower of the two shoe points minus the character's shoe
+    thickness (+0x7c of the config). Floor mode 5 with the +200 flag set keeps
+    the height.
+  - With snap == 1 and floor mode != 0, it raycasts down from each foot with
+    `FUN_0041dbbf`. The ray starts at the foot plus config +0x78 and goes to
+    y − 2^31. It uses `FUN_00548350` on the scene BSP and hits BSP surfaces
+    only. It tries the SIF `floor=` model's surfaces first, then any surface;
+    a hit adds the shoe thickness. The two feet combine as min (mode 1),
+    max (mode 2) or average (other modes).
+  - The ASMODEUS case (noun 0x4f, mode 5) samples its own path instead.
+  - A change of 1e-6 or more is stored and broadcast to the actor's models
+    (`FUN_00419556`).
+- Callers:
+  - `FUN_0041838e` is the per-frame actor update. When the walker is idle
+    (+0x140 == 5) it calls `FUN_00417e56(0)` (no raycast). While walking it
+    advances the walk (`FUN_0041834b`) and snaps with `FUN_00417e56(1)`.
+  - Model load (`FUN_00417551`) snaps with 1.
+  - Set-position (`FUN_0041d603`) snaps if `FUN_0041bd4f` allows it.
+  - The end-of-anim revert `FUN_0041d589` and `FUN_0041d539` use 0.
+- So a prop the actor stands on (the CS2 desk chair `cs2dskchr` is a SIF model,
+  not BSP) holds her only because idle actors aren't raycast.
+- Anim start/stop per actor:
+  - `FUN_004201b9` start: `FUN_004202ef` saves the start position
+    (`FUN_0041d539`, flag from the anim's per-actor entry), then the anim
+    starts, then `FUN_00420346` runs.
+  - `FUN_004204c4` stop: for relative entries, unless the anim's +0x80 flag is
+    set, it reverts with `FUN_0041d589`. That moves the actor's models by the
+    saved-minus-current delta (`FUN_0041826b` -> `FUN_00418294` per model).
+  - Which StartAnimation/StartMoveAnimation flags select the revert isn't
+    pinned down yet.
+- The port follows gengine's net behaviour: the actor follows the model's feet
+  after every non-walk anim.
+
 ### Soundtracks (.STK) (found 2026-12-03)
 - Section loop `FUN_0051bf91`: "SOUND" → `FUN_0051c033`, "PRS" → `FUN_0051c063`,
   "WAIT" → `FUN_0051c0e0`, then `FUN_0051c110` reads [SoundTrack] SoundType (an unknown

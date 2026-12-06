@@ -1420,9 +1420,18 @@ static func camera_move_speed(preview_scale: float, fast: bool) -> float:
 
 # The game has no gravity; re-sample the floor every frame instead so the
 # player rides the room's height (steps, ramps) without ever falling through.
+# Not while the ego stands where an anim left her feet (GK3.exe FUN_0041838e:
+# the floor raycast FUN_00417e56(1) runs in the walker loop; idle, the height
+# comes from the feet, FUN_00417e56(0)). Walking or a placement snaps again.
+var _ego_height_from_anim := false
+
 func _ground_player_body() -> void:
 	if scene_floor_faces.is_empty():
 		return
+	if _ego_height_from_anim:
+		if player_body.get("_target_position") == null:
+			return   # idle or turning in place: the feet keep their height
+		_ego_height_from_anim = false
 	var world_xz = _preview_to_world_xz(player_body.position)
 	# Cast from just above the feet: from far above it would land on the ceiling/roof.
 	var from_y = 100000.0
@@ -2192,6 +2201,7 @@ func _instantiate_sif_entities(general_info: Dictionary, timeblock_info: Diction
 	_looks.clear()
 	_body_turns.clear()
 	_npc_walks.clear()
+	_fidget_interrupts.clear()
 	_walk_anim_overrides.clear()
 	_moods.clear()
 	_ego_walking_anim = false
@@ -2552,6 +2562,7 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 			return
 		var ground = float(player_body.get("ground_offset")) if player_body.get("ground_offset") != null else 0.0
 		player_body.position = _transform_entity_to_preview_space(entry.get("pos", Vector3.ZERO)) + Vector3(0.0, ground, 0.0)
+		_ego_height_from_anim = false
 		if player_body.has_method("stop_walking"):
 			player_body.stop_walking()
 		_set_player_heading(_parse_heading(entry.get("heading", "")))
@@ -2601,7 +2612,7 @@ func _build_position_lookup(positions: Dictionary) -> Dictionary:
 	return lookup
 
 func _normalize_position_label(raw_label: Variant) -> String:
-	var normalized = str(raw_label).replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	var normalized = str(raw_label).strip_edges().trim_prefix("\"").trim_suffix("\"")
 	normalized = normalized.trim_suffix(",").trim_suffix(":")
 	return normalized.to_upper()
 
@@ -2616,7 +2627,7 @@ func _lookup_position_entry(positions_lookup: Dictionary, raw_label: Variant) ->
 	return {}
 
 func _parse_inline_position_vector(raw_value: Variant) -> Variant:
-	var position_text = str(raw_value).replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	var position_text = str(raw_value).strip_edges().trim_prefix("\"").trim_suffix("\"")
 	if position_text == "":
 		return null
 	if position_text.find(",") < 0:
@@ -2791,7 +2802,7 @@ func _resolve_sif_position(positions: Dictionary, positions_lookup: Dictionary, 
 			if position_name != "":
 				break
 
-	position_name = position_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"").trim_suffix(",").trim_suffix(":")
+	position_name = position_name.strip_edges().trim_prefix("\"").trim_suffix("\"").trim_suffix(",").trim_suffix(":")
 	if position_name != "":
 		var position_entry = _lookup_position_entry(positions_lookup, position_name)
 		if not position_entry.is_empty():
@@ -2815,8 +2826,8 @@ func _transform_to_preview_space(world_position: Vector3) -> Vector3:
 		relative_position.x = -relative_position.x
 	return relative_position * preview_scale
 
-func _transform_entity_to_preview_space(world_position: Vector3) -> Vector3:
-	var snapped_position = _snap_world_position_to_floor(world_position)
+func _transform_entity_to_preview_space(world_position: Vector3, snap_to_floor := true) -> Vector3:
+	var snapped_position = _snap_world_position_to_floor(world_position) if snap_to_floor else world_position
 	var preview_position = _transform_to_preview_space(snapped_position)
 	if is_zero_approx(SIF_PROXY_YAW_DEGREES):
 		return preview_position
@@ -3122,7 +3133,7 @@ func _try_build_actor_mesh(model_name: String) -> Variant:
 	}
 
 func _resolve_model_asset_name(result_data: Dictionary, model_name: String) -> String:
-	var candidate = model_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	var candidate = model_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
 	if candidate == "":
 		return ""
 	# A bare name means a .MOD: look that up first. find_asset's extension
@@ -3568,8 +3579,11 @@ func _load_walker_boundary(general_info: Dictionary, timeblock_info: Dictionary)
 # Walks ego to a GK3 world position along the walker boundary (straight if the
 # scene has none). Same options as player_character.walk_path.
 # `allow_skip`: off-screen path skipping (false for walks from ego's own GAS).
-func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable(), allow_skip := true) -> void:
+func _walk_ego(world_target: Vector3, finish := Callable(), final_yaw := NAN, exact := false, stop_check := Callable(), allow_skip := true, interrupt_fidget := true) -> void:
 	if player_body == null or not is_instance_valid(player_body):
+		return
+	if interrupt_fidget and _interrupt_fidget_then(ego_noun, func() -> void:
+			_walk_ego(world_target, finish, final_yaw, exact, stop_check, allow_skip, false)):
 		return
 	# World-space nodes after the start (where ego already stands).
 	var nodes = []
@@ -4363,11 +4377,38 @@ func _end_walk_anims(anims: Dictionary, finish := Callable(), from_gas := false)
 	elif finish.is_valid():
 		finish.call()
 
+# gengine GKActor::WalkTo*/TurnTo -> InterruptFidget(false): before a walk that
+# isn't the fidget's own (GAS WALKTO), the actor's fidget plays its cleanups
+# (e.g. Grace's GraCs2GetsOffchr after standing on the CS2 chair), walks to its
+# interrupt position, applies CLEARFLAG/NEWIDLE, then the walk starts. Returns
+# true if the walk was deferred until then; a newer walk request replaces the
+# deferred one (several clicks while she climbs down).
+var _fidget_interrupts := {}   # noun -> the deferred walk (Callable)
+
+func _interrupt_fidget_then(noun: String, walk: Callable) -> bool:
+	var key := noun.to_upper()
+	if _fidget_interrupts.has(key):
+		_fidget_interrupts[key] = walk
+		return true
+	var controller = fidgets.get(key)
+	if controller == null or not controller.player.is_playing():
+		return false
+	_fidget_interrupts[key] = walk
+	controller.player.interrupt(false, func() -> void:
+		var deferred: Callable = _fidget_interrupts.get(key, Callable())
+		_fidget_interrupts.erase(key)
+		if deferred.is_valid():
+			deferred.call())
+	return true
+
 # Walks an actor (ego or NPC) to a GK3 world position along the boundary.
 func _walk_actor(noun: String, world_target: Vector3, done := Callable(), heading := NAN, exact := true, from_gas := false) -> void:
 	var key = noun.to_upper()
 	if key == ego_noun:
 		_walk_ego(world_target, done, NAN if is_nan(heading) else _heading_to_player_yaw(heading), exact)
+		return
+	if not from_gas and _interrupt_fidget_then(key, func() -> void:
+			_walk_actor(noun, world_target, done, heading, exact, true)):
 		return
 	var node = scene_actor_nodes.get(key)
 	if node == null or not is_instance_valid(node):
@@ -6874,7 +6915,7 @@ func _capture_scene_state() -> Dictionary:
 	var camera_node = get_node_or_null("Camera3D") as Camera3D
 	return {
 		"location": current_scene_key, "timeblock": start_timeblock,
-		"ego": { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) } if player_body != null else {},
+		"ego": { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y), "height_from_anim": _ego_height_from_anim } if player_body != null else {},
 		"actors": actors,
 		"objects": { "states": scene_objects._states.duplicate(true) if scene_objects != null else {}, "undrawn": scene_objects._undrawn.duplicate() if scene_objects != null else {}, "boxes": boxes },
 		"boundary": { "regions": walker_boundary.unwalkable_regions.duplicate(), "rects": walker_boundary.unwalkable_rects.duplicate() } if walker_boundary != null else {},
@@ -6992,7 +7033,9 @@ func _apply_scene_state(scene: Dictionary) -> void:
 		controller.player.stop()
 	var ego: Dictionary = scene.get("ego", {})
 	if not ego.is_empty() and player_body != null:
-		player_body.position = _world_to_player_space(ego.pos)
+		# Standing on something an anim climbed onto (the CS2 chair) stays there.
+		_ego_height_from_anim = bool(ego.get("height_from_anim", false))
+		player_body.position = _transform_entity_to_preview_space(ego.pos, not _ego_height_from_anim) + Vector3(0.0, player_body.ground_offset, 0.0)
 		_set_player_heading(float(ego.heading))
 		player_body.stop_walking()
 	for noun in scene.get("actors", {}):
@@ -7393,6 +7436,7 @@ func _place_ego_world(world_position: Vector3, heading_radians: float) -> void:
 	if player_body.has_method("stop_walking"):
 		player_body.stop_walking()
 	player_body.position = bsp_node.transform * world_position + Vector3(0.0, player_body.ground_offset, 0.0)
+	_ego_height_from_anim = false
 	_set_player_heading(rad_to_deg(heading_radians))
 	_notify_animated_actor_moved(ego_model_name)
 
@@ -7518,7 +7562,7 @@ func _create_fidget_controller(noun: String, model_name: String) -> GK3FidgetCon
 			if str(entry.get("heading", "")) != "":
 				heading = _parse_heading(entry.get("heading", ""))
 		if is_ego:
-			_walk_ego(target, done, NAN, false, Callable(), false)
+			_walk_ego(target, done, NAN, false, Callable(), false, false)
 		else:
 			_walk_actor(controller.noun, target, done, heading, true, true)
 		return true
@@ -7785,8 +7829,11 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 		model.actor_state = func() -> Dictionary:
 			return { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) }
 		model.move_actor = func(pos: Vector3, heading: float) -> void:
-			player_body.position = _world_to_player_space(pos)
+			# Exactly where the feet are, not floor-snapped: an anim may end with
+			# the ego standing on something (CS2 GraCs2StndOnChr: the chair seat).
+			player_body.position = _transform_entity_to_preview_space(pos, false) + Vector3(0.0, player_body.ground_offset, 0.0)
 			_set_player_heading(heading)
+			_ego_height_from_anim = true
 	elif is_actor:
 		model.actor_state = func() -> Dictionary:
 			return { "pos": actor_node.position, "heading": rad_to_deg(actor_node.rotation.y) }
@@ -7861,7 +7908,29 @@ func _update_ego_walk_animation() -> void:
 		_begin_walk_anims(anims, start_anim, func() -> bool: return _ego_walking_anim)
 	elif not moving and _ego_walking_anim:
 		_ego_walking_anim = false
+		# The walk ended a frame ago (in the player's physics step) and its done
+		# callback may already have started a scripted anim (CS2 Chair$:
+		# WalkToAnimation, then StartAnimation GraCs2StndOnChr). The stop anim
+		# must not replace it: walker anims never override a scripted anim
+		# (NPC walks start theirs before the callback). gengine's Walker plays no
+		# walk-end anim at all ("never seem to actually be used" in the original).
+		var model = animator._model(ego_model_name)
+		if model != null and model.is_playing() and not model._from_autoscript 				and not _walk_anim_acts(anims).has(str(model.playing_animation().name).to_upper()):
+			for key in ["start", "turn_left", "turn_right", "walk"]:
+				if anims[key] != "":
+					animator.stop(anims[key])
+			return
 		_end_walk_anims(anims, func() -> void: _restart_idle_after_walk(ego_noun, str(anims.get("stop", ""))))
+
+# The ACT names a walker's anims (start, turns, loop, stop) play.
+func _walk_anim_acts(anims: Dictionary) -> Dictionary:
+	var acts := {}
+	for key in ["start", "turn_left", "turn_right", "walk", "stop"]:
+		var anim = animator.load_animation(str(anims.get(key, ""))) if str(anims.get(key, "")) != "" else null
+		if anim != null:
+			for node in anim.vertex_nodes:
+				acts[str(node.act).to_upper()] = true
+	return acts
 
 # Stride speed of a walk loop: hip travel over the anim, in preview units/s.
 func _walk_speed_from_anim(walk_anim: String, cfg: Dictionary) -> float:
@@ -8161,7 +8230,7 @@ func _create_camera_skybox(result_data: Dictionary, skybox_names: Dictionary, az
 	return textures.size()
 
 func _resolve_texture_asset_name(result_data: Dictionary, texture_name: String) -> String:
-	var candidate = texture_name.replace("\u0000", "").strip_edges().trim_prefix("\"").trim_suffix("\"")
+	var candidate = texture_name.strip_edges().trim_prefix("\"").trim_suffix("\"")
 	if candidate == "":
 		return ""
 	if not asset_loader.find_asset(result_data, candidate).is_empty():

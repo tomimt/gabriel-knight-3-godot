@@ -124,8 +124,12 @@ func _physics_process(delta: float) -> void:
 				_turning = false
 				_finished()
 
+	# Not while standing still: depenetration would shove the idle body out of
+	# furniture it was placed against (LHI 202P GabLhiChairStand ends by the
+	# desk; with the height kept from the anim, the body sank ~18 units).
 	if collide:
-		move_and_slide()
+		if velocity.length_squared() > 0.0:
+			move_and_slide()
 	else:
 		global_position += Vector3(velocity.x, 0.0, velocity.z) * delta
 

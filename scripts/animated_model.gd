@@ -52,6 +52,7 @@ var _anchor_facing := 0.0
 # hip/shoe triangle at the anim's first frame, which is skewed mid-stride.
 var facing_helper: GK3AnimatedModel = null
 var facing_helper_reversed := false   # Mosely/Demon arrows point the other way
+var has_played := false   # started an anim at least once (facing helpers: still in the bind pose)
 var _from_autoscript := false
 # Parent model (e.g. a newspaper carried by Emilio): this model follows the
 # parent's transform every frame (gengine VertexAnimator::OnLateUpdate).
@@ -73,6 +74,7 @@ func start(anim: GK3VertexAnimation, fps: int, start_time: float, absolute: bool
 	if not from_autoscript and scripted_anim_started.is_valid():
 		scripted_anim_started.call()
 	stop()
+	has_played = true
 	_from_autoscript = from_autoscript
 	_parent = parent if parent != self else null
 	_anim = anim
@@ -112,7 +114,15 @@ func stop(anim: GK3VertexAnimation = null) -> void:
 		return
 	_anim = null
 	_parent = null
-	if kind == KIND_ACTOR and _allow_move:
+	# The actor ends up where the model's feet are, move anim or not: gengine's
+	# OnVertexAnimationStop reverts a non-move anim's actor, but OnLateUpdate
+	# then runs SyncActorToModelPositionAndRotation every frame (GK3.exe
+	# FUN_0041838e likewise re-derives the actor from the feet each frame while
+	# not walking: FUN_00417e56(0)). So the next relative anim (a fidget) starts
+	# from the pose this one left, e.g. Grace standing on the CS2 chair
+	# (GraCs2StndOnChr, then her GraCs2ChairIdle fidgets). Walk cycles (anchored)
+	# follow the walker instead.
+	if kind == KIND_ACTOR and not _anchored:
 		_sync_actor_to_model()
 	var callback := _stop_callback
 	_stop_callback = Callable()
@@ -144,8 +154,13 @@ func _anchored_transform() -> Transform3D:
 
 # Model-local facing angle for anchored playback: the facing helper's arrow
 # while it animates (scenario A, every frame), else the start frame's.
+# gengine uses the helper while walking even when it doesn't animate (scenario
+# A: IsPlaying() || IsWalkingExceptTurn(); the helper keeps the model's
+# rotation): Larry's walk anims have no DOR_LAR act, so his bind-pose arrow
+# gives the facing. The hip/shoe triangle of a mid-stride frame made him walk
+# out of LHE 202P at an angle.
 func _current_facing_angle() -> float:
-	if facing_helper != null and facing_helper.is_playing():
+	if facing_helper != null and (facing_helper.is_playing() or not facing_helper.has_played):
 		var dir: Variant = facing_helper.rig.dor_facing(facing_helper_reversed)
 		if dir != null:
 			return atan2((dir as Vector3).x, (dir as Vector3).z)

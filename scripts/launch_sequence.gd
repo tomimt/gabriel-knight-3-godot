@@ -130,26 +130,21 @@ func _create_ui() -> void:
 func _on_viewport_size_changed() -> void:
 	_apply_fullscreen_layout()
 
+# Full-rect anchors (as in launch_sequence.tscn) keep everything sized to the
+# viewport; setting size by hand on anchored controls only logs warnings.
 func _apply_fullscreen_layout() -> void:
-	var viewport_size = get_viewport_rect().size
-	position = Vector2.ZERO
-	size = viewport_size
-
-	if _backdrop != null:
-		_backdrop.position = Vector2.ZERO
-		_backdrop.size = viewport_size
-	if _video_player != null:
-		_video_player.position = Vector2.ZERO
-		_video_player.size = viewport_size
-	if _status_label != null:
-		_status_label.position = Vector2.ZERO
-		_status_label.size = viewport_size
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	for c in [_backdrop, _video_player, _status_label]:
+		if c != null:
+			(c as Control).set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	if _skip_hint_label != null:
-		_skip_hint_label.position = Vector2.ZERO
-		_skip_hint_label.size = viewport_size
+		_skip_hint_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		_skip_hint_label.offset_bottom = -28.0
 	if _caption_label != null:
-		_caption_label.position = Vector2(64, 0)
-		_caption_label.size = Vector2(max(0.0, viewport_size.x - 128.0), viewport_size.y - 60.0)
+		_caption_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		_caption_label.offset_left = 64.0
+		_caption_label.offset_right = -64.0
+		_caption_label.offset_bottom = -60.0
 
 func _run_sequence() -> void:
 	_launch_run_count = _load_launch_run_count()

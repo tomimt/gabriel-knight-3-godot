@@ -56,7 +56,7 @@ static func parse(text: String, asset_name := "") -> GK3Animation:
 			entries[i] = entries[i].strip_edges()
 		if section == "HEADER":
 			if first_line:
-				anim.frame_count = entries[0].to_int()
+				anim.frame_count = atoi(entries[0])
 			first_line = false
 			continue
 		# Every other section starts with a count line (gengine skips lines[0]).
@@ -64,16 +64,17 @@ static func parse(text: String, asset_name := "") -> GK3Animation:
 			first_line = false
 			continue
 		anim._add_row(section, entries)
+	anim._clamp_frames()
 	return anim
 
 func _add_row(section: String, e: PackedStringArray) -> void:
 	if section == "OPTIONS":
 		if e.size() >= 3 and e[1].to_upper() == "FRAMERATE":
-			frames_per_second = maxi(1, e[2].to_int())
+			frames_per_second = maxi(1, atoi(e[2]))
 		return
 	if e.size() < 2:
 		return
-	var frame := e[0].to_int()
+	var frame := atoi(e[0])
 	var node := { "frame": frame }
 	match section:
 		"ACTIONS":
@@ -104,7 +105,7 @@ func _add_row(section: String, e: PackedStringArray) -> void:
 		"MVISIBILITY":
 			node.merge({ "type": NODE_MODEL_VISIBILITY, "model": _key(e[1]), "mesh": -1, "submesh": -1 })
 			if e.size() > 4:
-				node.merge({ "mesh": e[2].to_int(), "submesh": e[3].to_int(), "visible": parse_bool(e[4]) }, true)  # overwrite the -1 defaults
+				node.merge({ "mesh": atoi(e[2]), "submesh": atoi(e[3]), "visible": parse_bool(e[4]) }, true)  # overwrite the -1 defaults
 			elif e.size() > 2:
 				node.visible = parse_bool(e[2])
 			else:
@@ -116,9 +117,9 @@ func _add_row(section: String, e: PackedStringArray) -> void:
 		"MTEXTURES":
 			if e.size() < 5:
 				return
-			node.merge({ "type": NODE_MODEL_TEXTURE, "model": _key(e[1]), "mesh": e[2].to_int(), "submesh": e[3].to_int(), "texture": _key(e[4]) })
+			node.merge({ "type": NODE_MODEL_TEXTURE, "model": _key(e[1]), "mesh": atoi(e[2]), "submesh": atoi(e[3]), "texture": _key(e[4]) })
 		"SOUNDS":
-			node.merge({ "type": NODE_SOUND, "sound": _key(e[1]), "volume": e[2].to_int() if e.size() > 2 else 100, "args": e.slice(3) })
+			node.merge({ "type": NODE_SOUND, "sound": _key(e[1]), "volume": atoi(e[2]) if e.size() > 2 else 100, "args": e.slice(3) })
 		"GK3":
 			var keyword := _key(e[1]).to_upper()
 			if keyword == "CAMERA" and e.size() >= 3:
@@ -143,6 +144,33 @@ func _add_node(frame: int, node: Dictionary, front: bool) -> void:
 		frames[frame].push_front(node)
 	else:
 		frames[frame].append(node)
+
+# C atoi, as GK3/gengine read ANM numbers (gengine StringUtil::ToInt): leading
+# sign and digits only. String.to_int() skips non-digits instead, so the
+# shipped typo "14\6,DIALOGUECUE" (E0NK1239293.YAK, ARM202P ChatMosely) read
+# as frame 146 of 17, the cue never fired and the scene hung.
+static func atoi(text: String) -> int:
+	var t := text.strip_edges()
+	var i := 0
+	if i < t.length() and (t[i] == "-" or t[i] == "+"):
+		i += 1
+	while i < t.length() and t[i] >= "0" and t[i] <= "9":
+		i += 1
+	return t.substr(0, i).to_int()
+
+# gengine Animation::ParseFromData: nodes on a frame past the end ("rare data
+# entry errors") are clamped to the last frame. 28 shipped YAKs put their
+# DIALOGUECUE past the last frame (E0V7CT44QS1: frame 450 of 51); unclamped,
+# the cue never fires and the dialogue never ends.
+func _clamp_frames() -> void:
+	var last := maxi(frame_count - 1, 0)
+	var late := frames.keys().filter(func(f: int) -> bool: return f > last)
+	late.sort()
+	for f: int in late:
+		for node: Dictionary in frames[f]:
+			node.frame = last
+			_add_node(last, node, false)
+		frames.erase(f)
 
 # INI entries can be "key=value"; gengine uses the key part for names.
 static func _key(entry: String) -> String:

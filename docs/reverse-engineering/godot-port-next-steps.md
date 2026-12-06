@@ -429,6 +429,53 @@ runtime, so a Sheep compiler was the prerequisite.
     the idle. In R25 106P (T_PrinceJamesMen), Mosely went back to his sitting
     MosR25Idle after each handshake choice (GabR25Shake*). Verified: after the
     choice-1 handshake he stays standing.
+  - [x] Grace climbs the CS2 desk chair (212P; DESK_CHAIR CLIMB -> cs2212p Chair$:
+    WalkToAnimation, StartAnimation GraCs2StndOnChr, idle GraCs2ChairIdle).
+    The fix had four parts:
+    - The ego's walk-stop anim started a frame after the walk ended, so it
+      replaced the climb that the walk's callback had just started. The stop anim
+      is now skipped if a scripted anim already owns the model (gengine's Walker
+      never plays walk-end anims).
+    - When a non-move anim ends, the actor now moves to the model's floor point and
+      facing (`GK3AnimatedModel.stop`). This matches gengine, where OnLateUpdate
+      runs SyncActorToModelPositionAndRotation every frame, and GK3.exe, which
+      re-derives the actor from the feet while idle (FUN_00417e56(0)). Before,
+      the next fidget started back on the floor.
+    - The ego is only floor-snapped while walking or when placed, not where an anim
+      left her feet (GK3.exe FUN_0041838e; `_ego_height_from_anim`, saved with
+      the game).
+    - Walks now interrupt the fidget first (gengine GKActor::WalkTo*/TurnTo ->
+      InterruptFidget(false); `interpreter._interrupt_fidget_then`). The GAS
+      cleanup GraCs2GetsOffchr plays, CLEARFLAG GraceOnChair and NEWIDLE
+      GraCs2StandIdle apply, and then she walks. GAS walks don't interrupt.
+    - Verified in CS2 212P: she stands on the seat (feet at y 18.2), fidgets
+      there, and climbs down before walking off. DIN/LBY 110A and R33 112P NPCs
+      are unchanged. `tests/test_animation.gd`: 67 checks.
+    - Follow-up (LHI 202P, HandshakeB): after GabLhiChairStand, Gabriel sank
+      ~18 units into the floor. The anim ends with him next to the desk, and
+      `move_and_slide()` pushed the idle capsule down out of the furniture every
+      physics frame. That push used to be undone by the floor snap. The player
+      body now only runs `move_and_slide()` while it has velocity
+      (`player_character.gd`). A restored "height from anim" position is no
+      longer floor-snapped either.
+  - [x] Larry walked out of LHE 202P about 53° off his path. His walk anims have no
+    DOR_LAR act, so the anchored walk took its facing from the hip/shoe triangle
+    of a mid-stride frame. gengine uses the facing helper whenever the actor
+    walks (GetModelFacingDirection scenario A: `IsPlaying() ||
+    IsWalkingExceptTurn()`), and the helper keeps the model's rotation. So a
+    helper that never animated gives its bind-pose arrow
+    (`GK3AnimatedModel.has_played`). Measured over a 457-unit LHE walk: -52.8°
+    before, 0.6° after. `tests/test_animation.gd`: 71 checks (with the next item).
+  - [x] ARM 202P froze after Gabriel's "Not at all." (ChatMosely$ waits on
+    E0NK1239293.YAK). That YAK ships with `14\6,DIALOGUECUE`. `String.to_int()`
+    skipped the backslash and read frame 146 of 17, so the cue never fired.
+    - ANM/YAK numbers are now read like C `atoi`, as gengine does
+      (`StringUtil::ToInt`): `GK3Animation.atoi`.
+    - Nodes past the last frame are clamped to it (gengine
+      Animation::ParseFromData). 28 shipped YAKs put their DIALOGUECUE past the
+      end, e.g. E0V7CT44QS1 at frame 450 of 51.
+    - `tests/test_animation_real.gd` now checks every YAK cue: 7400 YAKs,
+      7377 cues, none past the end.
   - Lip sync (gengine FaceController): LIPSYNCH blends <face>_MOUTHnn onto the
     actor's <face>_FACE texture at FACES.TXT "Mouth Offset" (blinks were added later).
   - Sounds: ANM [SOUNDS] (2D, or 3D at a model or x/y/z with min/max distance; YAK
@@ -1761,6 +1808,19 @@ runtime, so a Sheep compiler was the prerequisite.
   - `tests/test_cursor_hover.gd`: 29 checks; `test_driving_screen.gd`: 76.
 
 ## Still open from Phases 1-3
+
+Watch list (revisit only if they cause trouble):
+- 23 shipped YAKs have no DIALOGUECUE (found 2026-12-05 by the YAK cue check in
+  `tests/test_animation_real.gd`). A dialogue line without a cue never finishes,
+  and neither does a Sheep wait on it. That is the same symptom as the ARM 202P
+  freeze, which was fixed with atoi parsing and late-cue clamping.
+  - 19 are movie or timeblock caption tracks, which play as captions and don't
+    need a cue: 205PEND, 207AEND, 212PBEGIN, 212PEND, 310ABEGIN, CIRCUSANNOUNCE,
+    CIRCUSEMILIO, CIRCUSGABRIEL, CIRCUSGRACE, CIRCUSJEAN, DAY3-1 .. DAY3-9.
+  - 4 are dialogue lines: E0XLOT44QR2, E1AF9J23MP1, E1AFBW23MP1, EABEPHONEFLAPPER.
+    If a StartDialogue reaches one of these, the scene hangs.
+  - If one does hang, check what GK3.exe does when a YAK ends without a cue. The
+    fix may be to finish the line when the YAK animation ends.
 
 Gameplay-blocking:
 - Scene custom classes: all six shipped kinds are ported (CHU, CS2, TE1, TE3, TE5, TE6);
