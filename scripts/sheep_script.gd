@@ -31,6 +31,7 @@ var string_consts := {}            # data offset (int) -> String
 var variables: Array = []          # [{name, type:int, int_value, float_value, string_value}]
 var functions := {}                # name (String) -> bytecode offset (int)
 var bytecode := PackedByteArray()
+var source_text := ""               # Sheep source when compiled at runtime (NVC/SIF), for save games
 
 
 static func is_compiled_sheep(data: PackedByteArray) -> bool:
@@ -130,11 +131,8 @@ func _parse_sys_imports(data: PackedByteArray, offset: int) -> bool:
 		return false
 	var pos := offset + 16 + count * 4
 	for i in count:
-		var name_len := _read_i16(data, pos)
-		# length includes the null terminator
-		pos += 2
-		var func_name := data.slice(pos, pos + name_len - 1).get_string_from_ascii()
-		pos += name_len  # string bytes + null
+		var func_name := _read_name(data, pos)
+		pos += 2 + _read_u16(data, pos) + 1
 		var return_type := _read_i8(data, pos)
 		pos += 1
 		var arg_count := _read_i8(data, pos)
@@ -179,10 +177,8 @@ func _parse_variables(data: PackedByteArray, offset: int) -> bool:
 		return false
 	var pos := offset + 16 + count * 4
 	for i in count:
-		var name_len := _read_i16(data, pos)
-		pos += 2
-		var var_name := data.slice(pos, pos + name_len - 1).get_string_from_ascii()
-		pos += name_len
+		var var_name := _read_name(data, pos)
+		pos += 2 + _read_u16(data, pos) + 1
 		var type := _read_i32(data, pos)
 		pos += 4
 		var entry := { "name": var_name, "type": type, "int_value": 0, "float_value": 0.0, "string_value": "" }
@@ -209,10 +205,8 @@ func _parse_functions(data: PackedByteArray, offset: int) -> bool:
 		return false
 	var pos := offset + 16 + count * 4
 	for i in count:
-		var name_len := _read_i16(data, pos)
-		pos += 2
-		var func_name := data.slice(pos, pos + name_len - 1).get_string_from_ascii()
-		pos += name_len
+		var func_name := _read_name(data, pos)
+		pos += 2 + _read_u16(data, pos) + 1
 		pos += 2  # unknown
 		var code_offset := _read_i32(data, pos)
 		pos += 4
@@ -240,6 +234,19 @@ func _read_i32(data: PackedByteArray, pos: int) -> int:
 	if pos + 4 > data.size():
 		return 0
 	return data.decode_s32(pos)
+
+# Length-prefixed name: u16 length (NOT counting the terminator), the bytes, then
+# a null terminator that the caller must also skip. gengine: ReadString16 + Skip(1).
+func _read_name(data: PackedByteArray, pos: int) -> String:
+	var name_len := _read_u16(data, pos)
+	if pos + 2 + name_len > data.size():
+		return ""
+	return data.slice(pos + 2, pos + 2 + name_len).get_string_from_ascii()
+
+func _read_u16(data: PackedByteArray, pos: int) -> int:
+	if pos + 2 > data.size():
+		return 0
+	return data.decode_u16(pos)
 
 func _read_i16(data: PackedByteArray, pos: int) -> int:
 	if pos + 2 > data.size():

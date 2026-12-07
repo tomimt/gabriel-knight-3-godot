@@ -6,7 +6,9 @@ extends Node
 # - Items are bare name strings, looked up case-insensitively.
 # - Each actor has an unordered set of items; "no actor" = the current player's
 #   inventory. There is one active item per actor (or none).
-# - Validity is art-driven: an item is valid if its textures exist.
+# - Validity: an item is valid if INVENTORYSPRITES.TXT lists it (gengine
+#   IsValidInventoryItem); the value is its texture prefix (<prefix>9 list,
+#   <prefix>3 icon, <prefix>6 close-up). Without the table every item is valid.
 #
 # Register as an AutoLoad named "InventoryManager" (see project.godot).
 
@@ -14,10 +16,15 @@ signal item_added(actor: String, item: String)
 signal item_removed(actor: String, item: String)
 signal active_item_changed(actor: String, item: String)
 
-# The original game resolves these through the asset system; we ask the
-# asset_loader whether the corresponding textures exist.
-var _asset_loader: Node = null
-var _game_data := {}  # asset_loader.load_game_data() result, set via set_game_data
+# gengine InventoryManager::Init: starting items are hard-coded in the engine
+# (gengine notes it found no data for them).
+const STARTING_ITEMS := {
+	"GABRIEL": ["DAGGER", "GABES_PASSPORT", "NOTEPAD", "PRINCE_JAMES_CARD", "R25_ROOM_KEY", "TALISMAN", "TAPE_RECORDER", "WALLET"],
+	"GRACE": ["GRACE_WALLET", "GRACES_PASSPORT", "R25_ROOM_KEY_GRACE", "SKETCHPAD"],
+}
+
+# ITEM (upper) -> texture name prefix, from INVENTORYSPRITES.TXT.
+var _sprite_prefixes := {}
 
 # actor (lower) -> Dictionary of item (lower) -> true  (Dictionary as ordered set)
 var _inventories := {}
@@ -25,21 +32,50 @@ var _inventories := {}
 var _active_items := {}
 
 
-func set_game_data(game_data: Dictionary, asset_loader: Node = null) -> void:
-	_game_data = game_data
-	_asset_loader = asset_loader
+# INVENTORYSPRITES.TXT: one unnamed INI section of "ITEM = prefix" lines; it
+# alone uses "; //" comments (gengine InventoryManager::Init).
+func load_sprite_table(text: String) -> void:
+	_sprite_prefixes.clear()
+	for raw_line in text.split("
+"):
+		var line := raw_line.strip_edges()
+		var comment := line.find("//")
+		if comment >= 0:
+			line = line.substr(0, comment).strip_edges()
+		if line == "" or line.begins_with(";") or line.begins_with("["):
+			continue
+		var eq := line.find("=")
+		if eq <= 0:
+			continue
+		var key := line.substr(0, eq).strip_edges().to_upper()
+		var value := line.substr(eq + 1).strip_edges()
+		if key != "" and value != "":
+			_sprite_prefixes[key] = value
+	_sprite_prefixes["UNDEFINED"] = "UNDEFINED"
 
+func has_sprite_table() -> bool:
+	return not _sprite_prefixes.is_empty()
 
 func is_valid_item(item_name: String) -> bool:
-	# An item is valid if its list texture exists in the BRN index. The original
-	# uses <prefix>_LIST texture presence; GK3 item assets are "INV_<item>...". If
-	# no asset data is loaded yet, treat the item as valid (script-driven testing).
-	if _game_data.is_empty() or _asset_loader == null:
-		return true
-	var probe: Dictionary = _asset_loader.find_asset_with_prefix_and_extension(_game_data, "INV_" + item_name.to_upper(), ".BMP")
-	if probe.is_empty():
-		probe = _asset_loader.find_asset_with_prefix_and_extension(_game_data, "INV_" + item_name.to_upper(), ".TGA")
-	return not probe.is_empty()
+	if _sprite_prefixes.is_empty():
+		return true   # no data loaded (script-driven tests)
+	return _sprite_prefixes.has(item_name.to_upper())
+
+# Texture name prefix for an item; unknown items use UNDEFINED's (gengine
+# GetInventoryItem*Texture).
+func get_texture_prefix(item_name: String) -> String:
+	return str(_sprite_prefixes.get(item_name.to_upper(), _sprite_prefixes.get("UNDEFINED", "UNDEFINED")))
+
+func give_starting_items() -> void:
+	for actor: String in STARTING_ITEMS:
+		for item: String in STARTING_ITEMS[actor]:
+			add_item_for(actor, item)
+
+func is_empty() -> bool:
+	for actor in _inventories:
+		if not (_inventories[actor] as Dictionary).is_empty():
+			return false
+	return true
 
 
 func add_item(item_name: String) -> void:
@@ -128,6 +164,14 @@ func get_actors_with_item(item_name: String) -> Array:
 
 
 # ---- Persistence ----
+
+func get_state() -> Dictionary:
+	return { "inventories": _inventories.duplicate(true), "active_items": _active_items.duplicate(true) }
+
+func set_state(state: Dictionary) -> void:
+	_inventories = (state.get("inventories", {}) as Dictionary).duplicate(true)
+	_active_items = (state.get("active_items", {}) as Dictionary).duplicate(true)
+	item_added.emit("", "")   # HUD refresh
 
 func save_state(path: String = "user://inventory.cfg") -> bool:
 	var cfg := ConfigFile.new()

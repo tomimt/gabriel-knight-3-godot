@@ -6,7 +6,6 @@ const ACTION_PLAY = "play"
 const ACTION_RESTORE = "restore"
 const ACTION_INTRO = "intro"
 const ACTION_QUIT = "quit"
-const PATH_CONFIG_FILE = "res://config/gabriel_knight_3_paths.cfg"
 const ASSET_LOADER_SCRIPT = "res://scripts/asset_loader.gd"
 
 const _MENU_BUTTON_ORDER = [ACTION_QUIT, ACTION_RESTORE, ACTION_PLAY, ACTION_INTRO]
@@ -321,26 +320,12 @@ func _load_menu_texture(loader, game_data: Dictionary, asset_name: String) -> Te
 		return null
 	return ImageTexture.create_from_image(image)
 
+# GK3Paths: <exe dir>/Data and <exe dir>/ffmpeg.exe standalone, the dev config in
+# the editor. (The LZO helper is gone: GK3Lzo decodes in GDScript.)
 func _read_path_config() -> Dictionary:
-	var config = ConfigFile.new()
-	if config.load(PATH_CONFIG_FILE) != OK:
-		return {}
-	var data_dir = str(config.get_value("paths", "DataDir", "")).strip_edges()
-	if data_dir == "":
-		data_dir = str(config.get_value("paths", "data_dir", "")).strip_edges()
-	if data_dir != "":
-		data_dir = data_dir.replace("\\", "/").trim_suffix("/")
-	var lzo_helper = str(config.get_value("paths", "LzoHelper", "")).strip_edges()
-	if lzo_helper.begins_with("res://"):
-		lzo_helper = ProjectSettings.globalize_path(lzo_helper)
-	var ffmpeg = str(config.get_value("paths", "FFmpeg", "ffmpeg")).strip_edges()
-	if ffmpeg.begins_with("res://"):
-		ffmpeg = ProjectSettings.globalize_path(ffmpeg)
-	return {
-		"data_dir": data_dir,
-		"lzo_helper": lzo_helper,
-		"ffmpeg": ffmpeg,
-	}
+	var paths := GK3Paths.resolve()
+	paths["lzo_helper"] = ""
+	return paths
 
 func _prepare_menu_music() -> void:
 	if _asset_loader == null or _game_data.is_empty():

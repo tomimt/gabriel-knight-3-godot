@@ -14,23 +14,12 @@ func _ready():
 	await _run_launch_sequence()
 	await _run_title_menu()
 
+# Native-resolution 3D with a scaled 2D UI: set up by the GameSettings
+# autoload (window mode + content scale), so it applies to every scene.
 func _configure_dynamic_resolution() -> void:
-	var root_window := get_tree().root
-	root_window.content_scale_mode = Window.CONTENT_SCALE_MODE_VIEWPORT
-	root_window.content_scale_aspect = Window.CONTENT_SCALE_ASPECT_IGNORE
-	root_window.content_scale_factor = 1.0
-	_sync_render_resolution_to_window_size()
-	if not root_window.is_connected("size_changed", Callable(self, "_on_root_window_size_changed")):
-		root_window.size_changed.connect(_on_root_window_size_changed)
-
-func _on_root_window_size_changed() -> void:
-	_sync_render_resolution_to_window_size()
-
-func _sync_render_resolution_to_window_size() -> void:
-	var root_window := get_tree().root
-	var size := root_window.size
-	if size.x > 0 and size.y > 0:
-		root_window.content_scale_size = size
+	var settings := get_node_or_null("/root/GameSettings")
+	if settings != null:
+		settings.sync_content_scale()
 
 func _run_launch_sequence() -> void:
 	var launch_packed_scene = ResourceLoader.load(LAUNCH_SEQUENCE_SCENE)
@@ -69,7 +58,7 @@ func _run_title_menu() -> void:
 			menu.show_status("Playing intro...")
 			await _play_long_intro_video()
 			menu.queue_free()
-			_start_interpreter_with_state(DEFAULT_START_LOCATION, DEFAULT_START_TIMEBLOCK)
+			_start_interpreter_with_state(DEFAULT_START_LOCATION, DEFAULT_START_TIMEBLOCK, true)
 			return
 		if action == menu.ACTION_INTRO:
 			menu.set_interaction_enabled(false)
@@ -80,10 +69,15 @@ func _run_title_menu() -> void:
 				menu.set_interaction_enabled(true)
 			continue
 		if action == menu.ACTION_RESTORE:
+			# Save games (GK3SaveManager): the interpreter opens its restore screen.
+			if not GK3SaveManager.list_saves().is_empty():
+				menu.queue_free()
+				_start_interpreter_with_state(DEFAULT_START_LOCATION, DEFAULT_START_TIMEBLOCK, false, true)
+				return
 			if _restore_saved_game():
 				menu.queue_free()
 				return
-			menu.show_status("No restore save found yet.")
+			menu.show_status("No saved games found yet.")
 			continue
 		if action == menu.ACTION_QUIT:
 			get_tree().quit()
@@ -109,7 +103,8 @@ func _start_interpreter() -> void:
 	var startup = _read_startup_config()
 	_start_interpreter_with_state(startup.get("start_location", DEFAULT_START_LOCATION), startup.get("start_timeblock", DEFAULT_START_TIMEBLOCK))
 
-func _start_interpreter_with_state(location: String, timeblock: String) -> void:
+# `new_game`: show the timeblock card first (gengine GEngine::StartGame).
+func _start_interpreter_with_state(location: String, timeblock: String, new_game := false, restore := false) -> void:
 	var packed_scene = ResourceLoader.load(INTERPRETER_SCENE)
 	if not packed_scene:
 		push_error("Could not load interpreter scene: %s" % INTERPRETER_SCENE)
@@ -123,6 +118,8 @@ func _start_interpreter_with_state(location: String, timeblock: String) -> void:
 		normalized_timeblock = DEFAULT_START_TIMEBLOCK
 	scene.set("start_location", normalized_location)
 	scene.set("start_timeblock", normalized_timeblock)
+	scene.set("show_start_timeblock_card", new_game)
+	scene.set("open_load_screen_on_start", restore)
 	add_child(scene)
 	var gp := get_tree().root.get_node_or_null("GameProgress")
 	if gp != null:
