@@ -1,0 +1,17 @@
+# Day 1, 2 PM: Gabriel rents the moped disguised as Mosely (MOP102P.NVC
+# GABRIEL/MOSELY_DISGUISE -> mop102p RentBike$). The function switches ego to
+# GABRIEL_DISGUISED for the cutscene, then back to GABRIEL, hands over the keys
+# and moves to RC1. (In the interpreter, SetActorPosition on the disguised
+# actor used to move the hidden player body and hang its WalkToAnimation.)
+scene MOP 102P
+sheep EgoTakeInvItem("MOSELY_DISGUISE"); EgoTakeInvItem("MOSELYS_PASSPORT_MARKED");
+expect item GABRIEL MOPED_KEYS false
+
+action GABRIEL MOSELY_DISGUISE
+expect nvcount GABRIEL MOSELY_DISGUISE 1
+expect ego GABRIEL
+expect item GABRIEL MOPED_KEYS true
+expect item GABRIEL BINOCULARS true
+expect scored e_102p_mop_disguise_gabe
+expect location RC1
+expect timeblock 102P

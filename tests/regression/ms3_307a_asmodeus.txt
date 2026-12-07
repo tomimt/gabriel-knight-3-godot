@@ -1,0 +1,13 @@
+# Day 3, 7 AM: Grace looks at the Asmodee engraving in the museum (MS3_ALL.NVC
+# ASMODEUS LOOK). Shipped LOOKED_UP_ASMODEUS_ON_SIDNEY repeats
+# NOT_LOOKED_UP_ASMODEUS's `!GetFlag("Asmodeus")`: before the Sidney search she
+# said the "after" line, and after it Gabriel's NOT_SEEN_DEVIL_IN_CHURCH line
+# ("an angel holdin' a devil in chains") played. GK3DataFixups.fix_nvc_logic
+# makes the case check the flag.
+scene MS3 307A
+expect ego GRACE
+expect case ASMODEUS LOOK NOT_LOOKED_UP_ASMODEUS
+action ASMODEUS LOOK
+sheep SetFlag("Asmodeus");
+expect case ASMODEUS LOOK LOOKED_UP_ASMODEUS_ON_SIDNEY
+action ASMODEUS LOOK

@@ -1,0 +1,37 @@
+# Day 1, 10 AM: Gabriel's room (R25) and out to the hall.
+# Score values are GK3.exe's score table (e_110a_r25_tape = 2, e_110a_r25_hanger = 2).
+scene R25 110A
+expect ego GABRIEL
+expect score 0
+expect item GABRIEL TAPE_RECORDER true     # starting inventory
+expect item GABRIEL MASKING_TAPE false
+
+action MASKING_TAPE PICKUP
+expect item GABRIEL MASKING_TAPE true
+expect scored e_110a_r25_tape
+expect score 2
+expect nvcount MASKING_TAPE PICKUP 1
+
+action HANGER PICKUP
+expect item GABRIEL HANGER true
+expect scored e_110a_r25_hanger
+expect score 4
+
+# A second pickup can't score again (score events are awarded once).
+sheep ChangeScore("e_110a_r25_tape");
+expect score 4
+
+action DRESSER OPEN
+expect nvcount DRESSER OPEN 1
+
+# Unlocking the dumb waiter switches its OPEN case from DW_LOCKED to DW_UNLOCKED.
+action DUMB_WAITER_LOCK_R25 TURN_LOCK
+action DUMB_WAITER OPEN
+expect nvcount DUMB_WAITER OPEN 1
+
+# Unlock the hall door; opening it walks Gabriel into the hall.
+action HALL_DOOR_LOCK_R25 TURN_LOCK
+action HALL_DOOR OPEN
+expect location HAL
+expect timeblock 110A
+expect score 4

@@ -1,0 +1,12 @@
+# Day 3, 7 AM: Grace uses the coordinate fixing device (GPS) on herself outside
+# the cave at L'Ermitage (LER307A.NVC GRACE/COORDINATE_FIXING_DEVICE). The first
+# use plays OutCaveGPS + ShowCoord, which sets the GRACE/device count to 2 (the
+# readout is on). The second use matches COORD_ON (INV307A.NVC: count == 2) and
+# HideCoord turns it off again. (The interpreter couldn't click the ego at all,
+# so the item could never be used on Grace.)
+scene LER 307A
+sheep EgoTakeInvItem("COORDINATE_FIXING_DEVICE");
+action GRACE COORDINATE_FIXING_DEVICE
+expect nvcount GRACE COORDINATE_FIXING_DEVICE 2
+action GRACE COORDINATE_FIXING_DEVICE
+expect nvcount GRACE COORDINATE_FIXING_DEVICE 1
