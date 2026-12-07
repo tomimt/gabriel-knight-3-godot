@@ -108,6 +108,8 @@ var _timeblock_change_pending = false        # Sheep SetTime seen, flow not star
 var _driving_follow = 0                      # follow mode for the next driving map open
 var _strings = {}                            # STRINGS.TXT key (lower) -> text, loaded on first use
 var _movies_playing := 0                     # full-screen movies running (_play_movie)
+var _held_movie_layer: CanvasLayer = null    # last frame of a PlayFullScreenMovieX(name, 0) movie
+var _movie_paused_audio: Array = []          # scene sounds the movie layer paused (resumed on close)
 var mouse_look = false
 var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
@@ -350,6 +352,14 @@ func _input(event: InputEvent) -> void:
 	var console = get_node_or_null("DebugConsoleLayer/DebugConsole") as GK3DebugConsole
 	if console != null and console.is_open() and event is InputEventKey:
 		return   # typing goes to the console's edit box
+	if _movies_playing > 0:
+		# The movie layer takes all input (gengine VideoPlayer locks the mouse; Esc
+		# stops the movie, GameCamera gives it priority over action skipping). A
+		# click skips too, as on the timeblock movies.
+		if (event is InputEventMouseButton and event.pressed) or (event is InputEventKey and event.pressed and not event.echo and event.physical_keycode == KEY_ESCAPE):
+			_movie_skip = true
+		get_viewport().set_input_as_handled()
+		return
 	# Right click opens the option bar over the scene and most screens
 	# (gengine GameCamera / OptionBar::CanShow). While it shows, it handles its
 	# own input (any key or click outside closes it).
@@ -1438,7 +1448,7 @@ func _process(delta: float) -> void:
 	_update_hover_cursor(delta)
 	if custom_scene != null:
 		custom_scene.advance(delta)
-	if soundtracks != null:
+	if soundtracks != null and not _is_movie_audio_paused():
 		soundtracks.advance(delta)
 	_check_scene_triggers()
 	# A background script starting an action hides the bar (gengine ActionBar::OnUpdate).
@@ -4652,6 +4662,9 @@ func _run_timeblock_change(new_timeblock: String, done: Callable) -> void:
 	await _play_movie(old_timeblock + "end")
 	if flow != _timeblock_flow_id:
 		return
+	# gengine GameProgress::StartTimeblock hides the video player (a held
+	# PlayFullScreenMovieX(name, 0) frame when the timeblock has no end movie).
+	_release_held_movie()
 	# New timeblock now (the card shows it); still "changing" until Continue, so a
 	# save made on the card reloads to the card (gengine LoadInternal).
 	if scene_logic.progress != null:
@@ -4689,10 +4702,43 @@ func _get_timeblock_screen() -> GK3TimeblockScreen:
 	layer.add_child(screen)
 	return screen
 
-# Plays a GK3 movie (Bink in DataDir, converted to Ogg Theora with the launch
-# sequence's bridge/FFmpeg helpers) fullscreen; click or Esc skips. Returns at
-# once if the movie doesn't exist (most timeblocks have none).
-func _play_movie(movie_name: String) -> void:
+# Sheep / timeblock movie name -> the base name of its Data file. The shipped
+# scripts pass names both with and without the extension ("DAY2-1.bik",
+# "DAY3-1"); GK3.exe strips it the same way for the caption YAK (FUN_004d8021),
+# gengine VideoHelper maps both forms to one file.
+static func movie_base_name(movie_name: String) -> String:
+	if movie_name.get_extension().to_lower() in ["bik", "avi"]:
+		return movie_name.get_basename()
+	return movie_name
+
+# Where a movie is drawn in an area (gengine VideoPlayer::RefreshUI, letterbox on):
+# fullscreen fits the area keeping the aspect ratio, but never above 2x the
+# movie's size (the original engine's limit); not fullscreen (PlayMovie) is the
+# movie's own size. Centred either way.
+static func movie_rect(area: Vector2, video: Vector2, fullscreen: bool) -> Rect2:
+	if video.x <= 0.0 or video.y <= 0.0:
+		return Rect2(Vector2.ZERO, area)
+	var s := 1.0
+	if fullscreen:
+		var box := Vector2(minf(area.x, video.x * 2.0), minf(area.y, video.y * 2.0))
+		s = minf(box.x / video.x, box.y / video.y)
+	var size := video * s
+	return Rect2((area - size) * 0.5, size)
+
+# Plays a GK3 movie (Bink/AVI in DataDir, converted to Ogg Theora with the launch
+# sequence's bridge/FFmpeg helpers); Esc or a click skips. Returns at once if the
+# movie doesn't exist (most timeblocks have none).
+# - fullscreen=false is Sheep PlayMovie: native size over a translucent black
+#   backdrop (gengine VideoPlayer::Play, alpha 160).
+# - autoclose=false (PlayFullScreenMovieX(name, 0)) keeps the movie layer with its
+#   last frame after the movie (gengine VideoPlayer mAutoclose). The shipped
+#   scripts always follow those with SetLocation or another movie, so the frame
+#   covers the change. It goes when the next movie starts, the next scene loads or
+#   the timeblock flow hides it (`_release_held_movie`).
+# - The movie layer pauses the scene's sounds and soundtracks and resumes them when
+#   it closes (gengine VideoPlayer: mLayer.OverrideAudioState(true), Layer::Pushed).
+func _play_movie(movie_name: String, autoclose := true, fullscreen := true) -> void:
+	var base_name := movie_base_name(movie_name)
 	var helper = load("res://scripts/launch_sequence.gd").new()
 	var paths: Dictionary = helper._read_path_config()
 	var data_dir = str(paths.get("data_dir", ""))
@@ -4701,14 +4747,14 @@ func _play_movie(movie_name: String) -> void:
 		var dir = DirAccess.open(data_dir)
 		if dir != null:
 			for file_name in dir.get_files():
-				if file_name.get_basename().nocasecmp_to(movie_name) == 0 and file_name.get_extension().to_lower() in ["bik", "avi"]:
+				if file_name.get_basename().nocasecmp_to(base_name) == 0 and file_name.get_extension().to_lower() in ["bik", "avi"]:
 					source = file_name
 					break
 	if source == "":
 		helper.free()
 		return
 	print("Movie: %s" % source)
-	var video_path = helper._resolve_clip_video_path(paths, source, movie_name.to_lower() + ".ogv")
+	var video_path = helper._resolve_clip_video_path(paths, source, base_name.to_lower() + ".ogv")
 	var stream = helper._load_video_stream_for_path(video_path) if video_path != "" else null
 	if helper.ffmpeg_missing:
 		_show_timed_notice(helper.FFMPEG_NOTICE, helper.FFMPEG_NOTICE_SECONDS)
@@ -4719,34 +4765,79 @@ func _play_movie(movie_name: String) -> void:
 	var layer = CanvasLayer.new()
 	layer.layer = 40
 	add_child(layer)
-	var black = ColorRect.new()
-	black.color = Color.BLACK
-	black.set_anchors_preset(Control.PRESET_FULL_RECT)
-	black.mouse_filter = Control.MOUSE_FILTER_IGNORE   # clicks reach _unhandled_input (skip)
-	layer.add_child(black)
+	var backdrop = ColorRect.new()
+	backdrop.color = Color.BLACK if fullscreen else Color(0, 0, 0, 160.0 / 255.0)
+	backdrop.set_anchors_preset(Control.PRESET_FULL_RECT)
+	backdrop.mouse_filter = Control.MOUSE_FILTER_IGNORE   # clicks reach _unhandled_input (skip)
+	layer.add_child(backdrop)
 	var player = VideoStreamPlayer.new()
 	player.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	player.set_anchors_preset(Control.PRESET_FULL_RECT)
 	player.expand = true
 	player.stream = stream
-	layer.add_child(player)
+	backdrop.add_child(player)
+	var relayout = func() -> void:
+		var texture: Texture2D = player.get_video_texture()
+		var rect := movie_rect(backdrop.size, texture.get_size() if texture != null else Vector2.ZERO, fullscreen)
+		player.position = rect.position
+		player.size = rect.size
+	backdrop.resized.connect(relayout)
+	_pause_scene_audio()
 	player.play()
+	relayout.call()
+	# The new movie covers a previous one's held frame; the audio stays paused.
+	_release_held_movie(false)
 	_movies_playing += 1
 	# Captions: <movie>.YAK runs as an animation from the movie's start and
 	# stops with it (GK3.exe FUN_004d8021 loads it, FUN_004d8378 starts it).
-	var caption_yak = movie_name.get_basename().to_upper() + ".YAK"
+	var caption_yak = base_name.to_upper() + ".YAK"
 	var has_captions = not asset_loader.find_asset(current_result_data, caption_yak).is_empty()
 	if has_captions:
 		_get_animator().start(caption_yak, { "is_yak": true })
 	_movie_skip = false
 	while player.is_playing() and not _movie_skip:
+		relayout.call()   # the frame size is known once the first frame decodes
 		await get_tree().process_frame
-	player.stop()
 	if has_captions:
 		_get_animator().stop(caption_yak)
 		_clear_timed_captions(caption_yak)
 	_movies_playing -= 1
-	layer.queue_free()
+	if not is_instance_valid(layer):
+		return
+	if autoclose:
+		player.stop()
+		layer.queue_free()
+		_resume_scene_audio()
+	else:
+		player.paused = true   # the current (last) frame stays up
+		_held_movie_layer = layer
+
+# Closes a held PlayFullScreenMovieX(name, 0) layer (gengine VideoPlayer::Hide).
+func _release_held_movie(resume_audio := true) -> void:
+	if _held_movie_layer != null and is_instance_valid(_held_movie_layer):
+		_held_movie_layer.queue_free()
+	_held_movie_layer = null
+	if resume_audio:
+		_resume_scene_audio()
+
+func _is_movie_audio_paused() -> bool:
+	return _movies_playing > 0 or _held_movie_layer != null
+
+# gengine AudioManager::SaveAudioState(sfx, vo, ambient): pauses every playing
+# sound (Sheep/ANM/YAK sounds and soundtrack sounds); soundtracks don't advance
+# while a movie layer is up (`_process`).
+func _pause_scene_audio() -> void:
+	for group in ["gk3_sounds", "gk3_soundtrack_sounds"]:
+		for player in get_tree().get_nodes_in_group(group):
+			if player.has_method("is_playing") and player.is_playing() and not player.stream_paused:
+				player.stream_paused = true
+				_movie_paused_audio.append(player)
+
+# gengine AudioManager::RestoreAudioState (Layer::Popped).
+func _resume_scene_audio() -> void:
+	for player in _movie_paused_audio:
+		if is_instance_valid(player):
+			player.stream_paused = false
+	_movie_paused_audio.clear()
 
 # ---- Remaining scene sysfuncs (queries, moods, soundtracks, screens, ...) ----
 
@@ -4833,7 +4924,9 @@ func _on_scene_request(kind: String, args: Array, done: Callable) -> void:
 			_clear_region(str(args[0]), int(args[1]), str(args[3]), done)
 			return
 		"movie":
-			await _play_movie(str(args[0]))
+			# [name, autoclose, fullscreen]: PlayFullScreenMovie = autoclose 1,
+			# PlayFullScreenMovieX passes its own, PlayMovie is not fullscreen.
+			await _play_movie(str(args[0]), int(args[1]) != 0, args.size() < 3 or bool(args[2]))
 		"death_screen":
 			_show_death_screen()
 		"finished_screen":
@@ -8490,6 +8583,7 @@ func _change_location(location: String, done := Callable()) -> void:
 				done.call()
 			return
 		if same:
+			_release_held_movie()   # no scene load would close it
 			if done.is_valid():
 				done.call()
 			return
@@ -8538,6 +8632,9 @@ func _change_scene(location: String, timeblock: String, done: Callable) -> void:
 
 # Loads the scene's NVC action sets and runs SCENE:ENTER (gengine Scene::Enter).
 func _enter_scene_logic(result_data: Dictionary, report: Label, location_key: String) -> void:
+	# The new scene is built: a held movie frame (PlayFullScreenMovieX(name, 0)
+	# followed by SetLocation) has covered the change and can go.
+	_release_held_movie()
 	if scene_logic == null:
 		return
 	var general_actions = []

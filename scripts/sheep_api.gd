@@ -442,6 +442,9 @@ func _register_all() -> void:
 	r.call("ClearRegion", func(actor: String, region: int, accuracy: float, exit_position: String) -> void: _request("clear_region", [actor, region, accuracy, exit_position], true), true)
 	r.call("PlayFullScreenMovie", func(movie: String) -> void: _request("movie", [movie, 1], true), true)
 	r.call("PlayFullScreenMovieX", func(movie: String, autoclose: int) -> void: _request("movie", [movie, autoclose], true), true)
+	# Not used by the shipped scripts (MiniConsole only): native size, autoclose
+	# (gengine SheepAPI_Rendering PlayMovie -> PlayVideoWithCaptions(name, false, true)).
+	r.call("PlayMovie", func(movie: String) -> void: _request("movie", [movie, 1, false], true), true)
 	r.call("ShowDeathLayer", func() -> void: _request("death_screen", [], false))
 	r.call("FinishedScreen", func() -> void: _request("finished_screen", [], false))
 	r.call("SetScene", func(scene: String) -> void: _request("set_scene", [scene], false))

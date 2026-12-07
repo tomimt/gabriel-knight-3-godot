@@ -2034,6 +2034,29 @@ Fidelity / polish:
   `interpreter._play_movie` (launch-sequence conversion helpers). A separate
   `cinematic_player.gd` turned out unnecessary. Movie captions: `<movie>.YAK` starts
   with the movie (see "Movie captions").
+- [x] Movie hook audit (2026-12-07). The shipped data plays movies from 13 compiled
+  Sheep calls only; no NVC/SIF Sheep plays one. The calls: ARM202P DAY2-1/2-2, CSE303P DAY3-1,
+  GRI_ALL DAY3-2, R27306P DAY3-3, R25309P DAY3-4, TE4 DAY3-5, TE6 DAY3-6..B. The other
+  movies are the timeblock begin/end movies, the launch clips (Sierra/intro) and Sidney's AVIs. Fixed:
+  - Names with an extension ("DAY2-1.bik", 11 of the 13 calls) never matched a Data
+    file, so those movies were skipped silently. `interpreter.movie_base_name` strips
+    .bik/.avi (gengine VideoHelper).
+  - PlayFullScreenMovieX autoclose was ignored. With 0, the last frame stays up (gengine
+    VideoPlayer mAutoclose); every such call is followed by SetLocation or another
+    movie. The frame is released when the next movie starts, the next scene loads
+    (`_enter_scene_logic`), on a same-location SetLocation, or by the timeblock flow
+    (GameProgress::StartTimeblock Hide).
+  - Movies were stretched to the window. They now keep their aspect ratio, centred and
+    capped at 2x the movie size (`interpreter.movie_rect`, gengine VideoPlayer::RefreshUI).
+  - Sheep movies couldn't be skipped and clicks reached the 3D scene. The movie now takes all
+    input; Esc or a click skips it.
+  - The movie layer pauses scene sounds and soundtracks and resumes them on close
+    (gengine Layer::Pushed / AudioManager::SaveAudioState).
+  - PlayMovie registered (gengine SheepAPI_Rendering: native size, translucent backdrop).
+  - Unreferenced by any script or by the exe: day1-1, day1-2, day2-3, day2-4, day3-c and day3-d
+    (left unplayed). The Sidney suspect-scan AVIs are still not ported.
+  - Tested: `tests/test_movie_playback.gd` — 13 checks, 0 failures; `test_sheep_api.gd`
+    90 checks; `test_sheep_api_real.gd` checks all 13 movie names resolve in Data.
 
 ## Phase 5 — Debug/parity tooling
 
