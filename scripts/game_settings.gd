@@ -46,6 +46,10 @@ extends Node
 #   extended_hints  port addition, off by default: the option bar's hint button
 #                works everywhere, not only on the driving map, and opens tiered
 #                hints for what is left this timeblock (GK3HintBook, config/hints.cfg)
+#   esc_skip     what Esc skips in the scene: "action" (original, default) fast-
+#                forwards the whole current action (gengine GameCamera ESC ->
+#                Scene::SkipCurrentAction); "line" (port addition) ends only the
+#                dialogue line being spoken. With no action, both skip walks.
 
 signal changed            # font style / text scale
 signal controls_changed   # mouse look / camera move speed
@@ -57,6 +61,8 @@ signal gameplay_changed   # cinematics / camera glide / captions
 const PATH := "user://settings.cfg"
 const FONT_ORIGINAL := "original"
 const FONT_MODERN := "modern"
+const ESC_SKIP_ACTION := "action"
+const ESC_SKIP_LINE := "line"
 const TEXT_SCALES := [0.0, 1.0, 1.5, 2.0, 3.0, 4.0]
 const SPEED_MIN := 0.1
 const SPEED_MAX := 5.0
@@ -90,6 +96,7 @@ var cinematics := true
 var camera_glide := true
 var captions := true
 var extended_hints := false
+var esc_skip := ESC_SKIP_ACTION
 var path := PATH   # tests point this elsewhere
 
 
@@ -169,6 +176,8 @@ func load_settings() -> void:
 	camera_glide = bool(cfg.get_value("game", "camera_glide", true))
 	captions = bool(cfg.get_value("game", "captions", true))
 	extended_hints = bool(cfg.get_value("game", "extended_hints", false))
+	var skip := str(cfg.get_value("game", "esc_skip", ESC_SKIP_ACTION))
+	esc_skip = skip if skip in [ESC_SKIP_ACTION, ESC_SKIP_LINE] else ESC_SKIP_ACTION
 
 func save_settings() -> void:
 	var cfg := ConfigFile.new()
@@ -195,6 +204,7 @@ func save_settings() -> void:
 	cfg.set_value("game", "camera_glide", camera_glide)
 	cfg.set_value("game", "captions", captions)
 	cfg.set_value("game", "extended_hints", extended_hints)
+	cfg.set_value("game", "esc_skip", esc_skip)
 	cfg.save(path)
 
 # ---- Audio (option bar sound section) ----
@@ -266,6 +276,13 @@ func set_extended_hints(enabled: bool) -> void:
 	if enabled == extended_hints:
 		return
 	extended_hints = enabled
+	save_settings()
+	gameplay_changed.emit()
+
+func set_esc_skip(mode: String) -> void:
+	if mode == esc_skip or not mode in [ESC_SKIP_ACTION, ESC_SKIP_LINE]:
+		return
+	esc_skip = mode
 	save_settings()
 	gameplay_changed.emit()
 

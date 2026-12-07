@@ -52,6 +52,7 @@ var is_inventory_item := func(_verb: String) -> bool: return false
 var is_verb := func(verb: String) -> bool: return not is_topic.call(verb)
 
 var current_action: Dictionary = {}
+var action_started_msec := 0   # when current_action started (action skip stops sounds from then on)
 var _current_user_initiated := false
 # Name of the active conversation ("" = none; Sheep SetConversation/EndConversation).
 var in_conversation := func() -> bool: return false
@@ -427,6 +428,7 @@ func execute(action: Dictionary, finish := Callable(), user_initiated := true) -
 		push_warning("GK3ActionManager: skipping %s - another action is in progress" % describe(action))
 		return false
 	current_action = action
+	action_started_msec = Time.get_ticks_msec()
 	_current_user_initiated = user_initiated
 	action_started.emit(action)
 	var script: SheepScript = action.get("script")

@@ -2057,6 +2057,27 @@ Fidelity / polish:
     (left unplayed). The Sidney suspect-scan AVIs are still not ported.
   - Tested: `tests/test_movie_playback.gd` — 13 checks, 0 failures; `test_sheep_api.gd`
     90 checks; `test_sheep_api_real.gd` checks all 13 movie names resolve in Data.
+- [x] Esc skip (2026-12-07). Original behavior (gengine GameCamera ESC): the action bar, then
+  the option bar, then a playing movie, else Scene::SkipCurrentAction. With an action
+  playing, ActionManager::PerformPendingActionSkip stops the sounds that started with
+  the action, runs the game world in 0.1 s steps until the action ends (no new sounds,
+  captions or movies; walks jump to their ends, Walker::SkipToEnd), stops the sounds
+  again and hides the captions. With no action, every walking actor skips to the end of
+  its walk.
+  - `interpreter._skip_current_action` / `_advance_game_world`: 100 steps (10 s of game
+    time) per frame until the action ends (most end within the first frame), cap 900 s.
+    Sheep timers/VM, animator, fidgets, head turns, custom scenes, glides and walks
+    advance. Stopped sounds call their `done`, so PlaySound waits go on. A timeblock change ends the skip, and its movies still play.
+  - Port addition, GameSettings `esc_skip` ("action" default / "line"; options panel
+    "Esc skips"): "line" ends only the YAK being spoken (`GK3Animator.skip_yak`: the rest
+    of its frames run without sounds/captions, so its DIALOGUECUE starts the next line or
+    finishes the dialogue, and its last LIPSYNCH rests the mouth). With no action, both
+    modes skip walks.
+  - Not done: gengine's SkipToEnd special cases (walk-to-see targets); soundtracks don't
+    advance during the skip (gengine SoundtrackPlayer also ignores it).
+  - Tested: `tests/test_esc_skip.gd` — 21 checks, 0 failures; `tests/test_action_skip_real.gd`
+    (R25 110A: a 60 s timer+walk action and a 3-line VO action end on Esc; line mode
+    advances one line) — 12 checks, 0 failures.
 
 ## Phase 5 — Debug/parity tooling
 

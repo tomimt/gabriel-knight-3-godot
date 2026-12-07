@@ -24,6 +24,7 @@ var _look_value: Label
 var _move_value: Label
 var _free_camera: CheckBox
 var _extended_hints: CheckBox
+var _esc_skip: OptionButton
 var _modern_lighting: CheckBox
 var _modern_shadows: CheckBox
 var _prop_shadows: CheckBox
@@ -110,6 +111,17 @@ func _init() -> void:
 		if settings != null:
 			settings.set_ui_scale(float(GameSettingsScales.values()[i])))
 	grid.add_child(_ui_scale)
+	var skip_label := Label.new()
+	skip_label.text = "Esc skips"
+	grid.add_child(skip_label)
+	_esc_skip = OptionButton.new()
+	_esc_skip.add_item("Whole action (original)")
+	_esc_skip.add_item("One dialogue line")
+	_esc_skip.tooltip_text = "Original: Esc jumps to the end of the current conversation or cutscene. One line: Esc ends only the line being spoken."
+	_esc_skip.item_selected.connect(func(i: int) -> void:
+		if settings != null:
+			settings.set_esc_skip("line" if i == 1 else "action"))
+	grid.add_child(_esc_skip)
 	_look_speed = _add_speed_row(grid, "Mouse look speed")
 	_look_value = grid.get_child(grid.get_child_count() - 1).get_child(1)
 	_look_speed.value_changed.connect(func(v: float) -> void:
@@ -264,6 +276,7 @@ func open() -> void:
 		_move_value.text = "%.1fx" % float(settings.camera_move_speed)
 		_free_camera.set_pressed_no_signal(bool(settings.debug_free_camera))
 		_extended_hints.set_pressed_no_signal(bool(settings.extended_hints))
+		_esc_skip.select(1 if str(settings.get("esc_skip")) == "line" else 0)
 		_modern_lighting.set_pressed_no_signal(bool(settings.modern_lighting))
 		_modern_shadows.set_pressed_no_signal(bool(settings.modern_shadows))
 		_prop_shadows.set_pressed_no_signal(bool(settings.prop_shadows))

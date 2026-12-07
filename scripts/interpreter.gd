@@ -110,6 +110,7 @@ var _strings = {}                            # STRINGS.TXT key (lower) -> text, 
 var _movies_playing := 0                     # full-screen movies running (_play_movie)
 var _held_movie_layer: CanvasLayer = null    # last frame of a PlayFullScreenMovieX(name, 0) movie
 var _movie_paused_audio: Array = []          # scene sounds the movie layer paused (resumed on close)
+var _action_skipping := false                # Esc action skip fast-forward running (_skip_current_action)
 var mouse_look = false
 var _ego_skip_walk_start = false   # set by an off-screen skip: next walk has no start anim   # M / middle click: the mouse turns the camera instead of interacting
 var _cursor_cache = {}            # .CUR name -> { texture, hotspot } or null
@@ -392,7 +393,11 @@ func _input(event: InputEvent) -> void:
 				set_mouse_look(false)
 				get_viewport().set_input_as_handled()
 				return
-			_close_option_bar()
+			# gengine GameCamera ESC: the option bar first, else skip.
+			if _option_bar_visible():
+				_close_option_bar()
+			elif not _ui_screen_showing():
+				_on_escape_skip()
 			return
 		if physical_keycode == KEY_M:
 			set_mouse_look(not mouse_look)
@@ -3810,7 +3815,9 @@ func _sound_stream(sound_name: String) -> AudioStream:
 # min/max distance in GK3 units). `done` fires when it ends (or right away).
 # kind picks the audio bus (GameSettings.bus_for): "sfx", "dialogue" or "music".
 func _play_sound(sound_name: String, volume := 100, world_position: Variant = null, min_distance := 0.0, max_distance := 0.0, done := Callable(), kind := "sfx") -> Node:
-	var stream = _sound_stream(sound_name)
+	# No new sounds during an action skip (gengine SoundAnimNode::Play; the
+	# skip stops the rest with AudioManager::StopOnOrAfterFrame).
+	var stream = null if _action_skipping else _sound_stream(sound_name)
 	if stream == null:
 		if done.is_valid():
 			done.call()
@@ -3839,6 +3846,8 @@ func _play_sound(sound_name: String, volume := 100, world_position: Variant = nu
 		player = p2
 		p2.play()
 	player.set_meta("sound_name", sound_name.to_upper())
+	player.set_meta("started_msec", Time.get_ticks_msec())
+	player.set_meta("done", done)   # an action skip stops the sound and calls it
 	player.add_to_group("gk3_sounds")
 	player.finished.connect(func() -> void:
 		player.queue_free()
@@ -3872,7 +3881,9 @@ func _on_animation_sound(node: Dictionary) -> void:
 	var min_d = args[dist_index].to_float() if args.size() > dist_index else 0.0
 	var max_d = args[dist_index + 1].to_float() if args.size() > dist_index + 1 else 0.0
 	# YAK sounds are the dialogue (VO) lines.
-	_play_sound(str(node.sound), int(node.get("volume", 100)), position, min_d, max_d, Callable(), "dialogue" if bool(node.get("is_yak", false)) else "sfx")
+	var player = _play_sound(str(node.sound), int(node.get("volume", 100)), position, min_d, max_d, Callable(), "dialogue" if bool(node.get("is_yak", false)) else "sfx")
+	if player != null:
+		player.set_meta("anim", str(node.get("anim", "")).to_upper())   # a skipped YAK stops its VO
 
 func _on_sheep_sound(kind: String, sound_name: String, done: Callable) -> void:
 	match kind:
@@ -3931,7 +3942,7 @@ func _caption_label() -> Label:
 # The speaker picks the caption font/color (gengine CaptionsOverlay, FONTCOLOR.TXT).
 func _show_caption(text: String, speaker := "") -> void:
 	# Captions off (option bar game options; gengine CaptionsOverlay::AddCaption).
-	if not _setting_bool("captions", true):
+	if not _setting_bool("captions", true) or _action_skipping:
 		return
 	_caption_serial += 1
 	var label = _caption_label()
@@ -3953,7 +3964,7 @@ func _finish_caption(delay := 0.4) -> void:
 # stack, newest at the bottom (gengine CaptionsOverlay stacking). Drawn above
 # full-screen movies (their captions come from <movie>.YAK).
 func _show_timed_caption(text: String, speaker: String, seconds: float, anim := "") -> void:
-	if not _setting_bool("captions", true):
+	if not _setting_bool("captions", true) or _action_skipping:
 		return
 	var box = get_node_or_null("TimedCaptionLayer/Lines") as VBoxContainer
 	if box == null:
@@ -4738,6 +4749,11 @@ static func movie_rect(area: Vector2, video: Vector2, fullscreen: bool) -> Rect2
 # - The movie layer pauses the scene's sounds and soundtracks and resumes them when
 #   it closes (gengine VideoPlayer: mLayer.OverrideAudioState(true), Layer::Pushed).
 func _play_movie(movie_name: String, autoclose := true, fullscreen := true) -> void:
+	# An action skip doesn't play movies (gengine SheepAPI_Rendering
+	# PlayFullScreenMovie: `if(!gActionManager.IsSkippingCurrentAction())`).
+	# The timeblock flow's own movies still play (GameProgress uses VideoHelper).
+	if _action_skipping and not changing_timeblock:
+		return
 	var base_name := movie_base_name(movie_name)
 	var helper = load("res://scripts/launch_sequence.gd").new()
 	var paths: Dictionary = helper._read_path_config()
@@ -4838,6 +4854,117 @@ func _resume_scene_audio() -> void:
 		if is_instance_valid(player):
 			player.stream_paused = false
 	_movie_paused_audio.clear()
+
+# ---- Esc skip (gengine GameCamera ESC -> Scene::SkipCurrentAction) ----
+
+const ACTION_SKIP_STEP := 0.1              # gengine PerformPendingActionSkip: UpdateGameWorld(0.1f)
+const ACTION_SKIP_STEPS_PER_FRAME := 100   # 10 s of game time per rendered frame
+const ACTION_SKIP_MAX_SECONDS := 900.0     # give up on an action that never ends
+
+# Esc in the scene (no screen, action bar or option bar up). GameSettings
+# esc_skip "action" (original): skip the current action. "line" (port
+# addition): end the dialogue line being spoken. With no action, both skip
+# walks (gengine Scene::SkipCurrentAction).
+func _on_escape_skip() -> void:
+	if scene_logic == null or not scene_logic.is_ready() or _action_skipping or changing_timeblock:
+		return
+	var acting: bool = scene_logic.actions.is_action_playing()
+	var settings = _settings()
+	var mode = str(settings.get("esc_skip")) if settings != null and settings.get("esc_skip") != null else "action"
+	if mode == "line":
+		if not _skip_dialogue_line() and not acting:
+			_skip_walks()
+	elif acting:
+		_skip_current_action()
+	else:
+		_skip_walks()
+
+# One-line skip: the newest YAK ends now (GK3Animator.skip_yak runs its cue, so
+# the next line starts or the dialogue finishes); its VO and timed captions go.
+func _skip_dialogue_line() -> bool:
+	var yak := _get_animator().skip_yak()
+	if yak == "":
+		return false
+	var key := yak.to_upper()
+	for player in get_tree().get_nodes_in_group("gk3_sounds"):
+		if str(player.get_meta("anim", "")) == key:
+			player.stop()
+			player.remove_from_group("gk3_sounds")
+			player.queue_free()
+	_clear_timed_captions(key)
+	if dialogue_manager == null or not dialogue_manager.is_playing():
+		_finish_caption(0.0)
+	return true
+
+# Every walking actor (ego or not) jumps to the end of its walk (gengine
+# Walker::SkipToEnd; Scene::SkipCurrentAction skips all walkers).
+func _skip_walks() -> void:
+	if player_body != null and is_instance_valid(player_body) and player_body.is_walking():
+		player_body.skip_to_end()
+	if not _npc_walks.is_empty():
+		_update_npc_walks(1.0e6)
+
+# gengine ActionManager::PerformPendingActionSkip: stop the sounds that started
+# with the action, run the game world in 0.1 s steps (no sounds, captions or
+# movies; walks jump to their ends) until the action is over, stop the sounds
+# again and clear the captions. gengine does it within one update; here up to
+# ACTION_SKIP_STEPS_PER_FRAME steps run per frame, so anything waiting on a
+# frame or signal can still resolve (most actions end within the first frame).
+func _skip_current_action() -> void:
+	var actions = scene_logic.actions
+	var since: int = actions.action_started_msec
+	print("Action skip: %s" % GK3ActionManager.describe(actions.current_action))
+	_action_skipping = true
+	_stop_sounds_since(since)
+	var elapsed := 0.0
+	while actions.is_action_playing() and elapsed < ACTION_SKIP_MAX_SECONDS and not changing_timeblock:
+		for _i in ACTION_SKIP_STEPS_PER_FRAME:
+			_advance_game_world(ACTION_SKIP_STEP)
+			elapsed += ACTION_SKIP_STEP
+			if not actions.is_action_playing() or changing_timeblock:
+				break
+		if actions.is_action_playing() and not changing_timeblock:
+			await get_tree().process_frame
+			if not is_instance_valid(self) or scene_logic == null:
+				return
+	if actions.is_action_playing() and not changing_timeblock:
+		push_warning("Action skip: %s still running after %.0f s" % [GK3ActionManager.describe(actions.current_action), elapsed])
+	_stop_sounds_since(since)
+	_finish_caption(0.0)
+	_clear_timed_captions()
+	_action_skipping = false
+
+# Stops the scene sounds started at or after `since_msec` and calls their
+# `done`, so a Sheep PlaySound wait carries on (gengine StopOnOrAfterFrame).
+func _stop_sounds_since(since_msec: int) -> void:
+	for player in get_tree().get_nodes_in_group("gk3_sounds"):
+		if not player.has_meta("started_msec") or int(player.get_meta("started_msec")) < since_msec:
+			continue
+		var done: Callable = player.get_meta("done", Callable())
+		player.stop()
+		player.remove_from_group("gk3_sounds")
+		player.queue_free()
+		if done.is_valid():
+			done.call()
+
+# One step of game time for the action skip: the time-driven parts of
+# `_process`, the animator and the Sheep timers/VM.
+func _advance_game_world(delta: float) -> void:
+	_skip_walks()
+	var camera = get_node_or_null("Camera3D") as Camera3D
+	if camera != null:
+		_update_camera_glide(camera, CAMERA_GLIDE_DURATION)
+	_update_fidgets(delta)
+	_update_heads(delta)
+	if custom_scene != null:
+		custom_scene.advance(delta)
+	_get_animator().advance(delta)
+	if player_body != null and is_instance_valid(player_body):
+		_ground_player_body()
+		_update_ego_walk_animation()
+	if scene_logic != null and scene_logic.api != null:
+		scene_logic.api.advance_time(delta)
+		scene_logic.api.vm.tick()
 
 # ---- Remaining scene sysfuncs (queries, moods, soundtracks, screens, ...) ----
 

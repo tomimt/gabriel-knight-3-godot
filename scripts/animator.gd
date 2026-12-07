@@ -89,6 +89,33 @@ func start(anim_name: String, params := {}) -> bool:
 		_execute_frame(state, f)
 	return true
 
+# Keywords a skipped YAK doesn't run (its lines would only flash up).
+const SKIPPED_KEYWORDS := ["CAPTION", "SPEAKERCAPTION"]
+
+# Ends the newest playing YAK now (Esc in one-line skip mode). Its remaining
+# frames run at once without sounds or captions, so its DIALOGUECUE (the next
+# line), SPEAKER changes and last LIPSYNCH (mouth at rest) still happen; then
+# its finish callback runs. Returns the YAK's name, or "" if none plays.
+func skip_yak() -> String:
+	var state: Dictionary = {}
+	for i in range(_states.size() - 1, -1, -1):
+		if not _states[i].done and _states[i].get("is_yak", false):
+			state = _states[i]
+			break
+	if state.is_empty():
+		return ""
+	var anim: GK3Animation = state.anim
+	state["skipping"] = true
+	for f in range(int(state.frame) + 1, anim.frame_count):
+		state.frame = f   # not "catching up": the frame's events run
+		_execute_frame(state, f)
+	state.done = true
+	_states.erase(state)
+	var finish: Callable = state.finish
+	if finish.is_valid():
+		finish.call()
+	return anim.name
+
 func is_playing(anim_name: String) -> bool:
 	var key := anim_name.to_upper().trim_suffix(".ANM")
 	for state: Dictionary in _states:
@@ -192,7 +219,7 @@ func _execute_frame(state: Dictionary, frame: int) -> void:
 				if not catching_up:
 					camera_requested.emit(str(node.camera), bool(node.glide))
 			GK3Animation.NODE_SOUND:
-				if not catching_up:
+				if not catching_up and not state.get("skipping", false):
 					var sound := node.duplicate()
 					sound["anim"] = anim.name
 					sound["is_yak"] = state.get("is_yak", false)
@@ -202,7 +229,7 @@ func _execute_frame(state: Dictionary, frame: int) -> void:
 			GK3Animation.NODE_SCENE_TEXTURE:
 				scene_texture_requested.emit(str(node.scene), str(node.model), str(node.texture))
 			GK3Animation.NODE_GK3:
-				if not catching_up:
+				if not catching_up and not (state.get("skipping", false) and str(node.keyword) in SKIPPED_KEYWORDS):
 					gk3_event.emit(str(node.keyword), node.args, { "anim": anim.name, "is_yak": state.get("is_yak", false), "frame": int(node.get("frame", 0)), "frame_seconds": 1.0 / float(anim.frames_per_second) })
 
 # gengine VertexAnimNode::Play (no parenting yet).

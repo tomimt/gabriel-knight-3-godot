@@ -83,6 +83,18 @@ func stop_walking() -> void:
 	_finish = Callable()
 	_stop_check = Callable()
 
+# Warps to the end of the current walk and finishes it, facing the final yaw
+# (gengine Walker::SkipToEnd: Esc walk skip, and walks during an action skip).
+func skip_to_end() -> void:
+	if _target_position != null:
+		var last: Vector3 = _waypoints.back() if not _waypoints.is_empty() else _target_position
+		_target_position = last
+		_arrive(true)
+	if _turning:
+		rotation.y = _final_yaw
+		_turning = false
+		_finished()
+
 func is_walking() -> bool:
 	return _target_position != null or _turning
 
