@@ -2669,10 +2669,11 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 		push_warning("Sheep position '%s' not found in this scene" % position_name)
 		return
 	var noun = actor_noun.to_upper()
-	# gengine Scene::GetActorByNoun: an actor with its own node is moved itself,
-	# even when SetEgo made it the ego (MOP102P RentBike$: SetEgo
-	# GABRIEL_DISGUISED, then SetActorPosition on it; moving the hidden player
-	# body instead left the actor at the origin and its WalkToAnimation ~90 s away).
+	# gengine Scene::GetActorByNoun: an actor with its own node is moved itself.
+	# SetEgo swaps the new ego into the player body (_switch_ego_actor), so
+	# MOP102P RentBike$ (SetEgo GABRIEL_DISGUISED, then SetActorPosition on it)
+	# moves the player body; the scene's ego name ("Gabriel", progress.is_ego)
+	# then has its own world node and is moved as that.
 	var own_node = scene_actor_nodes.get(noun) if not init_ego and noun != ego_noun else null
 	if own_node == null and (init_ego or noun == ego_noun or (scene_logic != null and scene_logic.progress.is_ego(actor_noun))):
 		if player_body == null or not is_instance_valid(player_body):
@@ -2693,6 +2694,12 @@ func _on_sheep_actor_position(actor_noun: String, position_name: String, init_eg
 		return
 	var node = scene_actor_nodes.get(noun)
 	if node != null and is_instance_valid(node):
+		# gengine SetActorPosition: "If the actor is walking, force-setting their
+		# position causes the walk to cancel. This matches the behavior observed in
+		# the original game." (Walker::StopWalk). TE6 Sarc_BackGround$ puts
+		# Asmodeus at Demon_4 while DemWalk_Background$'s WalkTo is still under
+		# way; the walk went on and dragged him off his DemTe6AprGabe/KillGabe2 mark.
+		_stop_npc_walk(noun)
 		_place_world_actor(node, entry)
 		_notify_animated_actor_moved(_model_name_of(node))
 
@@ -2709,13 +2716,96 @@ func _query_scene_model(what: String, model_name: String) -> bool:
 		return false
 	if what == "exists":
 		return scene_objects.has_object(model_name)
+	if _is_ego_model(model_name):
+		return player_body.visible
 	return scene_objects.is_visible(model_name)
 
-# Sheep ShowModel/HideModel/ShowSceneModel/HideSceneModel.
+func _is_ego_model(model_name: String) -> bool:
+	return ego_model_name != "" and GK3Animator.model_key(model_name) == ego_model_name \
+		and player_body != null and is_instance_valid(player_body)
+
+# Sheep ShowModel/HideModel/ShowSceneModel/HideSceneModel. The ego's model has
+# no scene-object box, so it is hidden through the player body (TE4 GetGold$:
+# HideModel("gab") before SetEgo("Gabriel_Disguised")).
 func _on_sheep_model_visibility(model_name: String, visible: bool) -> void:
+	if _is_ego_model(model_name):
+		player_body.visible = visible
+		return
 	if scene_objects != null and scene_objects.set_model_visible(model_name, visible):
 		if scene_objects.has_object(model_name):
 			_rebuild_bsp_collision()
+
+# Sheep SetEgo: another actor of the scene becomes the one the player controls
+# (gengine Scene::SetEgo: mEgo = GetActorByNoun(actor); unknown actors are
+# ignored). Only TE4 does it mid-scene: picking up a glove hides "gab" and
+# makes the gloved "gag" (Gabriel_Disguised) the ego, PutGold$/PutLeather$
+# swap back. Here the ego is the player body, so the two swap places: the
+# new ego's mesh moves into the player body at its actor's spot, and the old
+# ego's mesh gets a world actor node where the player stood. The meshes and
+# their animated models are kept (poses, clothes textures and a running anim
+# carry over); only the actor bindings change.
+func _switch_ego_actor(actor: String) -> void:
+	var noun = actor.to_upper()
+	if noun == ego_noun or player_body == null or not is_instance_valid(player_body):
+		return
+	var new_node = scene_actor_nodes.get(noun) as Node3D
+	if new_node == null or not is_instance_valid(new_node):
+		push_warning("SetEgo: actor %s is not in this scene" % actor)
+		return
+	var new_mesh = new_node.get_node_or_null("Mesh") as MeshInstance3D
+	var old_mesh = player_body.get_node_or_null("Body") as MeshInstance3D
+	if new_mesh == null or old_mesh == null:
+		return
+	var world_root = new_node.get_parent() as Node3D
+	var old_noun = ego_noun
+	var old_model = ego_model_name
+	var new_model = GK3Animator.model_key(_model_name_of(new_node))
+	if player_body.has_method("stop_walking"):
+		player_body.stop_walking()
+	# A walk cycle still running belongs to the old ego: end it on its own anims
+	# (the ego walk update would otherwise stop the new ego's).
+	if _ego_walking_anim and animator != null:
+		_ego_walking_anim = false
+		var old_anims = _walk_anims_for(old_noun, old_model)
+		for key in ["start", "turn_left", "turn_right", "walk", "stop"]:
+			if str(old_anims[key]) != "":
+				animator.stop(str(old_anims[key]))
+	# The ego walks at its own walk cycle's stride (recomputed on the next walk).
+	ego_walk_speed = 0.0
+	# The old ego stays where the player stood, as a world actor.
+	var old_node = Node3D.new()
+	old_node.name = "Actor_" + old_noun
+	old_node.set_meta("model_name", old_model)
+	world_root.add_child(old_node)
+	old_node.position = _player_world_feet()
+	old_node.rotation = Vector3(0.0, -player_body.rotation.y, 0.0)
+	old_node.visible = player_body.visible
+	# The player body takes the new ego's place (its feet and heading).
+	player_body.position = _transform_entity_to_preview_space(new_node.position, false) + Vector3(0.0, player_body.ground_offset, 0.0)
+	_set_player_heading(rad_to_deg(new_node.rotation.y))
+	player_body.visible = new_node.visible
+	# Swap the meshes, keeping them where they are drawn.
+	old_mesh.name = "OldBody"
+	old_mesh.reparent(old_node, true)
+	old_mesh.name = "Mesh"
+	new_mesh.reparent(player_body, true)
+	new_mesh.name = "Body"
+	scene_actor_nodes.erase(noun)
+	scene_actor_nodes[old_noun] = old_node
+	new_node.queue_free()
+	ego_noun = noun
+	ego_model_name = new_model
+	if scene_objects != null:
+		scene_objects.unregister_box(new_model)
+		scene_objects.register_box(old_model, old_node, _world_aabb(old_mesh), old_noun, "", old_node.visible, _world_faces(old_mesh))
+	if animator != null:
+		var old_anim = animator._models.get(old_model) as GK3AnimatedModel
+		if old_anim != null:
+			_bind_actor_callbacks(old_anim, old_model, old_mesh, old_node, false)
+		var new_anim = animator._models.get(new_model) as GK3AnimatedModel
+		if new_anim != null:
+			_bind_actor_callbacks(new_anim, new_model, new_mesh, null, true)
+	print("Ego is now %s (was %s)" % [noun, old_noun])
 
 func _build_position_lookup(positions: Dictionary) -> Dictionary:
 	var lookup = {}
@@ -4130,7 +4220,12 @@ func _texture_by_name(texture_name: String) -> Texture2D:
 	var image = asset_loader.get_cached_texture_image(current_result_data, asset)
 	return ImageTexture.create_from_image(image) if image != null else null
 
-# gengine ModelTextureAnimNode: a submesh's texture on a model.
+# gengine ModelTextureAnimNode: a submesh's texture on a model. The swap
+# reaches every submesh of that mesh that shows the same texture: the mesh's
+# submeshes share one material per texture. TE4's mirrors need it:
+# GabTe4ToMirrorL swaps "MirrorL,0,0" to MirrorGabeBad (Gabriel's reflection),
+# but submesh 0 is a side of the frame; all five submeshes use MIRRORLEFT1 and
+# the glass is submesh 4 (gengine applies the same workaround there).
 func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name: String) -> void:
 	var model = _get_animator()._model(model_name)
 	if model == null or mesh < 0 or mesh >= model.rig.meshes.size():
@@ -4138,11 +4233,19 @@ func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name
 	var subs: Array = model.rig.meshes[mesh].submeshes
 	if submesh < 0 or submesh >= subs.size() or int(subs[submesh].surface) < 0:
 		return
-	var surface = int(subs[submesh].surface)
+	var target = int(subs[submesh].surface)
 	var texture = _texture_by_name(texture_name)
-	if texture == null or surface >= model.rig.materials.size() or model.rig.materials[surface] == null:
+	if texture == null or target >= model.rig.materials.size() or model.rig.materials[target] == null:
 		return
-	var material = model.rig.materials[surface].duplicate()
+	var old_name = str(model.rig.materials[target].get_meta("texture_name", "")).to_upper()
+	var surfaces = [target]
+	if old_name != "":
+		for sub in subs:
+			var s = int(sub.surface)
+			if s >= 0 and s != target and s < model.rig.materials.size() and model.rig.materials[s] != null \
+					and str(model.rig.materials[s].get_meta("texture_name", "")).to_upper() == old_name:
+				surfaces.append(s)
+	var material = model.rig.materials[target].duplicate()
 	material.albedo_texture = texture
 	material.set_meta("texture_name", texture_name)
 	if material is StandardMaterial3D:
@@ -4150,7 +4253,8 @@ func _on_model_texture(model_name: String, mesh: int, submesh: int, texture_name
 		(material as StandardMaterial3D).normal_texture = null
 		_refresh_normal_map(material as StandardMaterial3D, _graphics_setting("generated_normal_maps"))
 	_refresh_water_pass(material, _graphics_setting("modern_water"))
-	model.rig.materials[surface] = material
+	for s in surfaces:
+		model.rig.materials[s] = material
 	model.rig.dirty = true
 	model._commit()
 
@@ -4575,6 +4679,22 @@ func _walk_actor(noun: String, world_target: Vector3, done := Callable(), headin
 	if previous == null and not points.is_empty():
 		var goal: Vector3 = points[points.size() - 1]
 		_begin_walk_anims(anims, _walk_start_anim(anims, node.position, rad_to_deg(node.rotation.y), goal), func() -> bool: return _npc_walks.has(key), from_gas)
+
+# gengine Walker::StopWalk: the walk ends now. Path and finish callback are
+# dropped (a Sheep thread waiting on it stays blocked, as in gengine) and the
+# walk anims stop without the walk-stop anim.
+func _stop_npc_walk(noun: String) -> void:
+	var key := noun.to_upper()
+	_fidget_interrupts.erase(key)
+	var walk = _npc_walks.get(key)
+	if walk == null:
+		return
+	_npc_walks.erase(key)
+	var anim_player = _get_animator()
+	var anims: Dictionary = walk.anims
+	for anim_key in ["start", "turn_left", "turn_right", "walk", "stop"]:
+		if str(anims.get(anim_key, "")) != "":
+			anim_player.stop(anims[anim_key])
 
 func _update_npc_walks(delta: float) -> void:
 	for key in _npc_walks.keys():
@@ -6601,6 +6721,8 @@ func _get_options_panel() -> GK3OptionsPanel:
 	add_child(layer)
 	panel = GK3OptionsPanel.new()
 	panel.settings = _settings()
+	panel.texture_loader = _texture_by_name
+	panel.font_style = _fixed_layout_font
 	panel.style_preview = func(label: Label) -> void:
 		if ui_fonts != null:
 			ui_fonts.apply(label, GK3UIFonts.ROLE_CAPTION, _view_height(), "MOSELY")
@@ -6890,6 +7012,8 @@ func _get_hint_panel() -> GK3HintPanel:
 	layer.layer = 50
 	add_child(layer)
 	panel = GK3HintPanel.new()
+	panel.texture_loader = _texture_by_name
+	panel.font_style = _fixed_layout_font
 	layer.add_child(panel)
 	return panel
 
@@ -7244,7 +7368,8 @@ func _capture_scene_state() -> Dictionary:
 	var camera_node = get_node_or_null("Camera3D") as Camera3D
 	return {
 		"location": current_scene_key, "timeblock": start_timeblock,
-		"ego": { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y), "height_from_anim": _ego_height_from_anim } if player_body != null else {},
+		# noun: the controlled actor, which SetEgo may have changed (gengine Scene::OnPersist egoNoun).
+		"ego": { "noun": ego_noun, "visible": player_body.visible, "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y), "height_from_anim": _ego_height_from_anim } if player_body != null else {},
 		"actors": actors,
 		"objects": { "states": scene_objects._states.duplicate(true) if scene_objects != null else {}, "undrawn": scene_objects._undrawn.duplicate() if scene_objects != null else {}, "boxes": boxes },
 		"boundary": { "regions": walker_boundary.unwalkable_regions.duplicate(), "rects": walker_boundary.unwalkable_rects.duplicate() } if walker_boundary != null else {},
@@ -7361,7 +7486,11 @@ func _apply_scene_state(scene: Dictionary) -> void:
 	for controller in fidgets.values():
 		controller.player.stop()
 	var ego: Dictionary = scene.get("ego", {})
+	# Swap first, so the saved positions land on the right bodies.
+	if str(ego.get("noun", "")) != "":
+		_switch_ego_actor(str(ego.noun))
 	if not ego.is_empty() and player_body != null:
+		player_body.visible = bool(ego.get("visible", true))
 		# Standing on something an anim climbed onto (the CS2 chair) stays there.
 		_ego_height_from_anim = bool(ego.get("height_from_anim", false))
 		player_body.position = _transform_entity_to_preview_space(ego.pos, not _ego_height_from_anim) + Vector3(0.0, player_body.ground_offset, 0.0)
@@ -7466,10 +7595,30 @@ func _get_save_load_screen() -> GK3SaveLoadScreen:
 	layer.layer = 50
 	add_child(layer)
 	screen = GK3SaveLoadScreen.new()
+	screen.texture_loader = _texture_by_name
+	screen.text_lookup = _localized_string
+	screen.font_style = _fixed_layout_font
+	screen.play_sound = func(sound_name: String) -> void: _play_sound(sound_name)
+	if asset_loader != null and not asset_loader.find_asset(current_result_data, "MSGBOX.TXT").is_empty():
+		screen.msgbox_text = asset_loader.read_asset(current_result_data, "MSGBOX.TXT").get_string_from_ascii()
 	layer.add_child(screen)
 	screen.save_requested.connect(func(path: String, description: String) -> void: save_game(path, description))
 	screen.load_requested.connect(func(path: String) -> void: load_game(path))
 	return screen
+
+# A font for text in the original 640x480 layouts (save/load screen, message
+# box): the .FON at its own size in the original style, otherwise the modern
+# font at the UI size in the .FON's color. The layout's canvas does the scaling.
+func _fixed_layout_font(font_name: String) -> Dictionary:
+	if ui_fonts == null:
+		return {}
+	if ui_fonts.original_style():
+		var font = GK3BitmapFont.without_fallbacks(ui_fonts.bitmap_font(font_name))
+		if font is FontFile:
+			return { "font": font, "size": GK3BitmapFont.glyph_height(font as FontFile), "color": Color.WHITE }
+	var parsed: Dictionary = ui_fonts.fon(font_name)
+	return { "font": ui_fonts.modern_font if ui_fonts.modern_font != null else ThemeDB.fallback_font,
+		"size": int(GK3UIFonts.MODERN_SIZES[GK3UIFonts.ROLE_UI]), "color": parsed.get("color", Color.WHITE) }
 
 func open_save_screen() -> void:
 	if not can_save_now():
@@ -8154,6 +8303,16 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 		mesh_instance.mesh = mesh
 	model.apply_transform = func(world: Transform3D) -> void:
 		mesh_instance.global_transform = bsp_node.global_transform * world
+	if is_ego or is_actor:
+		_bind_actor_callbacks(model, model_name, mesh_instance, actor_node, is_ego)
+	elif actor_node != null:
+		model.pose_changed = _box_pose_updater(model_name, mesh_instance)
+	print("Animated model ready: %s (%s%s)" % [model_name, model.kind, ", CHARACTERS.TXT axes" if not model.config.is_empty() else ""])
+	return model
+
+# Binds an actor's animated model to the player body (the ego) or to its world
+# actor node. Also used when SetEgo swaps the two (_switch_ego_actor).
+func _bind_actor_callbacks(model: GK3AnimatedModel, model_name: String, mesh_instance: MeshInstance3D, actor_node: Node3D, is_ego: bool) -> void:
 	if is_ego:
 		model.actor_state = func() -> Dictionary:
 			return { "pos": _player_world_feet(), "heading": rad_to_deg(-player_body.rotation.y) }
@@ -8163,17 +8322,21 @@ func _resolve_animated_model(model_name: String) -> GK3AnimatedModel:
 			player_body.position = _transform_entity_to_preview_space(pos, false) + Vector3(0.0, player_body.ground_offset, 0.0)
 			_set_player_heading(heading)
 			_ego_height_from_anim = true
-	elif is_actor:
-		model.actor_state = func() -> Dictionary:
-			return { "pos": actor_node.position, "heading": rad_to_deg(actor_node.rotation.y) }
-		model.move_actor = func(pos: Vector3, heading: float) -> void:
-			actor_node.position = pos
-			actor_node.rotation = Vector3(0.0, deg_to_rad(heading), 0.0)
-	if actor_node != null and scene_objects != null:
-		model.pose_changed = func() -> void:
+		model.pose_changed = Callable()
+		return
+	model.actor_state = func() -> Dictionary:
+		return { "pos": actor_node.position, "heading": rad_to_deg(actor_node.rotation.y) }
+	model.move_actor = func(pos: Vector3, heading: float) -> void:
+		actor_node.position = pos
+		actor_node.rotation = Vector3(0.0, deg_to_rad(heading), 0.0)
+	model.pose_changed = _box_pose_updater(model_name, mesh_instance)
+
+func _box_pose_updater(model_name: String, mesh_instance: MeshInstance3D) -> Callable:
+	if scene_objects == null:
+		return Callable()
+	return func() -> void:
+		if scene_objects != null:
 			scene_objects.set_box_geometry(model_name, _world_aabb(mesh_instance), _world_faces(mesh_instance))
-	print("Animated model ready: %s (%s%s)" % [model_name, model.kind, ", CHARACTERS.TXT axes" if not model.config.is_empty() else ""])
-	return model
 
 # An actor's facing helper DOR_<model>: an invisible model the walk anims
 # animate next to the body (gengine Scene creates it as a hidden GKProp).
@@ -8623,6 +8786,7 @@ func _ensure_scene_logic(result_data: Dictionary) -> void:
 	scene_logic.api.location_change_requested.connect(_on_sheep_location_change)
 	scene_logic.api.timeblock_change_requested.connect(_on_sheep_timeblock_change)
 	scene_logic.api.actor_position_requested.connect(_on_sheep_actor_position)
+	scene_logic.api.ego_actor_requested.connect(_switch_ego_actor)
 	scene_logic.api.model_visibility_requested.connect(_on_sheep_model_visibility)
 	scene_logic.api.hit_test_enable_requested.connect(func(model: String, enabled: bool) -> void:
 		if scene_objects != null:

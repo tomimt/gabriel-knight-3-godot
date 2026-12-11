@@ -54,6 +54,7 @@ func setup(asset_loader: Node, game_data: Dictionary, data_dir: String, progress
 	# Game timers run background actions; TriggerNounVerb a normal one (gengine
 	# GameTimers / SheepAPI TriggerNounVerb).
 	api.game_timer_fired.connect(func(noun: String, verb: String) -> void: actions.execute_background_action(noun, verb))
+	api.game_timers_held = actions.is_action_playing
 	api.noun_verb_triggered.connect(func(noun: String, verb: String) -> void: actions.execute_action(noun, verb))
 	verbs = GK3VerbManager.new()
 	verbs.parse(_read_text("VERBS.TXT"))

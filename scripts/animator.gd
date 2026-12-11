@@ -84,6 +84,8 @@ func start(anim_name: String, params := {}) -> bool:
 		"is_yak": params.get("is_yak", false),
 		"no_parenting": params.get("no_parenting", false),
 	}
+	if not state.is_yak:
+		_stop_superseded(anim, state.anchor)
 	_states.append(state)
 	for f in range(0, int(state.frame) + 1):
 		_execute_frame(state, f)
@@ -132,6 +134,61 @@ func stop(anim_name: String) -> void:
 func stop_all() -> void:
 	for state: Dictionary in _states:
 		_stop_state(state)
+
+# GK3.exe takes an actor away from a running ANM when something else needs it,
+# and releases that ANM's Sheep wait so its script goes on at once:
+# - FUN_0041fddc runs FUN_00420229 just before an ANM starts. It looks up, in
+#   the global animation manager ([[0x6ff838]+0x444]+0x20), every playing ANM
+#   that is the same animation or names one of its models (FUN_00421059,
+#   FUN_00421033; FUN_00420dcf checks resource flag bit 2, "playing", which
+#   FUN_00548e70 tests and FUN_00549520 clears on stop) and stops it with
+#   FUN_00420cd6(anim, 0xffff, 1).
+# - FUN_0041d94a, when an actor starts a walk, stops the ANM that holds the
+#   actor with FUN_00420b6f(actor, 0xfffe, 1).
+# The 1 reaches FUN_00421132 -> FUN_0041fe43(1) -> FUN_00420132 (add ecx,0x74;
+# jmp FUN_00406d0c), which queues the stopped ANM's wait handle on the Sheep
+# release list (FUN_0053b3d0). Only the GAS-type owners (FUN_0042dbc3,
+# FUN_0042dcf7) and scene teardown (FUN_00420974) stop without releasing.
+# Example: TE6 Talisman_Background$ is still stunning the demon on the floor
+# when Gabriel climbs the sarcophagus. The demon's walk and the coffin anims
+# cut the floor anims short, so that thread is done before the coffin fight
+# goes on, instead of playing its full-length stun and grab over it.
+# The GAS player starts its anims through the same FUN_004209ea
+# (FUN_0042f471; FUN_0042e2c4 is only a name lookup, not a priority gate), so a
+# GAS anim takes a scripted ANM's actor too. That is why scripts StopFidget
+# before their own anims. TE6 Sarc_BackGround$ calls StartIdleFidget every loop:
+# the demon's fidget cuts the leftover floor anims short within frames of the
+# climb, long before Gabriel can use the talisman again (otherwise the floor
+# thread's ClearFlag Te6Talisman wipes the coffin talisman). gengine instead
+# keeps a GAS anim from overriding a scripted one (GKActor::StartAnimation).
+# In the port, the running ANMs that get stopped are scripted ones: GAS anims
+# and walk cycles (`anchor`) have their own owners (GAS player, walker, which
+# stop them), and YAKs (dialogue) never take part. Walk starts only stop others.
+func _stop_superseded(anim: GK3Animation, walk: bool) -> void:
+	var models := _anim_models(anim)
+	for other: Dictionary in _states:
+		if other.done or other.anchor or other.from_autoscript or other.is_yak:
+			continue
+		var other_anim: GK3Animation = other.anim
+		var same: bool = not walk and other_anim.name.to_upper() == anim.name.to_upper()
+		if same or _shares_model(_anim_models(other_anim), models):
+			# Done states are erased and their finish runs at the end of the next
+			# advance(): the waiting Sheep thread resumes then.
+			_stop_state(other)
+
+func _anim_models(anim: GK3Animation) -> Dictionary:
+	var models := {}
+	for node: Dictionary in anim.vertex_nodes:
+		var act := load_vertex_animation(node.act)
+		if act != null:
+			models[model_key(act.model_name)] = true
+	return models
+
+static func _shares_model(a: Dictionary, b: Dictionary) -> bool:
+	for key in a:
+		if b.has(key):
+			return true
+	return false
 
 # gengine AnimationState::Stop: stops the vertex anims that already started.
 func _stop_state(state: Dictionary) -> void:

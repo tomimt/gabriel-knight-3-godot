@@ -193,8 +193,12 @@ func set_model_visible(name: String, visible: bool) -> bool:
 # the override BSP and maps the hit name to the scene's BSPActors, so a SIF
 # scene model keeps its noun, verb and interactivity (GRI303P: the light switch
 # swaps in gri_b, and the car, doors and crates stay clickable). Hit tests stay
-# hit tests (OverrideSceneAsset re-enables them, undrawn). Everything else is
-# drawn: a freshly loaded BSP has every surface visible.
+# hit tests (OverrideSceneAsset re-enables them, undrawn). Hidden scene models
+# stay hidden. gengine draws every surface of the fresh BSP, but TE4 shows that
+# is wrong: DemonStone$ swaps in te4b (the same room, lit), whose
+# te4lmirror_scene / te4rrmirror_scene / te4pointer_scene (static copies that
+# TE4.SIF hides: the mirrorl/mirrorr/te4pointer props animate instead) would
+# then be drawn over the props. Objects the scene has no state for are drawn.
 func adopt_states(original: GK3SceneObjects) -> void:
 	_boxes = original._boxes
 	_sky = original._sky
@@ -205,8 +209,6 @@ func adopt_states(original: GK3SceneObjects) -> void:
 			continue
 		var copy := state.duplicate()
 		copy.name = object_names[_index_by_name[key]]
-		if str(state.get("type", "")) != TYPE_HITTEST:
-			copy.visible = true
 		_states[_index_by_name[key]] = copy
 	_update_mask()
 
@@ -246,6 +248,9 @@ func _update_mask() -> void:
 # `world_aabb` their bounds (used as a quick ray pre-filter).
 func register_box(name: String, node: Node3D, world_aabb: AABB, noun: String, verb := "", visible := true, faces := PackedVector3Array()) -> void:
 	_boxes[name.to_lower()] = { "node": node, "aabb": world_aabb, "noun": noun, "verb": verb, "visible": visible, "faces": faces }
+
+func unregister_box(name: String) -> void:
+	_boxes.erase(name.to_lower())
 
 func set_box_geometry(name: String, world_aabb: AABB, faces: PackedVector3Array) -> void:
 	if _boxes.has(name.to_lower()):

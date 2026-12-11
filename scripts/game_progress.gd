@@ -155,7 +155,9 @@ static func get_timeblock_display_name_for(timeblock: String) -> String:
 	var parsed := parse_timeblock(timeblock)
 	if parsed.is_empty():
 		return timeblock
-	return "Day %d, %d:%s" % [parsed.day, parsed.hour24, "AM" if parsed.ampm == "A" else "PM"]
+	# The fallback when ESTRINGS has no "Day<timeblock>" text: "Day 2, 2:00 PM".
+	var hour12 := int(parsed.hour24) % 12
+	return "Day %d, %d:00 %s" % [parsed.day, 12 if hour12 == 0 else hour12, "AM" if parsed.ampm == "A" else "PM"]
 
 
 # ---- Flags (case-insensitive; unknown names read as false) ----

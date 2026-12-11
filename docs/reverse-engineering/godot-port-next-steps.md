@@ -5,6 +5,13 @@ Ordered by dependency and impact. Cross-referenced against
 
 ## Engine version
 
+- [x] Godot 4.8 test (2026-12-11): headless import is clean, all 85 scripts compile,
+  and the real-data suites give the same results as on 4.7.2. Checked against the
+  [4.8 migration guide](https://docs.godotengine.org/en/4.8/tutorials/migrating/upgrading_to_godot_4.8.html):
+  the project uses none of the changed APIs. One fix: 4.8 adds a built-in Alt+Enter
+  fullscreen toggle (`ui_toggle_fullscreen`) that would clash with `GameSettings`'
+  own F11/Alt+Enter handler, so `display/window/size/enable_toggle_fullscreen_shortcut`
+  is off in `project.godot`.
 - [x] Godot 4.7.2 test (2026-12-06): headless import is clean. All synthetic and
   real-data suites give the same results as on 4.5.1. A 30-minute play session
   (scene changes, save load, timeblock change, Sidney) found no 4.7.2 regressions.
@@ -420,7 +427,9 @@ runtime, so a Sheep compiler was the prerequisite.
     `Scene::Raycast` casts against the override BSP (`GetBSP`) and maps the hit
     name to the scene's BSPActors. `Scene::OverrideSceneAsset` re-enables the
     hit tests, and a fresh BSP draws every surface, so scene models are drawn
-    even if hidden in the scene but keep their BSPActor's interactivity. Bug:
+    even if hidden in the scene but keep their BSPActor's interactivity.
+    (Changed 2026-12-10: hidden scene models now stay hidden, see the TE4 entry
+    under "Still open from Phases 1-3".) Bug:
     at GRI303P the light switch (`gri_all` `light`) runs
     `SetSceneNoPreloadTextures("gri_b")`. After that the car, doors, crates,
     toolbox and switch had no noun, so CAR LOOK (GRI303P.NVC) couldn't be
@@ -703,6 +712,24 @@ runtime, so a Sheep compiler was the prerequisite.
       with its saved variables.
     - Save on the 102P card → load → card → Continue → R25 in 102P.
   - Tested: `tests/test_save_manager.gd` — 32 checks, 0 failures.
+- [x] Original-style save/restore screen (2026-12-11). `save_load_screen.gd` follows gengine
+  SaveLoadScreen; its positions match the dividers drawn in the shipped LOADSAVE.BMP.
+  - Art: LOADSAVE.BMP, SAVE*/RESTORE*/EXIT* buttons (RESTOREDIS when there are no
+    saves), SAVELOAD_SCROLL* scrollbar, F_SSERIF_T8 list text (modern font in the
+    modern text style).
+  - List: NAME / DAY/TIME (the ESTRINGS `Day<timeblock>` text) / SCORE (`%03i / %03i`),
+    oldest first, with an `[Empty]` slot in save mode. The 160x120 thumbnail shows
+    at (466, 120).
+  - Saving: the name is typed in place in the row. Overwriting asks `OverwriteSave`
+    first, in the new `confirm_popup.gd` (`GK3ConfirmPopup`, MSGBOX.TXT).
+  - Keys: Up/Down select, Enter saves or restores, Esc exits.
+  - Removed the old screen's Delete button, which the original screen doesn't have.
+  - Differs from gengine: the scrollbar handle's height is the visible share of the
+    list. gengine uses 1/(rows off screen), which fills the track when one row is off.
+  - `GameProgress.get_timeblock_display_name_for` (the fallback when there's no
+    ESTRINGS text) printed "Day 2, 14:PM"; it now prints "Day 2, 2:00 PM".
+  - Tested: `tests/test_save_load_screen.gd` — 40 checks, 0 failures. Real data in
+    both text styles was checked with screenshots.
 
 ## GK3 UI subsystems
 
@@ -1420,6 +1447,25 @@ runtime, so a Sheep compiler was the prerequisite.
     shadow resolution and the experimental options. The panel keeps one size
     across tabs (`use_hidden_tabs_for_min_size`). `tests/test_fonts.gd` now 80
     checks.
+  - GK3-styled options panel (2026-12-11), replacing the tabs. `options_panel.gd` keeps the
+    same settings but uses no Godot widgets. It is built from GK3's own UI parts on a
+    640x480 canvas scaled like the other screens:
+    - Box: the help screen's (HELPSCREEN.TXT help_box_* nine-slice on black,
+      f_arial_t12 titles, f_arial_t8 text), with its EXIT_U/H/D button.
+    - Check boxes: RC_LAYOUT's rc_but_r / rc_but_chk / rc_but_dis.
+    - Sliders: the RC_SO_SLIDER handle on an RC_BOX_TOP line.
+    - Dropdowns: the new `gk3_dropdown.gd` (`GK3Dropdown`, gengine UIDropdown):
+      RC_ARW_R/DWN/HI arrow, F_ARIAL_T8, a gray (127) list with RC_BOX_TOP/SIDE
+      edges, and a (200,200,200) hover.
+    - Layout: two columns, General and Graphics. Text follows the Original/Modern
+      font style (`interpreter._fixed_layout_font`). The caption preview sits outside
+      the scaled canvas, so it shows captions at their in-game size.
+    - Esc closes an open dropdown first, then the panel.
+    - The original Graphics subsection (3D driver, resolution, gamma, incremental
+      rendering, advanced: mipmaps/filtering/LOD) has its labels baked into its art.
+      None of those options apply to this port, so the button still opens this panel.
+    - Tested: `tests/test_options_panel.gd` — 30 checks, 0 failures. Real data in
+      both text styles was checked with screenshots.
   - Layers: BSP = 4, characters = 2, props = 8, the rest = 1. Scene Omni lights and the sun are
     culled off the BSP layer.
   - Switching is live: the shaders, materials and light are swapped in place.
@@ -1491,6 +1537,19 @@ runtime, so a Sheep compiler was the prerequisite.
     bar's hint button also works outside the driving map. It opens
     `scripts/hint_panel.gd` (`GK3HintPanel`, modal; Esc closes it). The driving map
     still flashes locations as before.
+    - GK3 look (2026-12-11):
+      - The window is drawn like the help screen: help_box_* nine-slice, f_arial_t12
+        title, f_arial_t8 text (the modern font in the modern style). It sits on a
+        640x480 canvas and grows with the text.
+      - Buttons: the help screen's own PREV / NEXT / EXIT art. Prev is new: it goes
+        to the previous step, and Prev and Next both wrap around.
+      - "Show more" / "Show solution" has no art in the game. It is a
+        `gk3_art_button.gd` (`GK3ArtButton`): the EXIT art with its label cleared
+        to the face color inside the 5 px bevel/frame edges, used as a nine-patch.
+        The caption is a child Label, because Button text shaping fails on the
+        bitmap fonts ("fd is null").
+      - Tested: `tests/test_hint_panel.gd` — 20 checks, 0 failures. Real data in both
+        text styles was checked with screenshots.
     - Steps come from `config/hints.cfg` (our own wording, no game text; the format
       is described in `scripts/hint_book.gd`, `GK3HintBook`). Each step has three
       tiers: a vague nudge, then "Show more" for a clearer pointer, then
@@ -1974,9 +2033,107 @@ Bug list from the first full playthrough (2026-12-06; not investigated yet):
       the sarcophagus makes the game unresponsive.
 - [ ] TE6 demon fight: walking away from the demon, Gabriel walks in an arc that
       takes him to the vampire in the middle of the pentagram.
-- [ ] Solomon's temple (scene not identified yet): picking up the gloves leaves
-      a gloved Gabriel model standing in front of the glove pedestal. The normal
-      Gabriel model stays the playable character.
+- [x] Solomon's temple (TE4) gloves: picking up a glove left the gloved Gabriel
+      (`gag`, GABRIEL_DISGUISED) standing at the pedestal while the plain model
+      stayed playable (fixed 2026-12-10).
+  - TE4.SHP GetGold$/GetLeather$: HideModel("gab"), SetEgo("Gabriel_Disguised"),
+    gagte4get*Glove1, ShowModel("gag"). PutGold$/PutLeather$ (and the
+    TakeStoneFrom* deaths) swap back.
+  - HideModel on the ego did nothing (the player body is not a scene-object box),
+    and SetEgo only renamed the ego in GameProgress.
+  - Now SetEgo emits `ego_actor_requested`, and `interpreter._switch_ego_actor`
+    swaps the two actors: the new ego's mesh moves into the player body at its
+    actor's spot, the old ego gets a world actor node where the player stood. The
+    animated models are kept and only their actor callbacks are rebound
+    (`_bind_actor_callbacks`). Show/HideModel on the ego model toggle the player
+    body. Saves store the controlled actor (gengine Scene::OnPersist egoNoun).
+  - SetEgo no longer changes the Sheep ego name (gengine Scene::SetEgo sets only
+    mEgo; Scene::mEgoName stays). TE4 needs it: the glove goes to Gabriel's
+    inventory before SetEgo, and GLOVE_TABLE + GILT_GLOVE is under GABE_ALL
+    (IsCurrentEgo("Gabriel")) while the gloved actor is controlled.
+    Not yet confirmed in GK3.exe: the thunks (SetEgo 0x50ac48, GetEgoName
+    0x50a7b6, IsCurrentEgo 0x50a887) aren't Ghidra functions; add them to
+    `gk3-seeds.tsv` to decompile.
+  - The swap also ends a running walk cycle on the old ego's anims and resets
+    `ego_walk_speed`, so ga3/gag walk at their own stride.
+  - MOP102P RentBike$ is the only other SetEgo user (GABRIEL_DISGUISED = ga3).
+    ga3 now walks as the ego (SetActorPosition / WalkToAnimation on the player body).
+  - `tests/test_ego_swap_real.gd`: 30 checks (TE4 GetGold/PutGold, save/restore
+    while gloved, the MOP102P SetEgo sequence).
+  - Seen on the way (not fixed): freeing the interpreter while
+    `_restart_idle_after_walk` waits (up to 30 frames after a walk-stop anim)
+    leaks the model it holds, and Godot then segfaults at exit.
+- [x] TE4 mirror platforms: the upright mirror showed no reflection of Gabriel.
+  GabTe4ToMirrorL/R's [MTEXTURES] swaps "MirrorL,0,0" to MirrorMoveLeft and then
+  MirrorGabeBad. Submesh 0 is one side of the frame, though. All five submeshes
+  use MIRRORLEFT1 and the glass is submesh 4, so the glass kept the old
+  tilted-mirror image. `interpreter._on_model_texture` now swaps every submesh of
+  that mesh that shows the same texture (gengine applies the same workaround).
+  Checked by screenshots of the step-on/step-off flow. In GK3.exe the
+  MTEXTURES node methods (vtable 0x69495c: FUN_00549d30/d70/db0) only hand off to
+  the model and texture managers (FUN_005477f0, FUN_005510d0). How the exe resolves
+  the submesh isn't traced yet.
+- [x] TE4 after the room is lit: the tilted mirrors stayed drawn behind the upright
+  ones, and the centred pointer stayed drawn while the pointer turned. TE4.SIF
+  hides the static BSP copies `te4lmirror_scene`, `te4rrmirror_scene` and
+  `te4pointer_scene`; the `mirrorl`/`mirrorr`/`te4pointer` props animate
+  instead. DemonStone$ calls `SetScene("te4b")`, and
+  `GK3SceneObjects.adopt_states` drew every BSP object of the override (as in
+  gengine's fresh BSP), so the copies came back. Now hidden scene models stay
+  hidden under an override. Objects the scene has no state for are still drawn.
+  Not confirmed in GK3.exe; the evidence is TE4's data. Saves made in TE4 after
+  lighting the room hold the bad state; leaving the room and coming back clears it.
+  Checked with screenshots of the lit room (mirror step, pointer turn).
+  - `tests/test_te4_mirrors_real.gd`: 14 checks (hidden copies under te4b,
+    mirror glass texture on step-on/step-off).
+- [x] TE6 demon fight: asking Grace for advice (the radio) left the scene dead.
+  During RadioButton$'s voice-over, Fight_Background$ timed out and set the
+  SCENE:DAGGER game timer. It fired into the running radio action and
+  `execute` dropped it ("another action is in progress"), so no Sheep thread was
+  left. `GK3SheepAPI.advance_time` now holds an expired game timer while an
+  action plays, re-checked per timer (gengine GameTimers::Update:
+  `secondsRemaining <= 0 && !IsActionPlaying()`). In GK3.exe, SetGameTimer is
+  thunk 0x50be82 -> FUN_004acd68 -> FUN_005211fa (StageMgr timer list at +0x2c;
+  timer objects with vtable 0x691738, built by FUN_0051ff18, mNoun/mVerb at
+  +0x38/+0x3c). StageMgr's vtable method 0x5212c5, which likely fires them, isn't
+  a Ghidra function yet, so the hold rule is gengine's. Seed it to confirm.
+- [x] SetActorPosition cancels an NPC walk (`interpreter._stop_npc_walk`; gengine
+  SetActorPosition -> Walker::StopWalk, "matches the behavior observed in the
+  original game"). TE6 Sarc_BackGround$ puts Asmodeus at Demon_4 while
+  DemWalk_Background$'s WalkTo is still under way.
+  - `tests/test_te6_demon_real.gd`: 15 checks (radio + SCENE:DAGGER,
+    SetActorPosition during a walk, ANM takeover).
+- [x] TE6 coffin: "the animations don't match" (2026-12-10). The cause was climbing
+  during the floor talisman stun. Fight_Background$ starts Talisman_Background$
+  without waiting; Sarc_BackGround$ is entered while it still runs (the loop
+  accepts a sarcophagus click while Te6Talisman is set). Its relative
+  DemTe6Stun / DemTe6GrabsThrt kept playing their full length over the coffin
+  anims (DemTe6AprGabe, DemTe6React_2/Stun_2), and its final ClearFlag
+  Te6Talisman could land after the coffin talisman.
+  - Fix: the GK3.exe ANM takeover in `animator.gd` (`_stop_superseded`). Before
+    an ANM starts, FUN_0041fddc -> FUN_00420229 stops every playing ANM (resource
+    flag bit 2: FUN_00548e70 / FUN_00549520) that is the same animation or names
+    one of its models, via FUN_00420cd6(anim, 0xffff, 1). A walk start does the
+    same for the actor (FUN_0041d94a -> FUN_00420b6f(actor, 0xfffe, 1)). The 1 makes
+    FUN_0041fe43 -> FUN_00420132 queue the stopped ANM's wait handle on the Sheep
+    release list (FUN_00406d0c -> FUN_0053b3d0), so its script continues at once.
+    Only the GAS owners (FUN_0042dbc3, FUN_0042dcf7) and scene teardown
+    (FUN_00420974) stop without releasing. The SetActorPosition sysfunc
+    (FUN_004a986b -> FUN_0041d603) stops only the walk, as in gengine.
+  - GAS anims take part too: the GAS player (FUN_0042f471, anim id at +0xa8)
+    starts them through the same FUN_004209ea, with no priority gate
+    (FUN_0042e2c4 is a name lookup). Sarc_BackGround$ calls StartIdleFidget every
+    loop, so the demon's fidget cuts the leftover floor anims within frames of
+    the climb. With scripted ANMs alone, the floor thread's final ClearFlag
+    Te6Talisman landed right when the player could first use the coffin talisman,
+    and the dagger then killed Gabriel (user report, same day).
+  - Port scope: the ANMs that get stopped are scripted ones (GAS anims and walk
+    cycles have owners that stop them); YAKs never take part; walk starts only
+    stop others. Gengine has no takeover, and its GKActor::StartAnimation keeps a
+    GAS anim from overriding a scripted one; GK3.exe does not.
+  - Harness result: talisman on the floor, climb mid-stun, talisman on the coffin
+    at once, dagger -> GabTe6AtcksThrt_2 + DemTe6Stun_2 -> GabTe6KillsDemon. The
+    wait / dagger-first / late-dagger paths are unchanged.
 - [ ] TE3 pendulum room: the door closes in front of Gabriel. Possibly the door's
       initial position is wrong and its animation plays in the wrong direction.
 - [ ] End sequence: the ending cinematics aren't hooked up. They don't play and

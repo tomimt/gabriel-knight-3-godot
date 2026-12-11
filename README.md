@@ -27,12 +27,12 @@ FFmpeg="C:/ffmpeg/bin/ffmpeg.exe"
 Lookup order and details: `scripts/game_paths.gd`.
 
 ### Making the build
-Install the Godot 4.5.1 export templates (Editor → Manage Export Templates),
+Install the Godot 4.8 export templates (Editor → Manage Export Templates),
 then use the "Windows Desktop" preset in `export_presets.cfg` (one `.exe` with the
 pack embedded; tests, docs and native tools are excluded):
 
 ```text
-D:/godot/Godot_v4.5.1-stable_win64_console.exe --headless --path . --export-release "Windows Desktop" build/windows/gk3-godot.exe
+D:/godot/Godot_v4.8-stable_win64_console.exe --headless --path . --export-release "Windows Desktop" build/windows/gk3-godot.exe
 ```
 
 ## License

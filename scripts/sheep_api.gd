@@ -41,6 +41,8 @@ signal inventory_inspect_requested(item: String)  # "" = uninspect
 signal lsr_page_turn_requested(direction: int)     # -1 left, +1 right (close-up of LSR)
 # Scene objects (handled by the interpreter): ego/actor placement and model visibility.
 signal actor_position_requested(actor: String, position: String, init_ego: bool)
+# SetEgo: another scene actor becomes the controlled one (see the SetEgo registration).
+signal ego_actor_requested(actor: String)
 signal model_visibility_requested(model: String, visible: bool)
 signal hit_test_enable_requested(model: String, enabled: bool)
 # Camera inspect (SheepAPI_Camera.cpp). noun "" = the active (last clicked)
@@ -118,6 +120,8 @@ var _game_data := {}
 
 # [{ remaining: float (seconds), callback: Callable }]
 var _timers: Array = []
+# () -> bool: true while expired game timers must wait (an action is playing).
+var game_timers_held := Callable()
 
 
 func _init(progress_node: Node = null, inventory_node: Node = null) -> void:
@@ -171,17 +175,30 @@ func register_script(script_name: String, script: SheepScript) -> void:
 	_script_cache[key] = script
 
 # Advances game timers. Called from _process; tests call it directly.
+# An expired game timer (SetGameTimer) waits while an action plays and fires
+# once none does (gengine GameTimers::Update: `secondsRemaining <= 0 &&
+# !gActionManager.IsActionPlaying()`). Firing it into a running action would
+# drop its background action. TE6: during the radio's voice-over (RadioButton$)
+# Fight_Background$ sets SCENE:DAGGER; dropped, nothing ran the fight any more.
 func advance_time(delta: float) -> void:
 	if _timers.is_empty():
 		return
 	var step := delta * time_multiplier
-	var due: Array[Callable] = []
+	var due: Array = []
+	var keep: Array = []
 	for t in _timers:
 		t.remaining -= step
-		if t.remaining <= 0.0:
-			due.append(t.callback)
-	_timers = _timers.filter(func(t: Dictionary) -> bool: return float(t.remaining) > 0.0)
-	for callback in due:
+		if t.remaining > 0.0:
+			keep.append(t)
+		else:
+			due.append(t)
+	_timers = keep
+	for t: Dictionary in due:
+		# Checked per timer: the first one's action holds the rest (gengine).
+		if t.has("game_timer") and game_timers_held.is_valid() and bool(game_timers_held.call()):
+			_timers.append(t)
+			continue
+		var callback: Callable = t.callback
 		if callback.is_valid():
 			callback.call()
 
@@ -308,7 +325,13 @@ func _register_all() -> void:
 	# (FUN_004a97e6 / FUN_004a9834: a per-actor driving-map flag; setting it also
 	# puts the actor offstage).
 	# Scene / ego (SheepAPI_Scene.cpp)
-	r.call("SetEgo", func(actor: String) -> void: progress.set_ego(actor))
+	# SetEgo only changes which scene actor the player controls (gengine
+	# Scene::SetEgo sets mEgo). The ego *name* that IsCurrentEgo, GetEgoName,
+	# inventory and noun/verb counts use stays the scene's (Scene::mEgoName, set
+	# on scene load). TE4 depends on it: GetGold$ gives Gabriel the glove, then
+	# SetEgo("Gabriel_Disguised"); putting it back is GLOVE_TABLE + GILT_GLOVE
+	# under GABE_ALL (IsCurrentEgo("Gabriel")), and the bowls take GILT_GLOVE.
+	r.call("SetEgo", func(actor: String) -> void: ego_actor_requested.emit(actor))
 	r.call("IsCurrentEgo", func(actor: String) -> int: return 1 if progress.is_ego(actor) else 0)
 	r.call("GetEgoName", func() -> String: return _ego())
 	r.call("CallSceneFunction", _call_scene_function, true)

@@ -1,6 +1,6 @@
 # Gabriel Knight 3 — Godot interpreter
 
-Godot 4.5 (GL Compatibility renderer) project that loads and runs the **original GK3 data**
+Godot 4.8 (GL Compatibility renderer) project that loads and runs the **original GK3 data**
 from a GOG install. It interprets the shipped content (BRN archives, BSP scenes, SIF/SCN,
 Sheep scripts); it does not recreate or bundle game assets.
 
@@ -47,17 +47,17 @@ Sheep scripts); it does not recreate or bundle game assets.
 Each test prints `"<name> tests: N checks, M failures"` and exits with the failure count:
 
 ```text
-D:/godot/Godot_v4.5.1-stable_win64_console.exe --headless --path d:/godot/projects/gabriel-knight-3 --script res://tests/test_game_progress.gd
+D:/godot/Godot_v4.8-stable_win64_console.exe --headless --path d:/godot/projects/gabriel-knight-3 --script res://tests/test_ego_swap_real.gd
 ```
 
 - After adding a new `class_name`, run `<godot> --headless --path . --import` once so the
   global class cache picks it up; otherwise scripts using it fail with "not declared".
-- Use the 4.5.1 `_console.exe` build (it prints to stdout). `D:\godot` also holds 3.4.4 and
-  4.2.1 builds — don't use those for this project.
+- Use the 4.8 `_console.exe` build (it prints to stdout). `D:\godot` also holds 3.4.4,
+  4.2.1, 4.5.1 and 4.7.2 builds — don't use those for this project.
 
 - Unit tests use synthetic data. `test_*_real.gd` / `test_brn_survey.gd` need the real
   GOG data at `DataDir` and the LZO bridge (the real suites take ~15–30 s each).
-- If you stop a background test run, check for leftover `Godot_v4.5.1*` processes: the
+- If you stop a background test run, check for leftover `Godot_v4.8*` processes: the
   child process survives and keeps writing to the old log.
 - Add a test alongside every new core script and record the check count in the roadmap.
 - Gameplay regressions: `tests/test_regression_real.gd` runs the `tests/regression/*.txt`
@@ -81,7 +81,8 @@ boundary (`walker_boundary.gd`, pathfinding), GAS fidgets (`gas_script.gd`,
 `gas_player.gd`, `fidget_controller.gd`), dialogue/lip sync/sounds
 (`dialogue_manager.gd`), NPC walking, and the timeblock flow (`timeblock_screen.gd`).
 All sysfuncs the shipped scripts use are registered (a few are stubs, as in gengine).
-Save/load is done too (`save_manager.gd`, `save_load_screen.gd`; F5/F6 quick save/load).
+Save/load is done too (`save_manager.gd`, `save_load_screen.gd` with the original LOADSAVE art,
+`confirm_popup.gd` = the MSGBOX.TXT yes/no box; F5/F6 quick save/load).
 GK3 UI subsystems done: inventory + close-up/LSR book (`inventory_screen.gd`,
 `inventory_inspect_screen.gd`; I key), binoculars (`binocs_overlay.gd`) with the
 SetScene BSP override, fingerprint kit (`fingerprint_screen.gd`), GPS (`gps_overlay.gd`)
@@ -94,7 +95,7 @@ whether the timeblock is complete (`timeblock_rules.gd`, decoded from GK3.exe
 `FUN_00492266`; `interpreter._change_location`).
 Text uses GK3's .FON bitmap fonts or a modern font, with a scalable text size
 (`gk3_bitmap_font.gd`, `ui_fonts.gd`, `game_settings.gd` autoload `GameSettings`,
-`options_panel.gd`). Open items are in the roadmap ("Still open from Phases 1-3").
+`options_panel.gd`, drawn with GK3 UI art; dropdowns are `gk3_dropdown.gd`). Open items are in the roadmap ("Still open from Phases 1-3").
 Movie captions: `<movie>.YAK` started with the movie (`interpreter._play_movie`). Soundtracks: `soundtrack_player.gd` (.STK node player). Eyes:
 `face_eyes.gd` (FACES.TXT eye subpixel grid, jitter, Glance, look-at eyes). Head turning: `head_turn.gd`
 (TurnHead / Lookit head and body turn; <model>TurnHead* pose anims layered on the head mesh; GAS LOOKAT). Location/actor

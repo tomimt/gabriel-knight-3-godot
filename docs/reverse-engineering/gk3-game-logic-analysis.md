@@ -1114,6 +1114,39 @@ Sarc_BackGround, ... driven by game timers and noun-verb counts); the class adds
 - The port follows gengine's net behaviour: the actor follows the model's feet
   after every non-walk anim.
 
+### ANM start, takeover and wait release (found 2026-12-10)
+- Sysfunc thunks (record table): StartAnimation 0x50b0aa and StartMoveAnimation
+  0x50b163 both call `FUN_004aa2e5(wait, name, -1, 0, move)`; SetActorPosition
+  0x50ac2c -> `FUN_004a986b` -> `FUN_0041d603` (stops the walk, restarts the
+  stand anim slot via `FUN_0041d50a` -> `FUN_0041dec9(1,0,0)`; no ANM stop);
+  StopAnimation 0x50b1f3 -> `FUN_004aa607` -> `FUN_00420b28(id, 0xffff, 1)`.
+- `FUN_004209ea` builds the ANM object (`FUN_0041f995`: +0x74/+0x78 wait handle,
+  +0x80/+0x81/+0x82 flags) and calls `FUN_0041fddc`. It stops walking actors
+  first (`FUN_0042013a`, counter +0xc; the ANM stays pending, state 1, until
+  they stop). Then `FUN_00420229` runs and the ANM starts (state 2, `FUN_004201b9`).
+- `FUN_00420229` works on the global animation manager `[[0x6ff838]+0x444]+0x20`.
+  It stops every instance of the same resource (`FUN_00421059`), then every ANM
+  that names one of the new ANM's models (`FUN_00421033`, stricmp
+  `FUN_005c3710`) while it is playing (`FUN_00420dcf`: resource flag bit 2 at
+  +0x30, the player's "playing" bit; `FUN_00548e70` IsPlaying, `FUN_00549520`
+  Stop clears it). Each stop is `FUN_00420cd6(anim, 0xffff, 1)`.
+- Stop: `FUN_00420cd6` -> `FUN_00420b28` / `FUN_00420c8a` -> `FUN_00421132` ->
+  `FUN_0041fe43(release)`. With release=1, `FUN_00420132` (`add ecx,0x74; jmp
+  FUN_00406d0c`) queues the wait handle on the Sheep release list
+  (`FUN_0053b3d0`, manager +0x1d4) and the waiting thread resumes. With 0 the
+  handle is just cleared. Then `FUN_0041fe66` (revert, `FUN_004204c4`; state 3).
+- Release=0 callers: GAS-type owners `FUN_0042dbc3` / `FUN_0042dcf7` (anim id at
+  +0xa8) and scene teardown `FUN_00420974` (`FUN_00420ba8(0xffff, 0)`).
+- Walk start `FUN_0041d94a` (if param+0x20 == 0): walker state 1 and
+  `FUN_00420b6f(actor+0xb4, 0xfffe, 1)`, i.e. the actor's ANM is stopped with release.
+- The GAS player `FUN_0042f471` (GAS node switch, anim id at +0xa8) starts its
+  anims with the same `FUN_004209ea`, so GAS anims take over scripted ANMs too;
+  `FUN_0042e2c4` is a name lookup, not a priority gate. Gengine's "a GAS anim
+  never overrides a scripted one" is not in the exe; scripts StopFidget instead.
+- Released handles are flushed by `FUN_0053b300` (up to 200 rounds per call), so
+  a stopped ANM's script resumes in the same update.
+- Ported in `animator.gd` `_stop_superseded` (TE6 floor stun vs. coffin).
+
 ### Soundtracks (.STK) (found 2026-12-03)
 - Section loop `FUN_0051bf91`: "SOUND" → `FUN_0051c033`, "PRS" → `FUN_0051c063`,
   "WAIT" → `FUN_0051c0e0`, then `FUN_0051c110` reads [SoundTrack] SoundType (an unknown
